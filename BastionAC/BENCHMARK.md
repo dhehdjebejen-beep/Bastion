@@ -55,6 +55,10 @@ just as 200 players did on an idle host previously.
 
 ## Limits
 
+- Measured on BastionAC `4.0.0+build.1`. In `4.1.0`, the new Argus detectors
+  (`move.high_jump`, `move.vert_teleport`, `move.ground_spoof`, `BurstWindow`,
+  `elytra.*`) run off the main server thread in the Argus background worker,
+  while the live `elytra` check runs only when a player is gliding.
 - The bots are a model of play: honest, no cheats. Argus hardly ran on the
   50-player runs (no alerts, no cases); its background cost per 10 minutes of
   telemetry (~150 ms) runs off the main server thread.

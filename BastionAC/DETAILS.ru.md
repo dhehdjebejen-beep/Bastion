@@ -1,9 +1,9 @@
-# BastionAC 4.0.0 — серверный античит для Fabric (Minecraft 1.21.11)
+# BastionAC 4.1.0 — серверный античит для Fabric (Minecraft 1.21.11)
 
 ## Содержание
 
 - [Принципы](#принципы)
-- [Что проверяется — 41 проверка](#что-проверяется--41-проверка)
+- [Что проверяется — 42 проверки](#что-проверяется--42-проверки)
 - [NoFall — два независимых пути](#nofall--два-независимых-пути)
 - [Ленты нарушений и цепочки](#ленты-нарушений-и-цепочки)
 - [Отдельные механики, стоящие объяснения](#отдельные-механики-стоящие-объяснения)
@@ -39,7 +39,7 @@
 
 ---
 
-## Что проверяется — 41 проверка
+## Что проверяется — 42 проверки
 
 **Движение.**
 - Speed — конверт импульса от атрибута скорости: зелья, лёд, вода и прыжковый разгон учтены.
@@ -54,6 +54,7 @@
 - Spider, вместе с FastLadder.
 - **Jesus**, **Step**.
 - PacketOrder.
+- **Elytra** — физика планирования (`calcGlidingVelocity`), буст фейерверками (`FireworkRocketEntityMixin`), энергетический баланс и bounce/AutoElytra (по умолчанию только наблюдение).
 
 **Бой.**
 - Reach — с лаг-компенсацией.
@@ -116,8 +117,10 @@ GCD (сетка чувствительности мыши) · **BadRotation**.
 честную позицию; бой и мир — отмена конкретного пакета) → `kickVl` кикает.
 После `alertsToBan` (2) алертов банящих проверок в окне `alertWindowMinutes`
 (50 мин) — по всем проверкам вместе — включается автоматический временный бан
-через ванильный бан-лист. Срок берётся из лестницы `banStepsHours` по числу банов
-за `banHistoryHours` (336 ч = 14 дней): **2 ч → 12 ч → 48 ч → 14 дней → 30 дней**.
+через ванильный бан-лист. Срок берётся из лестницы `banStepsMinutes` по числу банов
+за `banHistoryHours` (336 ч = 14 дней): **15 мин → 1 ч → 6 ч → 24 ч** (усиленная
+лестница `heavyBanStepsMinutes` — **1 ч → 6 ч → 24 ч → 7 дн → 30 дн** для тяжёлых и
+высокоуверенных вердиктов).
 Бан Аргуса в режиме AUTO идёт по той же лестнице.
 
 **Цепочка (AttackChainDetector).** Отвечает на другой вопрос: не «насколько
@@ -140,15 +143,15 @@ GCD (сетка чувствительности мыши) · **BadRotation**.
 себе не банят.
 
 Проверки, которые сами не банят, — список `punishment.banExcludedChecks`
-(21 проверка): `bigmove`, `timer`, `groundspoof`, `noswing`, `autoclick`,
+(22 проверки): `bigmove`, `timer`, `groundspoof`, `noswing`, `autoclick`,
 `autoaction`, `velocity`, `gcd`, `xray`, `vehicle`, `airplace`, `invmove`,
 `brandspoof`, `packetorder`, `aim`, `autoplace`, `jesus`, `autototem`,
-`fastfall`, `entitypredict`, `interactwalls`. Они пишут в лог, дают алерты,
+`fastfall`, `entitypredict`, `interactwalls`, `elytra`. Они пишут в лог, дают алерты,
 противодействуют и идут в цепочку, но в бан их ведёт только решение админа.
 
 Только наблюдают (`mitigateVl` и `kickVl` = −1): `autoclick`, `autoaction`,
 `noswing`, `groundspoof`, `multitarget`, `gcd`, `xray`, `brandspoof`,
-`autototem`. `badrotation` не откатывает, но кикает на VL 15.
+`autototem`, `elytra`. `badrotation` не откатывает, но кикает на VL 15.
 
 Персонал (оператор уровня 3+) освобождён от автобанов — лестницы, цепочки,
 Аргуса и катастрофических фильтров (`punishment.exemptOperators`). Алерты и кик
@@ -227,29 +230,35 @@ GCD (сетка чувствительности мыши) · **BadRotation**.
 2. Первый разбор; дело с новыми сигналами перечитывается не чаще
    `reanalyzeMinutes` (3 мин). Двух разборов одного дела сразу не бывает.
 3. Итог — сразу при «виновен» или уходе игрока, иначе не позже
-   `deadlineMinutes` (15 мин). Сигнал через часы тишины открывает новое дело.
+   `deadlineMinutes` (7 мин). Сигнал через часы тишины открывает новое дело.
 4. Решение персонала (читер / не читер / бан / закрыть) окончательно и
    дообучает модель.
 
 **Что читается.** Телеметрия за `windowMinutes` (60 мин) до сигнала:
 - повтор ванильной физики против реально нажатых клавиш — разгон в воздухе и по
-  земле, подъём против гравитации, прыжки и движение без клавиш, телепорт пешком;
-- форма тайминга: частота тиков, придержанное движение, подмена пинга, циклы
-  откатов;
+  земле, подъём против гравитации, высокие прыжки (`move.high_jump`),
+  прыжки и движение без клавиш, горизонтальный и вертикальный телепорт пешком
+  (`move.teleport`, `move.vert_teleport`), подмена земли (`move.ground_spoof` —
+  AntiHunger и NoFall), скользящее окно всплесков (`BurstWindow`) и физика элитр
+  (`elytra.pred_offset`, `elytra.energy_gain`);
+- форма тайминга: частота тиков, придержанное движение, подмена пинга (с защитой
+  `onlyWeakPingGapSuspect` от изолированных всплесков джиттера), циклы откатов;
+- телеметрия киков античита: автокики по VL записываются как `ACT_KICK` и
+  подают сигнал `Signal.Kind.AC_KICK` (`prior = 1.6`);
 - бой: промах прицела с учётом лага, реакция прицела на рывки цели, сетка
   чувствительности, ритм кликов, reach с допуском по реальному удалению цели;
 - клиент: подмена бренда, каналы чит-клиентов;
 - добыча: сколько руды вскрыли туннели против того, что вскрыл бы слепой туннель
   в той же породе (по образцу мира, `worldSampleBlocksPerTick` 6000).
 
-**Оценка.** Каждый из 59 признаков (`Features.ALL`; 47 весов в
+**Оценка.** Каждый из 64 признаков (`Features.ALL`; 49 весов признаков + `sig` в
 `bastionac/argus-prior.json`) сравнивается с медианой и MAD честных игроков
 этого сервера (нормы защищены от «отравления» одним игроком) и с историей самого
 игрока. Логистическая модель сводит их в оценку: от `suspectScore` (0,60) —
-«подозрительно», от `guiltyScore` (0,95) — «виновен». Шесть признаков
+«подозрительно», от `guiltyScore` (0,95) — «виновен». Семь признаков
 *жёсткие* — обычный клиент их не даёт вообще: `move.jump_nokey`,
-`move.teleport`, `pkt.tick_rate`, `cmb.yaw_wrap`, `mine.wall_breaks`,
-`cli.cheat_channel`. Начальные веса — `bastionac/argus-prior.json`, обученный в
+`move.teleport`, `move.vert_teleport`, `pkt.tick_rate`, `cmb.yaw_wrap`,
+`mine.wall_breaks`, `cli.cheat_channel`. Начальные веса — `bastionac/argus-prior.json`, обученный в
 Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 
 **Режимы** (`argus.mode`):
@@ -365,8 +374,10 @@ Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 | Команда | Описание |
 |---|---|
 | `/bac`, `/bac panel` | Открыть панель |
+| `/bac dossier <ник>` (`/bac досье <ник>`) | Открыть досье игрока |
+| `/bac shield` | Открыть меню инфошилда (`OreShield` / `EspShield`) |
 | `/bac alerts` | Вкл/выкл алерты лично для себя |
-| `/bac status <ник>` | Текущие VL игрока |
+| `/bac status <ник>` | Версия клиента, бренд, пинг и текущие VL игрока |
 | `/bac freeze <ник> [причина]` | Заморозить игрока для проверки |
 | `/bac unfreeze <ник>` · `/bac frozen` | Разморозить · список замороженных |
 | `/bac argus` | Список дел Аргуса |
@@ -374,9 +385,11 @@ Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 | `/bac argus analyze <ник>` | Открыть дело на игрока (и офлайн — по последней сессии) |
 | `/bac argus status` | Состояние очереди Аргуса |
 | `/bac argus mode shadow\|assist\|auto` | Режим Аргуса |
+| `/bac proactive [on\|off]` | Показать или переключить проактивный режим |
 | `/bac telemetry [ник]` | Размер папки телеметрии, открытые файлы, запись игрока |
+| `/bac lang [код]` | Показать или сменить язык (`ru`, `en` или свой `lang/<код>.json`) |
 | `/bac reload` | Перечитать конфиг |
-| `/bac version` | Версия |
+| `/bac version` | Версия и число проверок |
 
 **Панель** — сундучное меню: игроки онлайн и их VL, история алертов и
 наказаний, цепочки (кто на WATCH, кто BURNED), сетевая карта связей,
@@ -389,14 +402,14 @@ Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 
 ## Конфиг — `config/bastionac/config.json`
 
-Версия схемы 18; при старте старый конфиг мигрируется, правки админа сохраняются.
+Версия схемы 20; при старте старый конфиг мигрируется, правки админа сохраняются.
 Числа в скобках — значения по умолчанию.
 
 `general` — `alertsToOps`, `alertCooldownSeconds` (5), `xrayAlerts`,
 `setbackEnabled`, `setbackMinIntervalTicks` (10), `instantMovementSetback`,
 `setbackFreezeTicks` (6), `joinGraceTicks` (60), `logViolationsToConsole`,
 `kickEnabled`, `maxCps` (14), `timerMinIntervalMs` (40), `timerMaxAheadMs` (400),
-`timerLagBankMs` (3000), `speedToleranceMultiplier` (1,0), `velocityVerifyTicks`
+`timerLagBankMs` (30000), `speedToleranceMultiplier` (1,0), `velocityVerifyTicks`
 (4), `velocityMinRatio` (0,6), `velocityConfirmStreak` (3), `blinkBurstOverdraw`
 (8), `blinkMaxIatStdMs` (1,0), `noSlowGraceTicks` (5), `noSlowMaxFactor` (0,35),
 `shadowTelemetryEnabled`, `movementScansPerTickBudget` (2000). Щит информации:
@@ -404,7 +417,8 @@ Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 `ignoreDeadPlayerActions`, `netherViewDistance` (6, 0 — выкл.).
 
 `punishment` — `autoTempbanEnabled`, `alertsToBan` (2), `alertWindowMinutes` (50),
-`banHistoryHours` (336), `banStepsHours` `[2, 12, 48, 336, 720]`,
+`banHistoryHours` (336), `banStepsMinutes` `[15, 60, 360, 1440]`,
+`heavyBanStepsMinutes` `[60, 360, 1440, 10080, 43200]`,
 `banExcludedChecks`, `catastrophicPermabanEnabled`, `exemptOperators`,
 `chainWindowMinutes` (60), `chainWatchDistinctChecks` (2),
 `chainBanDistinctChecks` (3).
@@ -414,7 +428,7 @@ Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 `recordOreContext`.
 
 `argus` — `enabled`, `mode` (`ASSIST`), `collectMinutes` (2), `deadlineMinutes`
-(15), `reanalyzeMinutes` (3), `windowMinutes` (60), `suspectScore` (0,60),
+(7), `reanalyzeMinutes` (3), `windowMinutes` (60), `suspectScore` (0,60),
 `guiltyScore` (0,95), `autoBanScore` (0,97), `minBaselineSessions` (20),
 `autoBanMinMinutes` (10), `analyzeEverySession`, `notifyClearedAlertCases`,
 `pauseAboveMspt` (45), `caseRetentionDays` (60), `worldSampleBlocksPerTick`
@@ -426,7 +440,7 @@ Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 
 `checks.<имя>` — `enabled`, `weight` (VL за нарушение), `alertVl`,
 `mitigateVl` (**−1 = только наблюдать**), `kickVl` (**−1 = не кикать**),
-`decayPerSecond`. Значения по умолчанию для всех 41 проверки — в таблице в
+`decayPerSecond`. Значения по умолчанию для всех 42 проверок — в таблице в
 [README.ru.md](README.ru.md#пороги-по-умолчанию).
 
 Строже — снижай `mitigateVl` / `kickVl`; ловишь редкие ложные срабатывания —
@@ -450,13 +464,26 @@ Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 
 ```bash
 ./gradlew build                # JDK 21 → build/libs/bastionac-<версия>+build.<N>.jar
-./gradlew test                 # 351 юнит-тест (runtests.ps1 на не-ASCII путях Windows)
+./gradlew test                 # 401 юнит-тест (runtests.ps1 на не-ASCII путях Windows)
 ./gradlew argusLab             # отчёт стенда Argus Lab
 ```
 
 ---
 
 ## История версий
+
+### Что нового в 4.1.0 — Argus 4.1, элитры, BurstWindow, телеметрия киков и заряд ветра
+
+- **Новые признаки движения в Аргусе 4.1 (`Features.ALL`: 64 признака, 7 жёстких):**
+  - `move.high_jump` — ловит завышенную вертикальную скорость отрыва (`d2y > max(0.65, jumpStr * 1.55)`) при прыжке с подтверждённой опоры;
+  - `move.vert_teleport` *(жёсткий)* — ловит однопакетные вертикальные телепорты сверх ванильных пределов гравитации и прыжка (с исключениями для импульсов сервера, слизи, кроватей, жидкостей, пузырьковых столбов, левитации и медленного падения);
+  - `move.ground_spoof` — ловит **AntiHunger** (`onGround=false` на подтверждённой твёрдой опоре) и **NoFall / воздушный GroundSpoof** (`onGround=true` при падении без опоры) в здоровых низкопинговых условиях (`ping <= 180`, `mspt <= 55`).
+- **Скользящее окно всплесков (`BurstWindow`):** кольцевой буфер по оцениваемым тикам (`move.wall_climb`, `move.air_gain`, `move.air_turn`, `move.rise`, `move.ground_spoof`) оценивает плотность нарушений в самом концентрированном окне, не давая краткому читу раствориться в длинной честной сессии.
+- **Телеметрия киков античита (`ACT_KICK` / `Signal.Kind.AC_KICK`):** при автокике по VL в телеметрию пишется `ACT_KICK` (`TelemetryFormat.ACT_KICK = 3`) и Аргусу отправляется сигнал `Signal.Kind.AC_KICK` (`prior = 1.6`), учитываемый в доказательствах дела даже при срабатывании менее двух разных проверок.
+- **Защита от слабых `ping_gap` срабатываний (`onlyWeakPingGapSuspect`):** одиночный всплеск `pkt.ping_gap` от сетевого джиттера без жёстких фактов, сигналов проверок и других признаков (и без `support >= 12` при `evidence >= 2.8`) больше не переводит дело в `SUSPECT`, не включает проактивные санкции и не ведёт к автобану (в паре с `onlyWeakGcdSuspect` для изолированного `cmb.gcd_off`).
+- **Элитры и заряд ветра / взрывы:**
+  - добавлена 42-я живая проверка `elytra` (по умолчанию только наблюдение: `ElytraA/B/C/D` с точной ванильной симуляцией `calcGlidingVelocity` и трекингом фейерверков через `FireworkRocketEntityMixin`), признаки Аргуса `elytra.pred_offset` и `elytra.energy_gain`, а также исключение рассинхрона прыжков на элитрах;
+  - перехват `ExplosionS2CPacket` (заряд ветра, ТНТ, криперы) выдаёт velocity-бюджет и 200-тиковое исключение NoFall в живых проверках и 3500-миллисекундное окно `ServerImpulse` с ванильным затуханием в реплее Аргуса.
 
 ### Что нового в 4.0.0 — причинные движки предсказаний Аргуса и `lab-4.0.0`
 
@@ -1121,7 +1148,7 @@ AirPlace, FastBreak/Nuker, Derp/HeadRoll (лишний пакет взгляда
 ### Что нового в 2.23.3
 
 - `BastionAC.expectServerMove(player, ticks)`: другой мод заранее сообщает, что сам
-  перемещает игрока (арена дуэлей MaxCore — вход и выход). На это время BigMove не
+  перемещает игрока (например, вход и выход с арены дуэлей). На это время BigMove не
   флагает одиночный рывок, а переякоривается на позицию **сервера** — как при уже
   существующем «сервер сам переставил игрока». Владелец видел «рывок-телепорт» ровно
   в эти два момента; окно короткое (3 с) и открывается только вызывающим модом.
@@ -1129,7 +1156,7 @@ AirPlace, FastBreak/Nuker, Derp/HeadRoll (лишний пакет взгляда
 ### Что нового в 2.23.2
 
 - Карточка связи: «Доверенная» — сделки открыты, просрочка одного не мешает
-  займу другого, реферальный бонус — одно лицо (BastionAuth 1.8.3, MaxCore 4.4.4).
+  займу другого, реферальный бонус — одно лицо (BastionAuth 1.8.3).
 
 ### Что нового в 2.23.1
 
@@ -1147,15 +1174,15 @@ AirPlace, FastBreak/Nuker, Derp/HeadRoll (лишний пакет взгляда
   карточку; на карточке игрока появилась плитка «Связи аккаунта».
   Реестр хранит и применяет BastionAuth 1.8; без него плитка честно пишет, что
   реестр недоступен.
-- **Курсор больше не прыгает в центр экрана** при переходах по панели — тот же
-  фикс, что в MaxCore 4.3: окно не закрывается перед показом следующего.
+- **Курсор больше не прыгает в центр экрана** при переходах по панели: окно не
+  закрывается перед показом следующего.
 - Исправлено: подсетевые связи сохраняли в поле `uuidB` ник вместо UUID, из-за
   чего такую пару нельзя было сопоставить ни с чем по UUID.
 - Тест `ACConfigTest` отставал от конфига v9 (NoFall давно проверяет исход и
   снова включён) — обновлён.
 - Окно ввода чисел (наковальня) больше не отдаёт лист бумаги: результат
   нельзя забрать цифрой в хотбар или выбросить на Q, заготовку — взять
-  курсором. Служебные листы помечены общей с MaxCore меткой.
+  курсором. Служебные листы помечены специальной меткой.
 
 Серверный мод, клиенту ничего не нужно. Написан против конкретной цели —
 **Meteor и его производные** — и постепенно дорос до общего движка.

@@ -7,6 +7,22 @@ mod. It started as a targeted answer to **Meteor** and its forks and grew into a
 general engine; version 2.24 added a full pass over **Wurst 7**, built from that
 client's own source and defaults.
 
+## New in 4.1
+
+- **Argus 4.1 movement & anti-hunger detectors (`Features.ALL`: 64 features, 7 hard):**
+  - `move.high_jump` — detects abnormal upward takeoff velocities (`d2y > max(0.65, jumpStr * 1.55)`) from verified ground;
+  - `move.vert_teleport` *(hard)* — catches single-packet vertical teleports beyond vanilla gravity/jump limits while exempting server impulses, slimes, beds, liquids, bubble columns, levitation and slow falling;
+  - `move.ground_spoof` — catches both **AntiHunger** (`onGround=false` on verified solid ground) and **NoFall / Air GroundSpoof** (`onGround=true` while falling with no support), gated by healthy low-ping / low-MSPT checks.
+- **Sliding burst window (`BurstWindow`):**
+  - a ring-buffer window over judged ticks (`move.wall_climb`, `move.air_gain`, `move.air_turn`, `move.rise`, `move.ground_spoof`) computes effective hit rates from the densest burst so brief cheat toggles inside long honest sessions are not diluted.
+- **Anti-cheat kick telemetry (`ACT_KICK` / `Signal.Kind.AC_KICK`):**
+  - VL auto-kicks write `ACT_KICK` into session telemetry and emit `Signal.Kind.AC_KICK` (`prior = 1.6`) to Argus, feeding directly into case evidence even when fewer than two distinct checks repeated.
+- **Jitter & false-positive guards (`onlyWeakPingGapSuspect`):**
+  - prevents isolated `pkt.ping_gap` ISP/route-jitter spikes (without hard hits, check signals, corroborating features, or strong `support >= 12` & `evidence >= 2.8`) from triggering `SUSPECT`, proactive enforcement, or auto-ban (paired with `onlyWeakGcdSuspect` for isolated `cmb.gcd_off`).
+- **Elytra & wind-charge / explosion handling:**
+  - new `elytra` live check (42nd check, observe-only by default: `ElytraA/B/C/D` with 1:1 vanilla `calcGlidingVelocity` & `FireworkRocketEntityMixin` rocket-boost tracking), plus Argus `elytra.pred_offset` / `elytra.energy_gain` features and elytra-hop desync exemptions in live movement checks and Argus replay;
+  - `ExplosionS2CPacket` (wind charges, TNT, creepers) grants velocity budget and a 200-tick NoFall exemption in live checks, and a 3500 ms drag-tracked `ServerImpulse` grace window in Argus replay.
+
 ## New in 4.0
 
 - **Causal offline prediction engines in Argus:**
@@ -308,19 +324,19 @@ can never produce need no statistics:
 | an attack on an entity the client was never sent (`EntityPredict`) | flagged, attack dropped |
 | with BastionAuth: any packet before login except the handful needed to log in | dropped before its handler |
 
-## Checks (41)
+## Checks (42)
 
 | Area | Checks |
 |---|---|
-| Movement | Speed · Fly · HighJump · BigMove · Timer (balance on arrival time) · Blink · NoSlow · NoWeb · GroundSpoof · AntiHunger · NoFall (by packet *and* by outcome) · FastFall (vanilla gravity curve) · Spider · FastLadder · Jesus · Step · PacketOrder |
+| Movement | Speed · Fly · HighJump · BigMove · Timer (balance on arrival time) · Blink · NoSlow · NoWeb · GroundSpoof · AntiHunger · NoFall (by packet *and* by outcome) · FastFall (vanilla gravity curve) · Spider · FastLadder · Jesus · Step · PacketOrder · Elytra (glide physics, firework boost, energy envelope, bounce) |
 | Combat | Reach (lag-compensated against the victim's hitbox history) · Angle · Aim (exact hitbox-centre lock, flick-and-return) · Walls · MultiTarget · UseAttack · NoSwing · Criticals · Velocity · CPS · AutoTotem · EntityPredict (an attack on an entity the client was never sent — CrystalAura id prediction) |
 | World | FastBreak · FastPlace · Nuker · PacketMine · Scaffold · AirPlace · AutoPlace (computed face-centre clicks) · InteractWalls (a block clicked or broken, or an entity used, through a wall) · XRay (statistical, staff alerts, never bans) |
 | Rhythm | AutoClick · AutoAction — machine-even timing at human-plausible rates |
 | Client & transport | Vehicle (BoatFly) · InvMove · BrandSpoof · GCD (aim grid) · BadRotation |
 | Protocol guard | Packet flood · book/NBT bombs · creative-slot smuggling |
-| Analysis (Argus) | Not checks but a session-level investigation: vanilla physics replay, tick rate and held-back movement, faked ping, aim and clicking, X-ray reveal test against the world — see «New in 3.0» |
+| Analysis (Argus) | Not checks but a session-level investigation: vanilla physics replay, causal movement/combat prediction, sliding burst windows, tick rate and held-back movement, faked ping, aim and clicking, elytra physics, X-ray reveal test against the world |
 
-41 is the number of check types. HighJump, NoWeb, AntiHunger and FastLadder are signatures inside Fly, NoSlow, GroundSpoof and Spider. The protocol guard is a separate filter, and Argus is a separate analysis layer.
+42 is the number of check types. HighJump, NoWeb, AntiHunger and FastLadder are signatures inside Fly, NoSlow, GroundSpoof and Spider. The protocol guard is a separate filter, and Argus is a separate analysis layer.
 
 ## Client versions
 
@@ -362,14 +378,15 @@ flowchart LR
 - **Temp-ban.** `alertsToBan` (2) alerts from ban-eligible checks inside
   `alertWindowMinutes` (50) ban through the vanilla ban list. The length is
   picked by how many bans the player already had in `banHistoryHours`
-  (336 h = 14 days): `banStepsHours` = 2 → 12 → 48 → 336 → 720 hours.
-- **Never ban on their own** (`banExcludedChecks`, 21 checks): bigmove, timer,
+  (336 h = 14 days): `banStepsMinutes` = 15 m → 1 h → 6 h → 24 h (heavy ladder
+  `heavyBanStepsMinutes` = 1 h → 6 h → 24 h → 7 d → 30 d for severe/high-confidence verdicts).
+- **Never ban on their own** (`banExcludedChecks`, 22 checks): bigmove, timer,
   groundspoof, noswing, autoclick, autoaction, velocity, gcd, xray, vehicle,
   airplace, invmove, brandspoof, packetorder, aim, autoplace, jesus, autototem,
-  fastfall, entitypredict, interactwalls. They alert, mitigate and feed the
+  fastfall, entitypredict, interactwalls, elytra. They alert, mitigate and feed the
   chain; staff decide.
 - **Observe-only** (no setback, no kick): autoclick, autoaction, noswing,
-  groundspoof, multitarget, gcd, xray, brandspoof, autototem. BadRotation does
+  groundspoof, multitarget, gcd, xray, brandspoof, autototem, elytra. BadRotation does
   not mitigate but kicks at VL 15.
 - **Chain** (`AttackChainDetector`): within `chainWindowMinutes` (60), 2 distinct
   checks at alert level put the player on the watch list; 3 distinct
@@ -389,14 +406,18 @@ All `/bac` commands need operator level 3 or higher.
 | Command | |
 |---|---|
 | `/bac`, `/bac panel` | Open the panel |
+| `/bac dossier <name>` (`/bac досье <name>`) | Open a player's staff dossier |
+| `/bac shield` | Open the InfoShield / OreShield / EspShield menu |
 | `/bac alerts` | Turn alerts on or off for yourself |
-| `/bac status <name>` | A player's current VLs |
+| `/bac status <name>` | A player's client version, brand, ping and current VLs |
 | `/bac freeze <name> [reason]` · `unfreeze <name>` · `frozen` | Freeze a player for a check, release them, list frozen players |
 | `/bac argus` · `argus case <id>` · `argus explain <id>` | Argus case list, one case card, its report in chat |
 | `/bac argus analyze <name>` · `argus status` | Open a case on a player (offline too), Argus queue state |
 | `/bac argus mode shadow\|assist\|auto` | Argus mode |
+| `/bac proactive [on\|off]` | Show or toggle proactive mode |
 | `/bac telemetry [name]` | Telemetry state, for the server or one player |
-| `/bac reload` · `/bac version` | Reload the config · version |
+| `/bac lang [code]` | Show or switch language (`ru`, `en`, or custom `lang/<code>.json`) |
+| `/bac reload` · `/bac version` | Reload the config · version and check count |
 
 ## Tooling for staff
 
@@ -464,9 +485,10 @@ the temp-ban and the chain.
 | `badrotation` | 5.0 | 5 | — | 15 | 0.2 | ✓ |
 | `fastfall` | 2.0 | 4 | 6 | 12 | 0.5 | — |
 | `entitypredict` | 3.0 | 3 | 3 | 12 | 0.2 | — |
+| `elytra` | 2.0 | 4 | — | — | 0.35 | — |
 
 Selected `general` keys: `maxCps` 14 (hits above it are dropped), `joinGraceTicks`
-60, `setbackMinIntervalTicks` 10, `timerMaxAheadMs` 400, `timerLagBankMs` 3000,
+60, `setbackMinIntervalTicks` 10, `timerMaxAheadMs` 400, `timerLagBankMs` 30000,
 `velocityVerifyTicks` 4, `velocityMinRatio` 0.6, `velocityConfirmStreak` 3,
 `blinkMaxIatStdMs` 1.0, `noSlowMaxFactor` 0.35. Info shield:
 `hideOtherPlayersHealth`, `hideOtherPlayersEquipmentDetails`,
@@ -480,7 +502,7 @@ Selected `general` keys: `maxCps` 14 (hits above it are dropped), `joinGraceTick
 | `argus.mode` | `ASSIST` | `SHADOW` cases only · `ASSIST` verdict + button for staff · `AUTO` bans on its own |
 | `collectMinutes` | 2 | collecting after the first signal before the first analysis |
 | `reanalyzeMinutes` | 3 | a case with new signals is read again at most this often |
-| `deadlineMinutes` | 15 | the final verdict at the latest (sooner on guilty or when the player leaves) |
+| `deadlineMinutes` | 7 | the final verdict at the latest (sooner on guilty or when the player leaves) |
 | `windowMinutes` | 60 | telemetry read before the signal |
 | `suspectScore` / `guiltyScore` | 0.60 / 0.95 | verdict thresholds |
 | `autoBanScore` | 0.97 | AUTO bans only from this score, with independent evidence |
@@ -490,11 +512,13 @@ Selected `general` keys: `maxCps` 14 (hits above it are dropped), `joinGraceTick
 | `caseRetentionDays` | 60 | closed cases are kept this long |
 | `worldSampleBlocksPerTick` | 6000 | how fast the X-ray test may read the world |
 
-Features (59, `Features.ALL`; 47 weights shipped in `bastionac/argus-prior.json`) by group:
-- **Movement** (19) — `move.pred_offset`, `pred.input_offset`, `pred.noslow`,
+Features (64, `Features.ALL`; 49 feature weights + `sig` shipped in `bastionac/argus-prior.json`) by group:
+- **Movement** (24) — `move.pred_offset`, `pred.input_offset`, `pred.noslow`,
   `pred.kb_ignore`, `move.air_gain`, `air_turn`, `ground_gain`, `rise`,
   `fall_fast`, `jump_nokey`, `move_nokey`, `sprint_noforward`, `input_dir`,
-  `teleport`, `air_jump`, `wall_climb`, `veh.land_speed`, `veh.rise`, `veh.hover`.
+  `teleport`, `vert_teleport`, `ground_spoof`, `air_jump`, `high_jump`,
+  `wall_climb`, `veh.land_speed`, `veh.rise`, `veh.hover`, `elytra.pred_offset`,
+  `elytra.energy_gain`.
 - **Packets** (6) — `pkt.tick_rate`, `extra_moves`, `timer_episodes`, `blind_stall`,
   `phase_loops`, `ping_gap`.
 - **Combat** (26) — `cmb.hitbox_miss`, `backtrack`, `snap_back`, `angular_jerk`,
@@ -506,13 +530,13 @@ Features (59, `Features.ALL`; 47 weights shipped in `bastionac/argus-prior.json`
 - **Mining** (6) — `mine.reveal_z`, `diamond_reveal_z`, `discovery_rate`,
   `diamond_discovery`, `hidden_probe`, `wall_breaks`.
 
-Six are *hard* — a vanilla client cannot produce them at all, so they may stand
-on their own: `move.jump_nokey`, `move.teleport`, `pkt.tick_rate`, `cmb.yaw_wrap`,
-`mine.wall_breaks`, `cli.cheat_channel`.
+Seven are *hard* — a vanilla client cannot produce them at all, so they may stand
+on their own: `move.jump_nokey`, `move.teleport`, `move.vert_teleport`,
+`pkt.tick_rate`, `cmb.yaw_wrap`, `mine.wall_breaks`, `cli.cheat_channel`.
 
 Each feature is scored against the server's own median/MAD of honest players and
 the player's history, then combined by a logistic model whose prior ships in
-`bastionac/argus-prior.json` (`lab-4.0.0`) and is refined by staff labels.
+`bastionac/argus-prior.json` (`lab-4.0.0` base + 4.1 weights) and is refined by staff labels.
 
 ### Telemetry
 
@@ -526,7 +550,7 @@ low-priority thread; `tools/btl_dump.py` prints one as text.
 
 | Path | What |
 |---|---|
-| `config/bastionac/config.json` | settings; schema version 18, migrated on start without overwriting the admin's own values |
+| `config/bastionac/config.json` | settings; schema version 20, migrated on start without overwriting the admin's own values |
 | `config/bastionac/bans.json` · `history.json` · `networks.json` · `frozen.json` | bans and ban history, alert/punishment history, linked-account map, frozen players |
 | `config/bastionac/argus/cases.json` · `baselines.json` · `model.json` | Argus cases, server norms, the trained weights |
 | `logs/bastionac/sessions/` | session telemetry |
@@ -546,7 +570,7 @@ and sets verdicts in BastionAuth's link ledger.
 
 ```bash
 ./gradlew build      # JDK 21 → build/libs/bastionac-<version>+build.<N>.jar
-./gradlew test       # 351 unit tests (runtests.ps1 on Windows non-ASCII paths)
+./gradlew test       # 401 unit tests (runtests.ps1 on Windows non-ASCII paths)
 ./gradlew argusLab   # Argus Lab bench; --args="500 12 --write" retrains the prior
 ```
 

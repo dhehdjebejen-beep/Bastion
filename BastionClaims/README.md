@@ -8,19 +8,18 @@ packets past the usual path still hits it.
 
 ## Claiming
 
-- **Wooden-axe selection.** A marked wand (ordinary axes are never intercepted) or
-  `/claim pos1` / `/claim pos2`.
-- **Two shapes:**
-  - **2D** covers bedrock to sky and costs the base area;
-  - **3D** is a cuboid and costs its volume.
-- **Multi-zone claims.** Up to 8 boxes in one claim: grow a base without deleting
-  and re-creating it.
+- **Wooden-axe selection.** A marked wand (`/claim wand` / `/приват топор`; ordinary axes are never intercepted) or `/claim pos1` / `/claim pos2`.
+- **2D full-height by default (3D in Advanced):**
+  - **2D** (primary mode, `fullHeightByDefault = true`) covers bedrock to sky and costs only the base area;
+  - **3D** (cuboid, cost = volume) is moved into the **Advanced** submenu in the GUI (with a warning that above/below is unprotected) and remains available via `/claim create3d` / `/приват создать3д`.
+- **Multi-zone claims and resizing.** Up to 8 boxes in one claim (`addzone` / `зона`), plus in-place zone resizing (`/claim resize` / `/приват изменить` or the Resize button in the GUI) to adjust boundaries without deleting and recreating.
+- **Built-in help and Russian commands.** Both `/claim` and `/приват` without arguments open the chest GUI; `/claim help` and `/приват помощь` print a step-by-step chat guide with a menu button, and Russian subcommands work alongside English ones.
 - **Limits grow with play time**, read from the vanilla `play_time` statistic.
   Tiers are configurable.
 - Transfer to another player with confirmation. A chest GUI for everything.
 - **Spawn zone.** A square around spawn is protected like a claim of nobody's,
   every flag closed (`spawnZone`); doors and buttons there work for everyone.
-- **Owners switch only safe flags** (`playerFlags`, PvP and mob damage by
+- **Owners switch only safe flags** (`playerFlags`: `pvp`, `mobdmg`, and `mobspawn` by
   default); explosions, fluids, pistons, hoppers and the rest stay with staff.
 - **Russian or English** for everything the mod says (`/claims lang ru|en`).
 
@@ -54,15 +53,16 @@ packets past the usual path still hits it.
 | Projectiles | Fire arrows do not prime TNT or light campfires and candles; strangers' arrows do not ring bells, power targets or break dripstone; fire charges do not ignite |
 | Channeling lightning | No fire and no struck creatures in someone else's claim |
 | Falling blocks | Sand, gravel or anvils that started outside break into items |
-| Mobs | Endermen, the wither, ravagers, the dragon, door-breaking zombies — under the `mobs` flag |
+| Mobs & hostile spawns | Endermen cannot pick up or place blocks inside a claim (preventing carried-block dupes), alongside wither, ravagers, dragon, door-breaking zombies (`mobs` flag); optional `mobspawn` flag blocks natural hostile mob spawns |
 | Farmland and Frost Walker | Strangers do not trample crops or freeze water |
 | Fishing rods | Strangers cannot hook animals, villagers, armor stands or dropped items out of a claim (needs the `entities` right) |
 | Sculk | A catalyst outside the border does not spread sculk into the claim; the owner's own sculk farm inside works as usual |
 
-**Flags** relax protection on purpose. All are off by default:
-`pvp`, `mobs`, `mobdmg`, `explosions`, `fluids`, `pistons`, `hoppers`, `fire`,
-`containers`, `doors`, `entities`. Workstations (crafting table, anvil and
-similar) count as containers, so the `containers` flag opens them to guests.
+**Flags** (12 total, all off by default): `pvp`, `mobdmg`, `mobspawn` (owner-toggleable
+by default; note that `mobspawn on` **blocks** natural hostile spawns), plus
+`mobs`, `explosions`, `fluids`, `pistons`, `hoppers`, `fire`, `containers`,
+`doors`, `entities`. Workstations (crafting table, anvil and similar) count as
+containers, so the `containers` flag opens them to guests.
 
 ## Explainable decisions
 
@@ -131,8 +131,9 @@ All off by default (off = protected).
 | Flag (aliases) | On means |
 |---|---|
 | `pvp` | players may fight inside |
-| `mobs` (`mobgrief`) | mobs may grief: endermen, the wither, ravagers, the dragon, door breakers, mob explosions |
 | `mobdmg` (`mobdamage`) | hostile mobs may hurt players inside |
+| `mobspawn` (`hostiles`, `spawns`, `спавнмобов`) | **blocks** natural hostile mob spawns inside the claim |
+| `mobs` (`mobgrief`) | mobs may grief: endermen (block pickup & placement), the wither, ravagers, the dragon, door breakers, mob explosions |
 | `explosions` (`tnt`) | explosions break blocks and hurt entities inside |
 | `fluids` (`liquids`, `water`) | water and lava flow in from outside |
 | `pistons` | pistons outside push blocks across the border |
@@ -157,7 +158,8 @@ All off by default (off = protected).
 | `ProjectileBlockHitMixin`, `SmallFireballMixin` | `onBlockHit` | arrows, tridents and fire charges acting on blocks |
 | `LightningMixin` | `spawnFire`, `tick` | claim fire and Channeling lightning strikes |
 | `FallingBlockMixin` | `FallingBlockEntity.tick` | blocks that started falling outside |
-| `MobGriefMixins` | endermen, wither, ravager, dragon, `BreakDoorGoal`, `StepAndDestroyBlockGoal` | mob griefing |
+| `MobGriefMixins` | endermen (`PickUpBlockGoal`, `PlaceBlockGoal`), wither, ravager, dragon, `BreakDoorGoal`, `StepAndDestroyBlockGoal` | mob griefing (including enderman block pickup/placement) |
+| `HostileSpawnMixin` | `SpawnHelper.canSpawn` | natural hostile mob spawns when `mobspawn` flag is on |
 | `FarmlandMixin`, `FrostWalkerMixin` | `onLandedUpon`, the Frost Walker effect | trampling and freezing |
 | `SaplingGrowthMixin` | `SaplingBlock.generate` | trees growing into a claim |
 | `FishingBobberMixin` | `pullHookedEntity` | pulling entities and items out |
@@ -182,17 +184,17 @@ the mod refuses to start, and it never overwrites a file it could not read.
 reason)`, `isArrested(id)`.
 
 Bridges, all optional: BastionAuth's code word must be spoken before a claim is
-transferred or deleted (a broken bridge fails closed and logs it); MaxCore's
-build mode lets builders use WorldEdit under its creative block rules.
+transferred or deleted (a broken bridge fails closed and logs it); an external
+mod's build mode can let builders use WorldEdit under its creative block rules.
 
 ## Commands
 
-| Player — `/claim` (alias `/приват`) |
+| Player — `/claim` (alias `/приват`, no args opens GUI menu) |
 |---|
-| `wand` · `pos1` · `pos2` · `create <name>` · `create2d` · `create3d` · `list` · `info` · `rename` |
-| `trust` · `untrust` · `add <name> [role]` · `role` (`list`, `create`, `perm`, `give`, `delete`) · `transfer` · `flag <flag> <on\|off>` · `addzone` · `zones` · `delzone` · `borders` · `why` · `trace` · `delete` → `delete confirm` |
+| `help` (`помощь`) · `wand` (`топор`) · `pos1` · `pos2` · `create <name>` (`создать`) · `create2d` (`создать2д`) · `create3d` (`создать3д`) · `resize` (`изменить`) · `list` (`список`) · `info` (`инфо`) · `rename` |
+| `add <name> [role]` (`добавить`, `trust`) · `remove` (`убрать`, `untrust`) · `role` (`роль`: `list`, `create`, `perm`, `give`, `delete`) · `transfer` · `flag <flag> <on\|off>` · `addzone` (`зона`) · `zones` · `delzone` · `borders` (`границы`) · `why` (`почему`) · `trace` · `delete` (`удалить`) → `confirm` (`подтвердить`) |
 
-| Staff — `/claims` (op 3+) |
+| Staff — `/claims` (op 2+) |
 |---|
 | `reload` · `lang [ru\|en]` · `bypass` · `list <name>` · `delete <name> <claim>` · `here` · `manage <name> <claim>` · `flag <name> <flag> on\|off <claim>` · `/we …` |
 
@@ -202,7 +204,7 @@ For operators, `/claim bypass` works the same as `/claims bypass`.
 
 ```bash
 ./gradlew build   # JDK 21 → build/libs/bastionclaims-<version>+build.<N>.jar
-./gradlew test    # 72 unit tests
+./gradlew test    # 83 unit tests
 ```
 
 The config lives in `config/bastionclaims/config.json` (hot-reload) and the claims

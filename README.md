@@ -52,21 +52,21 @@ server — players join with an unmodified client and install nothing.
   server: Via translates their packets, and the mods work with them unchanged.
   BastionAC knows each player's real client version and adapts the checks that
   depend on it (clients older than 1.21.2 send no tick ends and no keys of their own).
-- **Running in production** on the MaxCora server: `MaxCore.mcje.in:36651`
-  (Java Edition 1.21.1 – 26.3, any launcher). You are welcome to join and try to break it.
+- **Running in production** on a live offline-mode server (Java Edition
+  1.21.1 – 26.3, any launcher).
 - **The published code can lag behind the live build.** For security reasons,
   updates reach this repository on a schedule and with a delay, so the server may run
   a newer and stronger build than the one published here.
-- In-game texts are in Russian (the server's language). Code comments and this
-  documentation are in English.
+- In-game texts support Russian and English (configurable live with `/bac lang`,
+  `/auth lang`, `/claims lang`). Code comments and this documentation are in English.
 
 ## Modules
 
 | Module | Version | In one line |
 |---|---|---|
-| [**BastionAuth**](BastionAuth) | 1.15.0 | Login and registration for offline-mode servers: Argon2id with a server pepper, a packet firewall before login, TOTP 2FA, multi-account detection with daily ledger recount, address bans (`/банip`) and full login IP history for staff dossiers, a growing per-IP account quota, sessions bound to IP, client profile and launcher installation. Before the password the player waits in spectator mode, away from their real location, and gets empty chunks instead of the world. |
-| [**BastionClaims**](BastionClaims) | 1.21.0 | Land claims protected by server-side mixins, not only client callbacks: pistons, fluids, hoppers, dispensers and crafters, explosions, fire (including extinguishing legacy lava/lightning fire on claims/spawn), projectiles, falling blocks, griefing mobs, allays, copper golems, portals, fishing rods, sculk. Member roles inside a claim, a protected spawn zone, teleport warmup integration, and flags split between owners and staff. Also includes an operator WorldEdit with undo. |
-| [**BastionAC**](BastionAC) | 4.0.0 | Anti-cheat engine: live checks with decay buffers, lag-compensated combat, protocol invariants, Meteor and Wurst signatures, and an **InfoShield** hiding enclosed ores, far/buried storage, walls-occluded players and items. **Argus 4.0** adds causal offline movement and combat prediction engines (59 features, `lab-4.0.0` FISTA prior), quantized single-use teleport handshake verification, and runtime spear-range/threading hardening without adding tick-thread lag. |
+| [**BastionAuth**](BastionAuth) | 2.0.0 | Login and registration for offline-mode servers: Argon2id with a server pepper, simplified single-argument `/reg <password>`, packet firewall before login, adaptive 4-tier AntiBot with GUI and virtual-map captcha, dual-window IP serial-registration limiter (`2` in `10` min, `3` in `60` min) with `/auth reglimit status\|clear`, TOTP 2FA, multi-account detection with daily ledger recount, address bans (`/банip`) and full login IP history, growing per-IP account quota, and sessions bound to IP, client profile and launcher installation. |
+| [**BastionClaims**](BastionClaims) | 1.21.0 | Land claims protected by server-side mixins, not only client callbacks: pistons, fluids, hoppers, dispensers and crafters, explosions, fire (including extinguishing legacy lava/lightning fire on claims/spawn), projectiles, falling blocks, griefing mobs (including enderman block pickup/placement), allays, copper golems, portals, fishing rods, sculk. Full-height 2D claims by default (3D in Advanced), `/приват` menu and built-in `/claim help` / `/приват помощь` with Russian subcommands, zone `resize`, `mobspawn` hostile-spawn flag, member roles, protected spawn zone, and operator WorldEdit with undo. |
+| [**BastionAC**](BastionAC) | 4.1.0 | Anti-cheat engine: 42 live checks (including elytra flight physics and wind-charge/explosion impulse tracking) with decay buffers, lag-compensated combat, protocol invariants, Meteor and Wurst signatures, and an **InfoShield** hiding enclosed ores, far/buried storage, walls-occluded players and items. **Argus 4.1** expands offline analysis to 64 features (`move.high_jump`, `move.vert_teleport`, `move.ground_spoof`, `elytra.*`), adds sliding `BurstWindow` burst detection, `ACT_KICK` / `Signal.Kind.AC_KICK` kick telemetry, and `onlyWeakPingGapSuspect` jitter protection without adding tick-thread lag. |
 
 Each mod works on its own. When they run together, they talk through soft
 reflection bridges, and no mod has a hard dependency on another:
@@ -76,7 +76,7 @@ reflection bridges, and no mod has a hard dependency on another:
 | BastionAuth → BastionAC | graded account links (`noteLinkedAccount`); a warning before a player leaves limbo (`expectServerMove`), so the move is not a teleport |
 | BastionAC → BastionAuth | whether a player is still held before login (checks stand down); the client brand captured at configuration; the link ledger, read and given verdicts from the `/bac` network tab |
 | BastionClaims → BastionAuth | the code word, required before a claim is transferred or deleted; a broken bridge fails closed |
-| BastionClaims ↔ MaxCore | Claims reads MaxCore's build mode (builders get WorldEdit under its creative block rules); MaxCore reads the sidebar line (`ClaimApi.statusLine`) and arrests claims for unpaid land tax (`taxRoll`, `setArrested`) |
+| BastionClaims ↔ external mods | optional reflection API (`ClaimApi`) for sidebar status lines (`statusLine`), claim tax rolls (`taxRoll`) and arrest locks (`setArrested`), plus build-mode WorldEdit rules |
 
 A missing mod simply leaves its bridge off.
 
@@ -86,15 +86,15 @@ A missing mod simply leaves its bridge off.
 flowchart LR
     C([Vanilla client]) -->|every packet| FW
     subgraph Auth [BastionAuth]
-        FW[Packet firewall<br/>whitelist until login] --> LG[Login / register<br/>Argon2id + pepper, 2FA]
+        FW[Packet firewall<br/>whitelist until login] --> LG[Login / register<br/>AntiBot · Argon2id + pepper, 2FA]
         LG --> LK[(Account-link ledger)]
     end
     LG -->|authenticated| W((World))
     W --> AC
     subgraph AC [BastionAC]
-        CH[41 checks] --> VL[Buffers → violation levels<br/>with decay] --> ACT[Alert · mitigate · kick<br/>tempban ladder]
+        CH[42 checks] --> VL[Buffers → violation levels<br/>with decay] --> ACT[Alert · mitigate · kick<br/>tempban ladder]
         CH --> TL[(Session telemetry)]
-        VL -->|alerts, EDR chains,<br/>suspicious moments| AR[Argus: features vs.<br/>server norms → verdict]
+        VL -->|alerts, kicks, EDR chains,<br/>suspicious moments| AR[Argus: features vs.<br/>server norms → verdict]
         TL --> AR
     end
     W --> CL
@@ -145,7 +145,7 @@ To install, put the jar into the server's `mods/` folder next to
 
 ## Tests
 
-The repository has 535 unit tests: 112 in BastionAuth, 72 in BastionClaims and 351
+The repository has 614 unit tests: 130 in BastionAuth, 83 in BastionClaims and 401
 in BastionAC. Run them with `./gradlew test` in a module folder.
 The Argus model is trained and measured on the Argus Lab bench
 (`./gradlew argusLab` in `BastionAC`).

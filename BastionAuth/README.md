@@ -33,10 +33,22 @@ prove who is who, and until it has, the connection must not be able to do anythi
   or game mode. After the password they return to their real place and mode; a
   player who left riding sits back on their vehicle only then.
 
-**Brute force and flood**
+**Brute force, AntiBot and flood**
 - Limits on failed logins per connection, per account (a lock that survives
   restarts) and per IP (sliding window).
 - A limit on joins per IP per minute.
+- **Adaptive 4-tier AntiBot (`GREEN → YELLOW → ORANGE → RED`) + Captcha.**
+  Registered accounts always bypass it. New connections receive a passive risk
+  score (random name patterns, missing ServerListPing, `/24` bursts, known bot
+  signatures) and escalate automatically under waves or bot-farm clustering:
+  - **`GuiCaptcha`** — a 3×9 chest menu picking one target from 30 semantic
+    categories (a second miss escalates to Map captcha);
+  - **`MapCaptcha`** — a virtual packet-only 128×128 map (no `map_*.dat` files)
+    with a 4-character code answered in chat or via `/captcha <code>`.
+- **Dual-window IP serial-registration limiter.** Caps rapid serial registrations
+  from one IP to **2 in 10 minutes** and **3 in 60 minutes** (in-memory sliding
+  windows checked before Argon2id hashing, with rollback on failed commit).
+  Managed with `/auth reglimit status|clear`.
 - **A growing per-IP account quota.** The first accounts register at once; each
   further one opens a week after the previous, then two weeks, three… A household
   or a shared NAT can still grow over time; a farm of alts cannot be made in an evening.
@@ -99,7 +111,8 @@ sequenceDiagram
 
 | Player | |
 |---|---|
-| `/register <pw> <pw>` (`/reg`), `/login <pw> [code]` (`/l`) | Register / log in |
+| `/register <pw>` (`/reg <pw>`), `/login <pw> [code]` (`/l`) | Register (1 argument; optional `<pw> <pw>` also accepted) / log in |
+| `/captcha [code]` (`/капча [код]`) | Reopen/redraw AntiBot captcha or submit the 4-char Map captcha code |
 | `/logout`, `/changepassword <old> <new> <new>` (`/changepw`) | Session and password |
 | `/agreement [read\|accept\|books]` (`/соглашение`) | Server rules |
 | `/2fa` · `включить` · `подтвердить <code>` · `выключить <code>` · `коды <code>` · `<code>` | Two-factor authentication; a bare code is the second login step |
@@ -112,6 +125,8 @@ sequenceDiagram
 | `/auth unlock <name>`, `/auth unregister <name>`, `/auth 2fa reset <name>` | Recovery |
 | `/auth sessions clear` | Drop all IP sessions |
 | `/auth strict [on\|off]` | Strict login for yourself as an operator (always ask for the password) |
+| `/auth antibot status\|mode <auto\|off\|yellow\|orange\|red>\|allow <name>\|clear\|ban-bot <name>` | AntiBot status, manual tier/mode, one-time bypass, reset blocks, ban bot signatures |
+| `/auth reglimit status\|clear` | Dual-window IP serial-registration limiter status and reset |
 | `/связи` (`/links`) — the queue of undecided links; `/связи <name>` | Account links and their verdicts |
 | `/связи доверять\|наблюдать\|мульти\|сброс <a> <b> [note]`, `/связи доверять-все <name>` | Record a verdict on a pair, or trust all of an account's links |
 | `/auth reload` | Reload the config |
@@ -124,7 +139,7 @@ sequenceDiagram
 
 | Key | Default | Meaning |
 |---|---|---|
-| `general.loginTimeoutSeconds` | 60 | time to log in before a kick |
+| `general.loginTimeoutSeconds` | 180 | time to log in before a kick |
 | `general.agreementTimeoutSeconds` | 600 | separate time to read and accept the rules; the login clock starts after |
 | `general.maxLoginTriesPerConnection` | 3 | wrong passwords per connection before a kick |
 | `general.usernameRegex` | `^[A-Za-z0-9_]{3,16}$` | allowed names |
@@ -138,6 +153,12 @@ sequenceDiagram
 | `bruteForce.maxJoinsPerIpPerMinute` | 6 | join flood guard |
 | `bruteForce.maxAccountsPerIp` / `extraAccountWaitDays` / `maxAccountsPerIpHard` | 5 / 7 / 0 | free accounts per IP, the waiting step, an absolute ceiling (0 = none) |
 | `bruteForce.quotaIgnoresDormantDays` | 30 | accounts unused this long are not counted |
+| `bruteForce.ipRegisterRateLimitEnabled` | true | enables the dual-window IP serial-registration limiter |
+| `bruteForce.maxRegistrationsPerIpShort` / `registrationShortWindowMinutes` | 2 / 10 | short window: max 2 registrations per IP in 10 minutes |
+| `bruteForce.maxRegistrationsPerIpLong` / `registrationLongWindowMinutes` | 3 / 60 | long window: max 3 registrations per IP in 60 minutes |
+| `antiBot.enabled` / `riskCaptchaThreshold` / `captchaTimeoutSeconds` | true / 50 / 45 | adaptive 4-tier AntiBot and GUI/Map captcha settings |
+| `antiBot.yellowThresholdMin` / `orangeThresholdMin` / `redThresholdPer10s` | 8 / 16 / 40 | automatic tier escalation thresholds |
+| `antiBot.subnetFailLimit` / `subnetBlockMinutes` | 3 / 15 | temporary `/24` subnet block on repeated captcha failures |
 | `session.ttlMinutes` | 360 | session resume window; sessions survive restarts |
 | `session.opStrictOptional` | true | each operator picks `/auth strict on\|off`; false = operators never resume a session |
 | `twoFactor.codeTimeoutSeconds` / `maxTries` / `window` / `backupCodes` | 90 / 5 / ±1 step / 8 | TOTP |
@@ -208,6 +229,18 @@ Tables: `users`, `sessions`, `audit_log` (kept 90 days), `device_fingerprints`,
 `agreement_acceptance`, `totp`, `op_prefs`. If authentication cannot start, the
 server does not start either.
 
+### What's new in 2.0.0
+
+- **Simplified single-argument registration:** `/reg <password>` (`/register <password>`)
+  no longer requires typing the password twice (the legacy 2-argument form is still accepted).
+- **Adaptive 4-tier AntiBot + Captcha:** `GREEN → YELLOW → ORANGE → RED` adaptive
+  shield with passive risk scoring, bot-farm clustering detection, `GuiCaptcha` (3×9
+  semantic item picker), packet-only `MapCaptcha` (4-char 128×128 virtual map), and
+  `/auth antibot status|mode|allow|clear|ban-bot`.
+- **Dual-window IP serial-registration limiter:** `DualWindowRegistrationLimiter` limits
+  serial registrations per IP to **2 in 10 minutes** and **3 in 60 minutes** before
+  Argon2id hashing (with atomic reserve + rollback), managed via `/auth reglimit status|clear`.
+
 ### What's new in 1.15.0
 
 - **Staff dossier and address bans:** full per-login address history (`ip_history`)
@@ -245,7 +278,7 @@ warns it before moving a player out of limbo.
 
 ```bash
 ./gradlew build   # JDK 21 → build/libs/bastionauth-<version>+build.<N>.jar
-./gradlew test    # 112 unit tests
+./gradlew test    # 130 unit tests
 ```
 
 The jar bundles BouncyCastle 1.79, sqlite-jdbc 3.47.1.0 and ZXing 3.5.3. Fabric
