@@ -45,10 +45,8 @@ public final class ArgusMenu {
         long dayAgo = System.currentTimeMillis() - 86_400_000L;
         if (!all) cases.removeIf(c -> !c.open() && c.label == CaseFile.Label.NONE && !c.awaitsDecision()
                 && c.closedAt < dayAgo);
-        // Open and suspicious first, then newest.
-        cases.sort(Comparator.<CaseFile>comparingInt(c -> c.open() ? 0 : 1)
-                .thenComparingInt(c -> -c.verdict.ordinal())
-                .thenComparingLong(c -> -Math.max(c.lastSignalAt, c.lastAnalyzedAt)));
+        // Strict newest-to-oldest order so cases are never scrambled across days.
+        cases.sort(Comparator.comparingLong((CaseFile c) -> Math.max(c.openedAt, Math.max(c.lastSignalAt, c.lastAnalyzedAt))).reversed());
         int pages = Math.max(1, (cases.size() + PAGE - 1) / PAGE);
         int p = Math.max(0, Math.min(page, pages - 1));
         ChestGui gui = new ChestGui(TextFmt.literal(Lang.t("&8[&5Аргус&8] &7Дела &8(&f") + cases.size() + "&8)"), 6);
@@ -110,11 +108,16 @@ public final class ArgusMenu {
     // ---------------------------------------------------------------- one case
 
     public static void openCase(ServerPlayerEntity admin, String id) {
+        openCase(admin, id, () -> open(admin));
+    }
+
+    public static void openCase(ServerPlayerEntity admin, String id, Runnable back) {
         CaseFile c = Argus.get(id);
         if (c == null) {
             admin.sendMessage(TextFmt.literal(Lang.t("&c[Аргус] Дело #") + id + Lang.t(" не найдено")), false);
             return;
         }
+        Runnable actualBack = back != null ? back : () -> open(admin);
         ChestGui gui = new ChestGui(TextFmt.literal(Lang.t("&8[&5Аргус&8] &7Дело &f#") + c.id + " &7— &f" + c.name), 6);
 
         List<String> head = new ArrayList<>();
@@ -228,15 +231,18 @@ public final class ArgusMenu {
         if (online) {
             gui.button(40, GuiItems.item(Items.PLAYER_HEAD, Lang.t("&aКарточка игрока"), Lang.t("&8онлайн")),
                     () -> ACPlayerMenu.openCard(admin, uuid));
+        } else {
+            gui.button(40, GuiItems.item(Items.KNOWLEDGE_BOOK, Lang.t("&6📂 Досье игрока"), Lang.t("&8офлайн")),
+                    () -> ACDossierMenu.open(admin, uuid, c.name));
         }
-        gui.button(49, GuiItems.back(Lang.t("к делам")), () -> open(admin));
+        gui.button(49, GuiItems.back(Lang.t("назад")), actualBack);
         gui.fill(GuiItems.filler());
         gui.open(admin);
     }
 
     /** Cases of one player, from the player card. */
     static void openPlayer(ServerPlayerEntity admin, UUID uuid, String name) {
-        openPlayer(admin, uuid, name, () -> ACPlayerMenu.openCard(admin, uuid));
+        openPlayer(admin, uuid, name, () -> ACPlayerMenu.openCardOrDossier(admin, uuid, name));
     }
 
     /** As above, with where "back" leads (the alert history for a player who is offline). */
@@ -248,7 +254,7 @@ public final class ArgusMenu {
         for (CaseFile c : cases) {
             if (slot >= 27) break;
             if (moving(c)) live(admin, gui, slot, c.id, false);
-            gui.button(slot++, caseIcon(c), () -> openCase(admin, c.id));
+            gui.button(slot++, caseIcon(c), () -> openCase(admin, c.id, () -> openPlayer(admin, uuid, name, back)));
         }
         gui.button(31, GuiItems.item(Items.SPYGLASS, Lang.t("&5Начать расследование"),
                 Lang.t("&7В сети — последний час телеметрии,"), Lang.t("&7не в сети — последняя сессия ") + name + "."),

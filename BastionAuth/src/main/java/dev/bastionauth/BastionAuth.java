@@ -156,6 +156,39 @@ public final class BastionAuth implements DedicatedServerModInitializer {
         }
     }
 
+    /** Archives and removes one pair from the active ledger (may re-form if the same client rejoins). */
+    public static boolean deleteLink(String uuidA, String uuidB, String by, String reason) {
+        AuthManager m = manager;
+        if (m == null) return false;
+        try {
+            return m.deleteLink(java.util.UUID.fromString(uuidA), java.util.UUID.fromString(uuidB), by, reason);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Archives and removes all links involving {@code uuid}. Returns rows removed. */
+    public static int deleteAllLinksOf(String uuid, String by, String reason) {
+        AuthManager m = manager;
+        if (m == null) return 0;
+        try {
+            return m.deleteAllLinksOf(java.util.UUID.fromString(uuid), by, reason);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** Archives all links of {@code uuid} and wipes its stored correlation footprints. */
+    public static int purgeAccountLinks(String uuid, String by, String reason) {
+        AuthManager m = manager;
+        if (m == null) return 0;
+        try {
+            return m.purgeAccountLinks(java.util.UUID.fromString(uuid), by, reason);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
     // ------------------------------------------------------------------
     // 1.15: the staff dossier and address bans, for BastionAC's panel and MaxCore
     // ------------------------------------------------------------------
@@ -267,6 +300,29 @@ public final class BastionAuth implements DedicatedServerModInitializer {
     }
 
     /**
+     * BastionAC bridge: arms short-term anti-evasion IP quarantine after a cheat
+     * or ban-evasion punishment. Safe no-op when BastionAuth is not initialised.
+     */
+    public static void notifyCheatBan(String uuid, String name, String rawIp, long quarantineMinutes, String reason) {
+        AuthManager m = manager;
+        if (m == null) return;
+        try {
+            m.notifyCheatBan(uuid, name, rawIp, quarantineMinutes, reason);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** BastionAC bridge: clears IP quarantine armed for {@code uuid} (unban / false ban). */
+    public static void clearCheatBan(String uuid) {
+        AuthManager m = manager;
+        if (m == null) return;
+        try {
+            m.clearCheatBan(uuid);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
      * BastionAC bridge, called by the link analysis when a graded account
      * link (LIKELY/CONFIRMED) is confirmed. Carries the signals the grade
      * was built from so the anti-cheat's "Сеть" tab shows WHY the link
@@ -353,6 +409,9 @@ public final class BastionAuth implements DedicatedServerModInitializer {
         ServerMessageEvents.ALLOW_CHAT_MESSAGE.register((message, sender, params) -> {
             if (isBlocked(sender)) {
                 AuthManager m = manager;
+                if (m != null && dev.bastionauth.core.BotCaptcha.handleAnswer(sender, message.getContent().getString(), m)) {
+                    return false;
+                }
                 if (m != null) m.warnChatBlocked(sender);
                 return false;
             }

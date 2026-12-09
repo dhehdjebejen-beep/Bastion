@@ -77,9 +77,32 @@ public final class Limbo {
         return REAL.containsKey(id);
     }
 
-    /** Above the spawn of the player's own world: nothing there belongs to anybody. */
-    private static double[] skyOf(ServerPlayerEntity p) {
-        ServerWorld w = p.getEntityWorld();
+    /**
+     * Whether a world key belongs to a non-vanilla dimension (such as a minigame
+     * arena: {@code gulagescape:*}, {@code bedwars:*}, {@code siege:*},
+     * {@code skywars:*}, {@code hideseek:*}, {@code hungergames:*},
+     * {@code tntgames:*}, {@code ksk:*}, etc.). Auth limbo must never trap a
+     * player inside a minigame arena; such connections are redirected to
+     * Overworld limbo.
+     */
+    static boolean shouldRedirectToOverworldId(net.minecraft.util.Identifier id) {
+        return id != null && !"minecraft".equals(id.getNamespace());
+    }
+
+    static boolean shouldRedirectToOverworld(net.minecraft.registry.RegistryKey<World> key) {
+        if (key == null) return false;
+        if (key == World.OVERWORLD || key == World.NETHER || key == World.END) return false;
+        return shouldRedirectToOverworldId(key.getValue());
+    }
+
+    /** Safe ground spawn in the given world (used as return point when leaving a non-vanilla dimension). */
+    private static double[] spawnOf(ServerWorld w, float yaw) {
+        var spawn = w.getSpawnPoint().getPos();
+        return new double[]{spawn.getX() + 0.5, spawn.getY(), spawn.getZ() + 0.5, yaw, 0.0};
+    }
+
+    /** Above the spawn of the given world: nothing there belongs to anybody. */
+    private static double[] skyOf(ServerWorld w, float yaw) {
         double x = 0.5, z = 0.5;
         if (w.getRegistryKey() == World.OVERWORLD) {
             var spawn = w.getSpawnPoint().getPos();
@@ -88,20 +111,47 @@ public final class Limbo {
         }
         AuthManager m = BastionAuth.manager();
         int below = m == null ? 2 : Math.max(1, Math.min(32, m.config().protection.limboBelowTop));
-        return new double[]{x, w.getTopYInclusive() - below, z, p.getYaw(), 30.0};
+        return new double[]{x, w.getTopYInclusive() - below, z, yaw, 30.0};
+    }
+
+    /** Above the spawn of the player's own world: nothing there belongs to anybody. */
+    private static double[] skyOf(ServerPlayerEntity p) {
+        return skyOf(p.getEntityWorld(), p.getYaw());
     }
 
     /**
      * At the very start of {@code onPlayerConnect}: the saved position is
      * already loaded, nothing has been sent yet. The player is moved without a
      * packet — the join packets then carry the limbo position.
+     *
+     * <p>If the player logged out inside a non-vanilla dimension (e.g. a
+     * minigame arena), the player is switched to {@link World#OVERWORLD} before
+     * any join packet is built so limbo and post-auth return both happen in the
+     * overworld rather than inside an arena.
      */
     public static void atConnect(ServerPlayerEntity p) {
         if (!enabled() || p == null) return;
         UUID id = p.getUuid();
         if (REAL.containsKey(id)) return;
-        double[] real = {p.getX(), p.getY(), p.getZ(), p.getYaw(), p.getPitch()};
-        double[] sky = skyOf(p);
+        ServerWorld world = p.getEntityWorld();
+        double[] real;
+        double[] sky;
+        if (world != null && shouldRedirectToOverworld(world.getRegistryKey())) {
+            ServerWorld overworld = world.getServer() == null ? null : world.getServer().getOverworld();
+            if (overworld != null) {
+                BastionAuth.LOGGER.info("{} joined in non-vanilla world {}: moving auth limbo to overworld",
+                        p.getGameProfile().name(), world.getRegistryKey().getValue());
+                p.setServerWorld(overworld);
+                real = spawnOf(overworld, p.getYaw());
+                sky = skyOf(overworld, p.getYaw());
+            } else {
+                real = new double[]{p.getX(), p.getY(), p.getZ(), p.getYaw(), p.getPitch()};
+                sky = skyOf(p);
+            }
+        } else {
+            real = new double[]{p.getX(), p.getY(), p.getZ(), p.getYaw(), p.getPitch()};
+            sky = skyOf(p);
+        }
         REAL.put(id, real);
         SKY.put(id, sky);
         p.refreshPositionAndAngles(sky[0], sky[1], sky[2], (float) sky[3], (float) sky[4]);
@@ -112,12 +162,30 @@ public final class Limbo {
         if (!enabled() || p == null) return;
         UUID id = p.getUuid();
         if (REAL.containsKey(id)) return;
-        double[] real = {p.getX(), p.getY(), p.getZ(), p.getYaw(), p.getPitch()};
-        double[] sky = skyOf(p);
+        ServerWorld world = p.getEntityWorld();
+        ServerWorld targetWorld = world;
+        double[] real;
+        double[] sky;
+        if (world != null && shouldRedirectToOverworld(world.getRegistryKey())) {
+            ServerWorld overworld = world.getServer() == null ? null : world.getServer().getOverworld();
+            if (overworld != null) {
+                BastionAuth.LOGGER.info("{} entering auth limbo from non-vanilla world {}: moving to overworld",
+                        p.getGameProfile().name(), world.getRegistryKey().getValue());
+                targetWorld = overworld;
+                real = spawnOf(overworld, p.getYaw());
+                sky = skyOf(overworld, p.getYaw());
+            } else {
+                real = new double[]{p.getX(), p.getY(), p.getZ(), p.getYaw(), p.getPitch()};
+                sky = skyOf(p);
+            }
+        } else {
+            real = new double[]{p.getX(), p.getY(), p.getZ(), p.getYaw(), p.getPitch()};
+            sky = skyOf(p);
+        }
         REAL.put(id, real);
         SKY.put(id, sky);
         expectServerMove(p);
-        p.teleport(p.getEntityWorld(), sky[0], sky[1], sky[2], Set.of(), (float) sky[3], (float) sky[4], false);
+        p.teleport(targetWorld, sky[0], sky[1], sky[2], Set.of(), (float) sky[3], (float) sky[4], false);
     }
 
     /**
@@ -208,7 +276,13 @@ public final class Limbo {
         if (real == null) return;
         clearPlatform(p, sky);
         expectServerMove(p);
-        p.teleport(p.getEntityWorld(), real[0], real[1], real[2], Set.of(), (float) real[3], (float) real[4], false);
+        boolean moved = p.teleport(p.getEntityWorld(), real[0], real[1], real[2], Set.of(), (float) real[3], (float) real[4], false);
+        if (!moved || Math.abs(p.getY() - real[1]) > 1.0) {
+            p.refreshPositionAndAngles(real[0], real[1], real[2], (float) real[3], (float) real[4]);
+            if (p.networkHandler != null) {
+                p.networkHandler.requestTeleport(real[0], real[1], real[2], (float) real[3], (float) real[4]);
+            }
+        }
         sendMaskedForReal(p);
         // The vehicle it came with goes into the world now, with the player on it.
         Held held = HELD.get(id);

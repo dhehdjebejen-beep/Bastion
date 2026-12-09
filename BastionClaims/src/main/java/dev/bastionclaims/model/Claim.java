@@ -104,6 +104,8 @@ public final class Claim {
     public boolean guestDoors = false;
     /** Let non-members right-click entities: villagers, horses, boats, frames. */
     public boolean guestEntities = false;
+    /** Optional flag: when true, natural hostile mob spawns inside this claim are denied. */
+    public boolean denyHostileSpawns = false;
 
     /**
      * Under arrest: nobody, the owner included, may enter, build or open
@@ -226,6 +228,17 @@ public final class Claim {
             if (b.contains(x, y, z)) return true;
         }
         return false;
+    }
+
+    /** 0-based zone index containing (x, y, z): 0 = primary, 1+ = extraZones, -1 = none. */
+    public int zoneIndexAt(int x, int y, int z) {
+        if (x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ) return 0;
+        if (extraZones != null) {
+            for (int i = 0; i < extraZones.size(); i++) {
+                if (extraZones.get(i).contains(x, y, z)) return i + 1;
+            }
+        }
+        return -1;
     }
 
     public boolean contains(String dimension, int x, int y, int z) {

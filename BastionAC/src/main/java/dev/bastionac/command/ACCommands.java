@@ -271,10 +271,13 @@ public final class ACCommands {
         boolean live = dev.bastionac.core.Proactive.enabled();
         int enforced = dev.bastionac.core.Proactive.enforcedCount(System.currentTimeMillis());
         String state = !p.enabled ? Lang.t("&7выключен") : live ? Lang.t("&aвключён") : Lang.t("&cвключён, но Аргус не работает — проверки действуют как обычно");
+        String banMins = p.banMinMinutes == Math.rint(p.banMinMinutes)
+                ? String.valueOf((int) p.banMinMinutes)
+                : String.format(java.util.Locale.ROOT, "%.1f", p.banMinMinutes);
         src.sendFeedback(() -> dev.bastionac.core.TextFmt.literal(String.format(java.util.Locale.ROOT,
                 Lang.t("&5[Аргус] &7Проактивный режим: %s&7. Санкции с оценки &f%.0f%% &7на &f%d мин&7, "
-                        + "первый взгляд через &f%d с&7, бан от &f%d мин &7данных. Сейчас под санкциями: &f%d"),
-                state, p.enforceScore * 100, p.enforceMinutes, p.firstLookSeconds, p.banMinMinutes, enforced)), on != null);
+                        + "первый взгляд через &f%d с&7, бан от &f%s мин &7данных. Сейчас под санкциями: &f%d"),
+                state, p.enforceScore * 100, p.enforceMinutes, p.firstLookSeconds, banMins, enforced)), on != null);
         return 1;
     }
 

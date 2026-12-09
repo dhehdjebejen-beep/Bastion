@@ -41,15 +41,24 @@ public final class AuthCommands {
             m.logout(ctx.getSource().getPlayerOrThrow());
             return 1;
         }));
+        dispatcher.register(buildCaptcha("капча"));
+        dispatcher.register(buildCaptcha("captcha"));
         dispatcher.register(adminTree());
         TwoFactorCommands.register(dispatcher);
         LinkCommands.register(dispatcher);
     }
 
-    private static LiteralArgumentBuilder<ServerCommandSource> buildRegister(String name) {
-        return literal(name)
-                .then(argument(Lang.arg("пароль"), word())
-                        .then(argument(Lang.arg("повтор"), word())
+    static LiteralArgumentBuilder<ServerCommandSource> buildRegister(String name) {
+        return LiteralArgumentBuilder.<ServerCommandSource>literal(name)
+                .then(com.mojang.brigadier.builder.RequiredArgumentBuilder.<ServerCommandSource, String>argument(Lang.arg("пароль"), word())
+                        .executes(ctx -> {
+                            AuthManager m = BastionAuth.manager();
+                            if (m == null) return 0;
+                            m.tryRegister(ctx.getSource().getPlayerOrThrow(),
+                                    getString(ctx, Lang.arg("пароль")));
+                            return 1;
+                        })
+                        .then(com.mojang.brigadier.builder.RequiredArgumentBuilder.<ServerCommandSource, String>argument(Lang.arg("повтор"), word())
                                 .executes(ctx -> {
                                     AuthManager m = BastionAuth.manager();
                                     if (m == null) return 0;
@@ -91,6 +100,24 @@ public final class AuthCommands {
                                                     getString(ctx, Lang.arg("повтор")));
                                             return 1;
                                         }))));
+    }
+
+    private static LiteralArgumentBuilder<ServerCommandSource> buildCaptcha(String name) {
+        return literal(name)
+                .executes(ctx -> {
+                    AuthManager m = BastionAuth.manager();
+                    if (m == null) return 0;
+                    dev.bastionauth.core.BotCaptcha.reopenOrRefresh(ctx.getSource().getPlayerOrThrow(), m);
+                    return 1;
+                })
+                .then(argument(Lang.arg("код"), word()).executes(ctx -> {
+                    AuthManager m = BastionAuth.manager();
+                    if (m == null) return 0;
+                    dev.bastionauth.core.BotCaptcha.handleAnswer(
+                            ctx.getSource().getPlayerOrThrow(),
+                            getString(ctx, Lang.arg("код")), m);
+                    return 1;
+                }));
     }
 
     /** The accept action, shared by every spelling of it. */
@@ -267,6 +294,50 @@ public final class AuthCommands {
                             AuthManager m = BastionAuth.manager();
                             if (m == null) return 0;
                             m.adminLanguage(ctx.getSource(), getString(ctx, Lang.arg("язык")));
+                            return 1;
+                        })))
+                .then(literal("antibot").requires(op)
+                        .then(literal("status").executes(ctx -> {
+                            AuthManager m = BastionAuth.manager();
+                            if (m == null) return 0;
+                            m.adminAntiBotStatus(ctx.getSource());
+                            return 1;
+                        }))
+                        .then(literal("mode").then(argument("mode", word()).executes(ctx -> {
+                            AuthManager m = BastionAuth.manager();
+                            if (m == null) return 0;
+                            m.adminAntiBotMode(ctx.getSource(), getString(ctx, "mode"));
+                            return 1;
+                        })))
+                        .then(literal("allow").then(argument(Lang.arg("ник"), word()).executes(ctx -> {
+                            AuthManager m = BastionAuth.manager();
+                            if (m == null) return 0;
+                            m.adminAntiBotAllow(ctx.getSource(), getString(ctx, Lang.arg("ник")));
+                            return 1;
+                        })))
+                        .then(literal("clear").executes(ctx -> {
+                            AuthManager m = BastionAuth.manager();
+                            if (m == null) return 0;
+                            m.adminAntiBotClear(ctx.getSource());
+                            return 1;
+                        }))
+                        .then(literal("ban-bot").then(argument(Lang.arg("ник"), word()).executes(ctx -> {
+                            AuthManager m = BastionAuth.manager();
+                            if (m == null) return 0;
+                            m.adminAntiBotBanBot(ctx.getSource(), getString(ctx, Lang.arg("ник")));
+                            return 1;
+                        }))))
+                .then(literal("reglimit").requires(op)
+                        .then(literal("status").executes(ctx -> {
+                            AuthManager m = BastionAuth.manager();
+                            if (m == null) return 0;
+                            m.adminRegLimitStatus(ctx.getSource());
+                            return 1;
+                        }))
+                        .then(literal("clear").executes(ctx -> {
+                            AuthManager m = BastionAuth.manager();
+                            if (m == null) return 0;
+                            m.adminRegLimitClear(ctx.getSource());
                             return 1;
                         })))
                 .then(literal("reload").requires(op).executes(ctx -> {

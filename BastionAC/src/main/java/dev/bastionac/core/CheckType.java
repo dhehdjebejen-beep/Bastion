@@ -69,7 +69,9 @@ public enum CheckType {
     /** An attack on an entity the client was never sent — a predicted id (CrystalAura "predict"). */
     ENTITYPREDICT,
     /** A block clicked (opened, flicked, placed against) through another block the client's own ray would have stopped at. */
-    INTERACTWALLS;
+    INTERACTWALLS,
+    /** Elytra flight physics, rocket tracking, speed/energy envelope and bounce spam. */
+    ELYTRA;
 
     public final String key = name().toLowerCase(Locale.ROOT);
 }

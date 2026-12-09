@@ -86,6 +86,10 @@ public final class AuthLinks {
     private static volatile boolean dossierResolved;
     private static volatile java.lang.reflect.Method dossier;
     private static volatile java.lang.reflect.Method banAddresses;
+    private static volatile java.lang.reflect.Method notifyCheatBan;
+    private static volatile java.lang.reflect.Method clearCheatBan;
+    private static volatile java.lang.reflect.Method deleteLink;
+    private static volatile java.lang.reflect.Method deleteAllLinksOf;
 
     private static synchronized void resolveDossier() {
         if (dossierResolved) return;
@@ -94,9 +98,50 @@ public final class AuthLinks {
             Class<?> cls = Class.forName("dev.bastionauth.BastionAuth");
             dossier = cls.getMethod("dossier", String.class);
             banAddresses = cls.getMethod("banAddresses", String.class, long.class, String.class, String.class);
+            try {
+                notifyCheatBan = cls.getMethod("notifyCheatBan",
+                        String.class, String.class, String.class, long.class, String.class);
+                clearCheatBan = cls.getMethod("clearCheatBan", String.class);
+            } catch (Throwable ignored) {
+                notifyCheatBan = null;
+                clearCheatBan = null;
+            }
+            try {
+                deleteLink = cls.getMethod("deleteLink", String.class, String.class, String.class, String.class);
+                deleteAllLinksOf = cls.getMethod("deleteAllLinksOf", String.class, String.class, String.class);
+            } catch (Throwable ignored) {
+                deleteLink = null;
+                deleteAllLinksOf = null;
+            }
         } catch (Throwable t) {
             dossier = null;
             banAddresses = null;
+            notifyCheatBan = null;
+            clearCheatBan = null;
+            deleteLink = null;
+            deleteAllLinksOf = null;
+        }
+    }
+
+    /** Notifies BastionAuth about a cheat/evasion ban so short-term IP quarantine can arm. */
+    public static void notifyCheatBan(java.util.UUID uuid, String name, String rawIp, long quarantineMinutes, String reason) {
+        if (uuid == null || quarantineMinutes <= 0) return;
+        resolveDossier();
+        if (notifyCheatBan == null) return;
+        try {
+            notifyCheatBan.invoke(null, uuid.toString(), name, rawIp, quarantineMinutes, reason);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Clears IP quarantine in BastionAuth when an account is unbanned or forgiven. */
+    public static void clearCheatBan(java.util.UUID uuid) {
+        if (uuid == null) return;
+        resolveDossier();
+        if (clearCheatBan == null) return;
+        try {
+            clearCheatBan.invoke(null, uuid.toString());
+        } catch (Throwable ignored) {
         }
     }
 
@@ -200,6 +245,35 @@ public final class AuthLinks {
         if (setAll == null) return 0;
         try {
             Object n = setAll.invoke(null, uuid, verdict, by, note);
+            return n instanceof Integer i ? i : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** Whether the connected BastionAuth supports deleting links from the register. */
+    public static boolean canDelete() {
+        resolveDossier();
+        return deleteLink != null;
+    }
+
+    /** Archives and removes one pair from the active ledger (may re-form if the same client rejoins). */
+    public static boolean deleteLink(String uuidA, String uuidB, String by, String reason) {
+        resolveDossier();
+        if (deleteLink == null) return false;
+        try {
+            return Boolean.TRUE.equals(deleteLink.invoke(null, uuidA, uuidB, by, reason));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Archives and removes all links involving {@code uuid}. Returns rows removed. */
+    public static int deleteAllLinks(String uuid, String by, String reason) {
+        resolveDossier();
+        if (deleteAllLinksOf == null) return 0;
+        try {
+            Object n = deleteAllLinksOf.invoke(null, uuid, by, reason);
             return n instanceof Integer i ? i : 0;
         } catch (Throwable t) {
             return 0;

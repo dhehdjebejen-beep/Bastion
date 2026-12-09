@@ -19,6 +19,7 @@
     "FlowableFluidMixin",
     "FrostWalkerMixin",
     "HopperBlockEntityMixin",
+    "HostileSpawnMixin",
     "LavaFireMixin",
     "LightningMixin",
     "MobGriefMixins$BreakDoor",

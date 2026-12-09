@@ -83,4 +83,38 @@ class InteractWallsShapeTest {
             }
         }
     }
+
+    @Test
+    void advancePastVoxelExitsCropBlockInOneStep() {
+        BlockPos crop = new BlockPos(41, 66, 208);
+        Vec3d hit = new Vec3d(41.35, 66.55, 208.45);
+        Vec3d dirUnit = new Vec3d(0.45, -0.78, -0.43).normalize();
+        Vec3d next = WorldChecks.advancePastVoxel(hit, dirUnit, crop);
+        // Must step past the 1x1x1 voxel boundary along at least one axis instead of stalling by 0.01
+        assertTrue(next.distanceTo(hit) > 0.05, "must exit crop voxel in one step, moved " + next.distanceTo(hit));
+        assertTrue(next.y < 66.0 || next.x >= 42.0 || next.z < 208.0, "must leave voxel bounds: " + next);
+    }
+
+    @Test
+    void singleModerateTimerBurstBuffersWhileRepeatedOrHeavyBurstsFlag() {
+        dev.bastionac.core.PlayerData pd = new dev.bastionac.core.PlayerData(java.util.UUID.randomUUID(), "TimerTest");
+        // Single post-login catch-up (~430 ms): buffered, not an immediate alert
+        org.junit.jupiter.api.Assertions.assertFalse(MovementChecks.shouldFlagTimer(pd, 430.0));
+        // Second episode (real x1.1 timer): confirmed
+        assertTrue(MovementChecks.shouldFlagTimer(pd, 430.0));
+        // Severe burst (>= 800 ms): flags immediately
+        dev.bastionac.core.PlayerData heavy = new dev.bastionac.core.PlayerData(java.util.UUID.randomUUID(), "HeavyTimer");
+        assertTrue(MovementChecks.shouldFlagTimer(heavy, 850.0));
+    }
+
+    @Test
+    void speedLimitDropAndInteractProbePointsCoverEdgeSlits() {
+        assertTrue(MovementChecks.isSpeedLimitDrop(0.65, 0.05));
+        org.junit.jupiter.api.Assertions.assertFalse(MovementChecks.isSpeedLimitDrop(0.65, 0.60));
+        org.junit.jupiter.api.Assertions.assertFalse(MovementChecks.isSpeedLimitDrop(-1.0, 0.05));
+
+        Box zombie = new Box(6309.2, 34.0, -4614.2, 6309.8, 35.95, -4613.6);
+        Vec3d[] pts = CombatChecks.interactProbePoints(new Vec3d(6308.0, 35.62, -4613.9), zombie);
+        assertEquals(11, pts.length);
+    }
 }

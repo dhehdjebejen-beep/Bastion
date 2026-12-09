@@ -109,7 +109,8 @@ public final class FreezeManager {
     }
 
     public static boolean isFrozen(ServerPlayerEntity player, PlayerData d, long tick) {
-        return FROZEN.containsKey(player.getUuid()) || (d != null && tick < d.setbackFreezeUntil);
+        return FROZEN.containsKey(player.getUuid())
+                || (d != null && tick < d.setbackFreezeUntil && d.freezeWorld == player.getEntityWorld());
     }
 
     public static Map<UUID, Entry> list() {
@@ -156,10 +157,22 @@ public final class FreezeManager {
         // teleport, so a high ping does not eat the whole window.
         long until = tick + ticks + player.networkHandler.getLatency() / 50;
         d.setbackFreezeUntil = Math.max(d.setbackFreezeUntil, until);
+        d.freezeWorld = player.getEntityWorld();
         d.freezeX = d.anchorX;
         d.freezeY = d.anchorY;
         d.freezeZ = d.anchorZ;
         mods(player, true);
+    }
+
+    /** Clears setback freeze state (never touches staff freeze). */
+    public static void clearSetbackFreeze(ServerPlayerEntity player, PlayerData d) {
+        if (d != null) {
+            d.setbackFreezeUntil = -1;
+            d.freezeWorld = null;
+        }
+        if (player != null && !FROZEN.containsKey(player.getUuid()) && MODS_ON.contains(player.getUuid())) {
+            release(player);
+        }
     }
 
     /**
@@ -215,7 +228,12 @@ public final class FreezeManager {
         // Water, a piston, an explosion, a hit: the server moved them — put them back.
         double dx = p.getX() - d.freezeX, dy = p.getY() - d.freezeY, dz = p.getZ() - d.freezeZ;
         if (dx * dx + dy * dy + dz * dz > 0.05 * 0.05) {
-            p.networkHandler.requestTeleport(d.freezeX, d.freezeY, d.freezeZ, p.getYaw(), p.getPitch());
+            d.internalSetbackTeleport = true;
+            try {
+                p.networkHandler.requestTeleport(d.freezeX, d.freezeY, d.freezeZ, p.getYaw(), p.getPitch());
+            } finally {
+                d.internalSetbackTeleport = false;
+            }
         }
     }
 

@@ -29,6 +29,8 @@ public final class ShadowTelemetry {
     private static int placementRejected;
     private static int bigMoveCandidates;
     private static int authBridgeFailures;
+    private static int elytraMovePackets;
+    private static int elytraFireworks;
 
     /** Starts a fresh server-tick sample. Must be called exactly once per tick. */
     public static void beginTick(long tick, long durationNanos) {
@@ -39,6 +41,7 @@ public final class ShadowTelemetry {
         environmentScans = 0;
         skippedEnvironmentScans = 0;
         environmentScanNanos = 0;
+        elytraMovePackets = 0;
         MOVE_PACKETS.clear();
     }
 
@@ -90,6 +93,16 @@ public final class ShadowTelemetry {
         authBridgeFailures++;
     }
 
+    /** Records a movement packet received while the player is gliding with elytra. */
+    public static void recordElytraMove() {
+        elytraMovePackets++;
+    }
+
+    /** Records a server-spawned firework boost for a gliding player. */
+    public static void recordElytraFirework() {
+        elytraFireworks++;
+    }
+
     /** Snapshot suitable for an existing alert record. The map is self-contained. */
     public static Map<String, String> evidence(ServerPlayerEntity player, PlayerData data) {
         Map<String, String> out = new LinkedHashMap<>();
@@ -102,6 +115,8 @@ public final class ShadowTelemetry {
         out.put("spectator", Boolean.toString(player.isSpectator()));
         out.put("vehicle", Boolean.toString(player.hasVehicle()));
         out.put("elytra", Boolean.toString(player.isGliding()));
+        out.put("elytraFirework", Boolean.toString(data.isFireworkActive(currentTick)));
+        out.put("elytraTicks", Integer.toString(data.elytraGlideTicks));
         out.put("riptide", Boolean.toString(player.isUsingRiptide()));
         out.put("velocityBudget", String.format(java.util.Locale.ROOT, "%.3f", data.velocityBudget));
         out.put("fullGrace", Boolean.toString(data.isFullyExempt(currentTick)));
@@ -124,6 +139,8 @@ public final class ShadowTelemetry {
                 + " placeAccepted=" + placementAccepted
                 + " placeRejected=" + placementRejected
                 + " bigMoveCandidates=" + bigMoveCandidates
+                + " elytraMoves=" + elytraMovePackets
+                + " elytraFireworks=" + elytraFireworks
                 + " authBridgeFailures=" + authBridgeFailures;
     }
 

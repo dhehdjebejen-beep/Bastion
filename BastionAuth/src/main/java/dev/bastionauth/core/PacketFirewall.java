@@ -13,6 +13,7 @@ import net.minecraft.network.packet.c2s.play.AcknowledgeReconfigurationC2SPacket
 import net.minecraft.network.packet.c2s.play.AdvancementTabC2SPacket;
 import net.minecraft.network.packet.c2s.play.ChatCommandSignedC2SPacket;
 import net.minecraft.network.packet.c2s.play.ChatMessageC2SPacket;
+import net.minecraft.network.packet.c2s.play.ClickSlotC2SPacket;
 import net.minecraft.network.packet.c2s.play.ClientStatusC2SPacket;
 import net.minecraft.network.packet.c2s.play.ClientTickEndC2SPacket;
 import net.minecraft.network.packet.c2s.play.CloseHandledScreenC2SPacket;
@@ -119,7 +120,12 @@ public final class PacketFirewall {
             var manager = dev.bastionauth.BastionAuth.manager();
             if (manager != null) manager.remaskSoon(player.getUuid());
         }
+        if (packet instanceof UpdateSelectedSlotC2SPacket && player != null
+                && BotCaptcha.hasActiveMapCaptcha(player.getUuid())) return false;
         if (ALLOWED_WHILE_FROZEN.contains(packet.getClass())) return true;
+        if (packet instanceof ClickSlotC2SPacket && player != null && BotCaptcha.isCaptchaScreen(player)) {
+            return true;
+        }
         if (packet instanceof CustomPayloadC2SPacket custom) {
             if (channelAllowedWhileFrozen(custom.payload().getId().id().toString())) return true;
             var manager = dev.bastionauth.BastionAuth.manager();

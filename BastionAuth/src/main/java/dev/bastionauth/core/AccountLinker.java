@@ -68,7 +68,9 @@ public final class AccountLinker {
         }
 
         public static Weights defaults() {
-            return new Weights(60, 25, 15, 20, 40, 35, 70, 20, 0);
+            // 22.11: clientUuid lowered 70 -> 45 so a static non-nil UUID bundled
+            // in a cracked launcher never creates a link on its own without a second signal.
+            return new Weights(60, 25, 15, 20, 40, 35, 45, 20, 0);
         }
     }
 
@@ -382,12 +384,33 @@ public final class AccountLinker {
             boolean crowded = sameAddress.size() + 1 >= CROWDED_ADDRESS;
 
             // --- score --------------------------------------------------------------
+            boolean hasInformativeClientUuid = m.clientUuid() != null && !placeholderClientUuid(m.clientUuid());
             for (Map.Entry<String, Database.LinkRow> e : users.entrySet()) {
                 String cand = e.getKey();
                 Database.LinkRow row = e.getValue();
                 boolean sameDevice = deviceSeen.containsKey(cand);
                 boolean sameProfile = profileSeen.containsKey(cand);
                 boolean sameClientUuid = clientUuidSeen.containsKey(cand);
+                // 22.11: if both accounts carry a real (non-placeholder) launcher UUID
+                // and none of the candidate's launcher UUIDs match ours, they are two
+                // distinct installs/PCs — a shared /24 + identical client options
+                // (e.g. fabric + ru_ru + 20 chunks) must not link them as the same device.
+                if (hasInformativeClientUuid && !sameClientUuid && (sameDevice || sameProfile)) {
+                    boolean candHasOtherLauncherUuid = false;
+                    for (Database.SightingRow sr : db.sightingsOfUuid(cand)) {
+                        if (sr.clientUuid() != null && !placeholderClientUuid(sr.clientUuid())) {
+                            if (sr.clientUuid().equals(m.clientUuid())) {
+                                candHasOtherLauncherUuid = false;
+                                break;
+                            }
+                            candHasOtherLauncherUuid = true;
+                        }
+                    }
+                    if (candHasOtherLauncherUuid) {
+                        sameDevice = false;
+                        sameProfile = false;
+                    }
+                }
                 boolean sameChannels = channelsSeen.containsKey(cand);
                 boolean sameHost = false;
                 if (m.hostUsed() != null && !m.hostUsed().isEmpty()) {

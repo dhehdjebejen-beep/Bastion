@@ -31,14 +31,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * gate never lets a non-staff player keep spectator across logins.
  *
  * <h2>Not while the agreement is owed</h2>
- * A spectator cannot hold or use items, and the agreement volumes are read by
- * right-clicking them in the hotbar. So a connection that still owes the
- * agreement waits as before (the plain survival picture) and becomes a
- * spectator the moment it accepts.
+ * The agreement volumes need a visible hotbar. Map captcha also needs the
+ * first-person hand, so it temporarily replaces the waiting mode with adventure.
  */
 public final class SpectatorGate {
 
-    private record Modes(GameMode mode, GameMode previous) {}
+    private record Modes(GameMode mode, GameMode previous, GameMode waiting) {}
 
     private static final Map<UUID, Modes> REAL = new ConcurrentHashMap<>();
 
@@ -49,9 +47,10 @@ public final class SpectatorGate {
         return m != null && m.config().protection.spectatorBeforeLogin;
     }
 
-    /** Whether this player is held as a spectator right now. */
-    public static boolean active(ServerPlayerEntity p) {
-        return p != null && REAL.containsKey(p.getUuid());
+    /** Mode shown by the account-state mask while the connection is frozen. */
+    public static GameMode maskedMode(ServerPlayerEntity p) {
+        Modes real = REAL.get(p.getUuid());
+        return real == null ? GameMode.SURVIVAL : real.waiting();
     }
 
     private static boolean agreementOnFile(ServerPlayerEntity p) {
@@ -97,7 +96,7 @@ public final class SpectatorGate {
         try {
             if (!agreementOnFile(p)) return;
             GameMode mode = p.interactionManager.getGameMode();
-            REAL.put(p.getUuid(), new Modes(mode, p.interactionManager.getPreviousGameMode()));
+            REAL.put(p.getUuid(), new Modes(mode, p.interactionManager.getPreviousGameMode(), GameMode.SPECTATOR));
             silently(p, GameMode.SPECTATOR, mode);
         } catch (Throwable t) {
             REAL.remove(p.getUuid());
@@ -110,11 +109,39 @@ public final class SpectatorGate {
         if (!enabled() || p == null || REAL.containsKey(p.getUuid())) return;
         try {
             if (!agreementOnFile(p)) return;
-            REAL.put(p.getUuid(), new Modes(p.interactionManager.getGameMode(), p.interactionManager.getPreviousGameMode()));
+            REAL.put(p.getUuid(), new Modes(p.interactionManager.getGameMode(),
+                    p.interactionManager.getPreviousGameMode(), GameMode.SPECTATOR));
             p.changeGameMode(GameMode.SPECTATOR);
         } catch (Throwable t) {
             BastionAuth.LOGGER.warn("Could not hold {} as a spectator: {}", p.getGameProfile().name(), t.toString());
         }
+    }
+
+    /** The map must be visible in the first-person hand throughout the challenge. */
+    static void showMapCaptcha(ServerPlayerEntity p) {
+        Modes real = REAL.get(p.getUuid());
+        if (real != null && real.waiting() == GameMode.ADVENTURE && p.getGameMode() == GameMode.ADVENTURE) return;
+        if (real == null) {
+            real = new Modes(p.getGameMode(), p.interactionManager.getPreviousGameMode(), GameMode.ADVENTURE);
+        } else {
+            real = new Modes(real.mode(), real.previous(), GameMode.ADVENTURE);
+        }
+        REAL.put(p.getUuid(), real);
+        p.changeGameMode(GameMode.ADVENTURE);
+        if (StateMask.masked(p)) StateMask.apply(p);
+    }
+
+    /** Resume the normal pre-login mode while keeping the authentication freeze in place. */
+    static void finishMapCaptcha(ServerPlayerEntity p, boolean agreementDone) {
+        Modes real = REAL.get(p.getUuid());
+        if (real == null || real.waiting() != GameMode.ADVENTURE) return;
+        if (enabled() && agreementDone) {
+            REAL.put(p.getUuid(), new Modes(real.mode(), real.previous(), GameMode.SPECTATOR));
+            p.changeGameMode(GameMode.SPECTATOR);
+        } else {
+            leave(p);
+        }
+        if (StateMask.masked(p)) StateMask.apply(p);
     }
 
     /** The account is proven: back to the real mode, announced to everybody as any change is. */
@@ -138,10 +165,10 @@ public final class SpectatorGate {
         if (real != null) silently(p, restored(p, real), real.previous());
     }
 
-    /** After a save: spectator again, silently. */
+    /** After a save: restore the current pre-login mode silently. */
     public static void afterSave(ServerPlayerEntity p) {
         Modes real = p == null ? null : REAL.get(p.getUuid());
-        if (real != null) silently(p, GameMode.SPECTATOR, restored(p, real));
+        if (real != null) silently(p, real.waiting(), restored(p, real));
     }
 
     /** Leaving without the password: the real mode goes back for good, before the final save. */

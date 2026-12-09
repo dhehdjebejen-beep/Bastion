@@ -60,4 +60,26 @@ class LinkArchiveTest {
         assertEquals(80, db.linkBetween("a", "b").bestScore(), "a decided pair keeps its numbers");
         db.close();
     }
+
+    @Test
+    void deleteLinkRemovesEvenTrustedAndPurgeWipesFootprints() throws Exception {
+        Database db = new Database(dir.resolve("auth-delete.db"));
+        long now = 1_700_000_000_000L;
+        db.upsertLink("a", "Main", "b", "Alt", 180, "CONFIRMED", "device+ip", now);
+        db.setLinkVerdict("a", "b", "TRUSTED", "admin", "ok", now);
+        assertTrue(db.deleteLink("a", "b", "manual-delete", now + 10));
+        assertNull(db.linkBetween("a", "b"));
+        assertTrue(db.archivedLinkCount() >= 1);
+
+        // Re-detecting from the same client recreates the link
+        db.upsertLink("a", "Main", "b", "Alt", 160, "CONFIRMED", "device+ip", now + 20);
+        assertEquals(160, db.linkBetween("a", "b").bestScore());
+
+        // Ghost UUID lookup and purgeAccountFootprints
+        assertEquals("b", db.findUuidInLinksByName("alt"));
+        int removed = db.purgeAccountFootprints("b", "purge-alt", now + 30);
+        assertEquals(1, removed);
+        assertNull(db.linkBetween("a", "b"));
+        db.close();
+    }
 }

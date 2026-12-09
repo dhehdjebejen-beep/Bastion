@@ -28,8 +28,13 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class Proactive {
 
+    /** Linked-evasion watch state for an alt tied to a recently banned account. */
+    public record HighWatchEntry(long until, String linkedBannedName, int inheritedPriorBans) {}
+
     /** Player → until when (epoch ms) every check may mitigate for them. */
     private static final Map<UUID, Long> ENFORCED = new ConcurrentHashMap<>();
+    /** Player → HighWatch metadata while connected as a confirmed/likely link to a recent ban. */
+    private static final Map<UUID, HighWatchEntry> HIGH_WATCH = new ConcurrentHashMap<>();
 
     private Proactive() {}
 
@@ -62,15 +67,51 @@ public final class Proactive {
         return before == null || before <= now;
     }
 
+    /**
+     * Enables immediate check enforcement and fast/escalated banning for a player
+     * linked to a recent cheat ban. Returns true if HighWatch was newly armed.
+     */
+    public static boolean markHighWatch(UUID player, String linkedBannedName,
+                                        int inheritedPriorBans, int durationMinutes, long now) {
+        if (player == null) return false;
+        int mins = Math.max(1, durationMinutes);
+        long until = now + mins * 60_000L;
+        enforce(player, mins, now);
+        HighWatchEntry prev = HIGH_WATCH.get(player);
+        boolean fresh = prev == null || prev.until() <= now;
+        int inherited = Math.max(1, Math.max(inheritedPriorBans, prev != null && prev.until() > now ? prev.inheritedPriorBans() : 0));
+        long mergedUntil = prev != null && prev.until() > until ? prev.until() : until;
+        HIGH_WATCH.put(player, new HighWatchEntry(mergedUntil, linkedBannedName == null ? "?" : linkedBannedName, inherited));
+        return fresh;
+    }
+
+    /** True while the player is flagged under anti-evasion HighWatch. */
+    public static boolean isHighWatch(UUID player, long now) {
+        return highWatchInfo(player, now) != null;
+    }
+
+    /** Active HighWatch metadata, or null when absent / expired. */
+    public static HighWatchEntry highWatchInfo(UUID player, long now) {
+        if (player == null) return null;
+        HighWatchEntry entry = HIGH_WATCH.get(player);
+        if (entry == null) return null;
+        if (entry.until() <= now) {
+            HIGH_WATCH.remove(player, entry);
+            return null;
+        }
+        return entry;
+    }
+
     /** Minutes of enforcement left (0 = none). */
     public static long minutesLeft(UUID player, long now) {
         Long until = ENFORCED.get(player);
         return until == null || until <= now ? 0 : (until - now + 59_999L) / 60_000L;
     }
 
-    /** Staff cleared the player: sanctions off at once. */
+    /** Staff cleared the player: sanctions and HighWatch off at once. */
     public static void clear(UUID player) {
         ENFORCED.remove(player);
+        if (player != null) HIGH_WATCH.remove(player);
     }
 
     public static int enforcedCount(long now) {

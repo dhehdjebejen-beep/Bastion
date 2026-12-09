@@ -488,6 +488,13 @@ public final class TelemetryReader {
                     out.vehicleMounted.add(mounted);
                 }
             }
+            case R_FIREWORK -> {
+                int life = varint();
+                if (inWindow()) {
+                    out.fireworkT.add(ts);
+                    out.fireworkLife.add(life);
+                }
+            }
             default -> throw new IOException("unknown record type " + type + " at record " + out.records);
         }
     }

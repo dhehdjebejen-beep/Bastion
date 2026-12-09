@@ -59,6 +59,8 @@ public final class XrayTracker {
     static final int RATIO_STONE_BASELINE = 100;
     /** Stone-like break that freezes the "honest prefix" for the purity-drop verdict. */
     static final int HONEST_PREFIX_STONE = 60;
+    /** Altitude at and above which open surface/mountain veins are excluded from ratio/purity-drop probes. */
+    static final int SURFACE_ALTITUDE_Y = 64;
     /** Window of stone-like blocks after the prefix in which the drop is judged. */
     static final int DROP_WINDOW_STONE = 40;
     /** Valuable ores inside the window that confirm the drop. */
@@ -166,6 +168,14 @@ public final class XrayTracker {
 
     // ------------------------------------------------------------------ live path
 
+    /** Whether a valuable ore break counts towards purity-drop and high-ratio counters. */
+    public static boolean countsForRatioAndDrop(boolean coalOrCopper, int y, boolean hasAdjacentAir) {
+        if (coalOrCopper) return false;
+        // Custom mountain generation exposes huge iron/gold/emerald veins on high slopes (Y >= 64).
+        // Underground mining (Y < 64) and any buried ore (!hasAdjacentAir) still count as before.
+        return y < SURFACE_ALTITUDE_Y || !hasAdjacentAir;
+    }
+
     /**
      * Records one confirmed block break (accepted by WorldChecks — the
      * STOP_DESTROY_BLOCK path or the insta-mine START path) and updates the
@@ -193,7 +203,8 @@ public final class XrayTracker {
         // ("скрытых 0") raised four purity-drop warnings. The high ratio leaves them out too: the
         // custom terrain grows mountains with coal on the surface, and 66 open ores to 100 stone
         // raised a high-ratio warning the same evening. They still count everywhere else.
-        if (!state.isIn(BlockTags.COAL_ORES) && !state.isIn(BlockTags.COPPER_ORES)) {
+        if (countsForRatioAndDrop(state.isIn(BlockTags.COAL_ORES) || state.isIn(BlockTags.COPPER_ORES),
+                pos.getY(), hasAdjacentAir)) {
             d.xrayWindowOres++;
             d.xrayRatioOres++;
         }
@@ -286,11 +297,9 @@ public final class XrayTracker {
 
     private static void feed(ServerPlayerEntity player, PlayerData d, String kind, int probes, String where) {
         tellStaff(player, d, kind, where);
-        for (int i = 0; i < probes; i++) {
-            AttackChainDetector.probe(new ChainPlayerAdapter(player), "xray",
-                    kind + where + Lang.t(" (руд ") + d.xrayValuable + Lang.t(", камень ") + d.xrayStoneLike
-                            + Lang.t(", скрытых ") + d.xrayHidden + ")");
-        }
+        AttackChainDetector.probe(new ChainPlayerAdapter(player), "xray",
+                kind + where + Lang.t(" (руд ") + d.xrayValuable + Lang.t(", камень ") + d.xrayStoneLike
+                        + Lang.t(", скрытых ") + d.xrayHidden + ")", probes);
         // A suspicious mining moment: the analyzer looks at the whole session.
         dev.bastionac.argus.Argus.signal(player, dev.bastionac.argus.Signal.Kind.XRAY_PROBE,
                 kind + where + Lang.t(" — руд ") + d.xrayValuable + Lang.t(", камня ") + d.xrayStoneLike + Lang.t(", скрытых ") + d.xrayHidden);

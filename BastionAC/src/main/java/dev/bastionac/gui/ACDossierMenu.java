@@ -115,7 +115,7 @@ public final class ACDossierMenu {
         }
         alertLore.add(Lang.t("&8➜ все алерты"));
         gui.button(19, GuiItems.item(Items.WRITABLE_BOOK, Lang.t("&e📜 Алерты по проверкам"), alertLore),
-                () -> ACHistoryMenu.openPlayerAlerts(admin, uuid, name, 0));
+                () -> ACHistoryMenu.openPlayerAlerts(admin, uuid, name, 0, () -> open(admin, uuid, name)));
 
         // ---- Argus
         List<CaseFile> cases = Argus.casesOf(uuid);
@@ -143,7 +143,7 @@ public final class ACDossierMenu {
         kinds.forEach((k, n) -> punLore.add("&7 " + k + ": &f" + n));
         punLore.add(Lang.t("&8➜ история наказаний"));
         gui.button(21, GuiItems.item(Items.IRON_BARS, Lang.t("&c🔨 Наказания &8(") + pun.size() + ")", punLore),
-                () -> ACHistoryMenu.openPlayerPunishments(admin, uuid, name, 0));
+                () -> ACHistoryMenu.openPlayerPunishments(admin, uuid, name, 0, () -> open(admin, uuid, name)));
 
         // ---- recorded sessions
         gui.button(22, GuiItems.item(Items.CLOCK, Lang.t("&b⏱ Записи сессий"),
@@ -238,7 +238,7 @@ public final class ACDossierMenu {
                     }
                     open(admin, next, other);
                 } else {
-                    ACLinkMenu.card(admin, l, 0);
+                    ACLinkMenu.card(admin, l, 0, () -> openLinks(admin, uuid, name, shown));
                 }
             });
             slot++;

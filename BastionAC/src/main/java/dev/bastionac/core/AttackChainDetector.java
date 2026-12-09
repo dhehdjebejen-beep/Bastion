@@ -79,6 +79,8 @@ public final class AttackChainDetector {
         long lastAt;
         /** WATCH is reported once per episode, not on every further event. */
         boolean reportedWatch;
+        /** Cooldown for early PROBE_BURST Argus intake so sustained probes do not spam signals. */
+        long lastProbeBurstAt;
 
         Chain(UUID uuid, String name) {
             this.uuid = uuid;
@@ -88,6 +90,17 @@ public final class AttackChainDetector {
         /** Distinct check keys with at least one EXPLOIT event still inside the window. */
         public Set<String> alertKinds() {
             return alertKinds(System.currentTimeMillis());
+        }
+
+        /** Distinct checks with PROBE or EXPLOIT events inside the probe-burst window. */
+        Set<String> probeKinds(long now) {
+            Set<String> out = new LinkedHashSet<>();
+            for (ChainEvent e : events) {
+                if ((e.stage() == Stage.PROBE || e.stage() == Stage.EXPLOIT) && now - e.at() <= probeBurstWindowMs) {
+                    out.add(e.kind());
+                }
+            }
+            return out;
         }
 
         Set<String> alertKinds(long now) {
@@ -152,6 +165,12 @@ public final class AttackChainDetector {
     static volatile int banDistinct = 3;
     /** Checks that never count toward a chain ban (mirror of punishment.banExcludedChecks). */
     static volatile Set<String> excluded = Set.of();
+    /** Short window for opening an early Argus case when distinct PROBE checks fire together. */
+    static volatile long probeBurstWindowMs = 60_000L;
+    /** Distinct PROBE checks in {@link #probeBurstWindowMs} required to open an early Argus case. */
+    static volatile int probeBurstDistinct = 2;
+    /** Minimum spacing between PROBE_BURST signals per player. */
+    private static final long PROBE_BURST_COOLDOWN_MS = 5 * 60_000L;
     /** Chains untouched for this long are pruned (memory bound for offline players). */
     private static final long PRUNE_AFTER_MS = 3 * 60 * 60_000L;
 
@@ -164,9 +183,18 @@ public final class AttackChainDetector {
     /** Applies the punishment policy from the config (called on load/reload). */
     public static synchronized void configure(int windowMinutes, int watchDistinctChecks, int banDistinctChecks,
                                               java.util.Collection<String> excludedChecks) {
+        configure(windowMinutes, watchDistinctChecks, banDistinctChecks, 60, 2, excludedChecks);
+    }
+
+    /** Full policy form, including PROBE-burst Argus intake tuning. */
+    public static synchronized void configure(int windowMinutes, int watchDistinctChecks, int banDistinctChecks,
+                                              int probeBurstWindowSeconds, int probeBurstDistinctChecks,
+                                              java.util.Collection<String> excludedChecks) {
         windowMs = Math.max(1, windowMinutes) * 60_000L;
         watchDistinct = Math.max(1, watchDistinctChecks);
         banDistinct = Math.max(watchDistinct, banDistinctChecks);
+        probeBurstWindowMs = Math.max(10, probeBurstWindowSeconds) * 1000L;
+        probeBurstDistinct = Math.max(2, probeBurstDistinctChecks);
         excluded = excludedChecks == null ? Set.of() : Set.copyOf(new LinkedHashSet<>(excludedChecks));
     }
 
@@ -191,7 +219,11 @@ public final class AttackChainDetector {
      * BURNED verdict hands the incident to the ban manager and starts a
      * fresh chain.
      */
-    public static synchronized void event(ServerPlayerEntityLike player, Stage stage, String kind, String detail) {
+    public static void event(ServerPlayerEntityLike player, Stage stage, String kind, String detail) {
+        event(player, stage, kind, detail, weightOf(stage));
+    }
+
+    public static synchronized void event(ServerPlayerEntityLike player, Stage stage, String kind, String detail, int points) {
         if (player == null) return;
         long now = System.currentTimeMillis();
         Chain chain = CHAINS.computeIfAbsent(player.uuid(), u -> new Chain(player.uuid(), player.name()));
@@ -199,10 +231,11 @@ public final class AttackChainDetector {
         if (now - chain.lastAt > windowMs) {
             chain.events.clear();
             chain.reportedWatch = false;
+            chain.lastProbeBurstAt = 0;
         }
         Verdict before = chain.verdictAt(now);
         chain.lastAt = now;
-        chain.events.addLast(new ChainEvent(now, stage, kind, detail, weightOf(stage)));
+        chain.events.addLast(new ChainEvent(now, stage, kind, detail, points));
         while (chain.events.size() > 128) chain.events.pollFirst();
         // Drop events that fell out of the window so the report shows the episode, not history.
         chain.events.removeIf(e -> now - e.at() > windowMs);
@@ -224,12 +257,28 @@ public final class AttackChainDetector {
             report(chain, Verdict.WATCH);
             dev.bastionac.argus.Argus.signal(chain.uuid, chain.name, dev.bastionac.argus.Signal.Kind.CHAIN_WATCH,
                     String.join("+", chain.alertKinds(now)));
+        } else if (after == Verdict.NONE && stage == Stage.PROBE
+                && now - chain.lastProbeBurstAt >= PROBE_BURST_COOLDOWN_MS) {
+            Set<String> probes = chain.probeKinds(now);
+            if (probes.size() >= probeBurstDistinct) {
+                chain.lastProbeBurstAt = now;
+                String joined = String.join("+", probes);
+                AcJournal.write("chain-probe-burst", chain.name, String.valueOf(chain.uuid),
+                        "chain", probes.size(), joined, null);
+                dev.bastionac.argus.Argus.signal(chain.uuid, chain.name,
+                        dev.bastionac.argus.Signal.Kind.PROBE_BURST, joined);
+            }
         }
     }
 
     /** Probe feed: a sub-threshold borderline flag worth remembering (context only). */
     public static void probe(ServerPlayerEntityLike player, String kind, String detail) {
-        event(player, Stage.PROBE, kind, detail);
+        probe(player, kind, detail, weightOf(Stage.PROBE));
+    }
+
+    /** Weighted probe feed: records one chain event and one journal entry with the given point weight. */
+    public static void probe(ServerPlayerEntityLike player, String kind, String detail, int weight) {
+        event(player, Stage.PROBE, kind, detail, Math.max(1, weight));
         // Probes (X-ray verdicts above all) lived only in memory; the journal keeps them.
         if (player != null) AcJournal.write("probe", player.name(), String.valueOf(player.uuid()), kind, 0, detail, null);
     }

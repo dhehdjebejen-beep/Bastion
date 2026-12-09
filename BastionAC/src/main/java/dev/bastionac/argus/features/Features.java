@@ -118,8 +118,14 @@ public final class Features {
         // 3.4: a single packet farther sideways than any foot covers in a tick — ClickTP.
         add(new Spec("move.teleport", Category.MOVEMENT, Agg.PER_HOUR, 1, 0.0, 0.5, 0.5, 0.3, 0.05, 1.5, true,
                 Lang.k("телепорт пешком (больше 2 бл за тик)"), Lang.k("/ч"), 1));
+        add(new Spec("move.vert_teleport", Category.MOVEMENT, Agg.PER_HOUR, 1, 0.0, 0.3, 0.3, 0.3, 0.0, 1.8, true,
+                Lang.k("невозможный вертикальный рывок за тик"), Lang.k("/ч"), 1));
+        add(new Spec("move.ground_spoof", Category.MOVEMENT, Agg.RATE, 1, 0.0, 0.008, 0.006, 120, 25, 1.4, false,
+                Lang.k("подмена флага земли (onGround)"), "%", 100));
         add(new Spec("move.air_jump", Category.MOVEMENT, Agg.PER_HOUR, 1, 0.0, 0.5, 0.5, 0.3, 0, 1.2, false,
                 Lang.k("повторный прыжок во время подъёма без опоры"), Lang.k("/ч"), 1));
+        add(new Spec("move.high_jump", Category.MOVEMENT, Agg.PER_HOUR, 1, 0.0, 0.5, 0.5, 0.3, 0.0, 1.4, false,
+                Lang.k("аномально высокий прыжок с земли (HighJump)"), Lang.k("/ч"), 1));
         add(new Spec("move.wall_climb", Category.MOVEMENT, Agg.RATE, 1, 0, .02, .02, 6, 6, 1.2, false,
                 Lang.k("устойчивый подъём вдоль стены без лестницы и опоры"), "%", 100));
 
@@ -131,6 +137,10 @@ public final class Features {
                 Lang.k("лодка: устойчивый подъём вне воды"), "%", 100));
         add(new Spec("veh.hover", Category.MOVEMENT, Agg.RATE, 1, 0, 0.04, 0.04, 5, 3, 1.0, false,
                 Lang.k("лодка: зависание после подъёма над сушей"), "%", 100));
+        add(new Spec("elytra.pred_offset", Category.MOVEMENT, Agg.RATE, 1, 0.01, 0.05, 0.04, 150, 40, 1.1, false,
+                Lang.k("невязка физики полёта на элитрах"), "%", 100));
+        add(new Spec("elytra.energy_gain", Category.MOVEMENT, Agg.RATE, 1, 0.005, 0.04, 0.03, 150, 40, 1.1, false,
+                Lang.k("полёт на элитрах без ракеты и потери энергии"), "%", 100));
 
         // ---------------------------------------------------------- packets & timing
         add(new Spec("pkt.tick_rate", Category.PACKETS, Agg.MEDIAN, 1, 20.0, 0.12, 0.08, 20, 6, 1.6, true,

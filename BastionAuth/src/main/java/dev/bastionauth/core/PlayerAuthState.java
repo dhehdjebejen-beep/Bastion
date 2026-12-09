@@ -32,6 +32,13 @@ public final class PlayerAuthState {
     public volatile Runnable onCodeOk;
     /** This connection's device hash was never seen on this account before. */
     public volatile boolean newDevice;
+    /** Anti-bot captcha gate before agreement & registration. */
+    public volatile boolean captchaPending;
+    public volatile AntiBotManager.CaptchaKind captchaKind = AntiBotManager.CaptchaKind.NONE;
+    public volatile long captchaShownAtMillis;
+    public volatile long agreementShownAtMillis;
+    public volatile int riskScore;
+    public volatile boolean deferredFingerprint;
 
     /**
      * Server tick at which the inventory mask should be re-sent, or 0 when it

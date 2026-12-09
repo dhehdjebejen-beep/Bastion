@@ -58,4 +58,43 @@ class MovementChecksFallCurveTest {
         // A real NoFall on a 20-block drop is still billed nearly in full.
         assertEquals(16, MovementChecks.vanillaFallDamage(20.0 - MovementChecks.NOFALL_DESCENT_SLACK, 3.0, 1.0));
     }
+
+    @Test
+    void longVanillaFreeFallConvergesToTerminalWithoutFalseFastFall() {
+        // Long void falls (> 60 ticks) must keep accelerating up to vanilla's ~3.92 bl/tick terminal speed.
+        assertTrue(3.34 <= cap(96), "tick 96 honest fall speed");
+        assertTrue(3.40 <= cap(101), "tick 101 honest fall speed");
+        assertTrue(3.71 <= cap(108), "tick 108 honest fall speed");
+        assertTrue(MovementChecks.maxVanillaFallSpeed(400) > 3.91, "converges near vanilla terminal");
+    }
+
+    @Test
+    void fastFallStillCatchesSpeedsAboveTerminalAndEarlyCurve() {
+        assertTrue(4.7 > cap(400), "above terminal cap is caught");
+        assertTrue(1.5 > cap(6), "early fall multiplier is caught");
+    }
+
+    @Test
+    void clearSetbackFreezeResetsTimerAndWorld() {
+        var d = new dev.bastionac.core.PlayerData(java.util.UUID.randomUUID(), "Test");
+        d.setbackFreezeUntil = 15000L;
+        dev.bastionac.core.FreezeManager.clearSetbackFreeze(null, d);
+        assertEquals(-1L, d.setbackFreezeUntil);
+        org.junit.jupiter.api.Assertions.assertNull(d.freezeWorld);
+    }
+
+    @Test
+    void vanillaFallStepMatchesLiveDropsAndRejectsFastFallBoost() {
+        // Real vanilla drop sequence around 2.24..2.66 bl/tick and 3.23..3.40 bl/tick
+        double[] seq1 = {-2.24, -2.28, -2.31, -2.34, -2.37, -2.40, -2.43, -2.46, -2.49, -2.52, -2.55, -2.58, -2.60, -2.63, -2.66};
+        for (int i = 1; i < seq1.length; i++) {
+            assertTrue(MovementChecks.isVanillaFallStep(seq1[i - 1], seq1[i]), "vanilla step " + seq1[i - 1] + " -> " + seq1[i]);
+        }
+        double[] seq2 = {-3.23, -3.24, -3.26, -3.27, -3.28, -3.30, -3.31, -3.32, -3.33, -3.34, -3.36, -3.37, -3.38, -3.39, -3.40};
+        for (int i = 1; i < seq2.length; i++) {
+            assertTrue(MovementChecks.isVanillaFallStep(seq2[i - 1], seq2[i]), "vanilla step " + seq2[i - 1] + " -> " + seq2[i]);
+        }
+        org.junit.jupiter.api.Assertions.assertFalse(MovementChecks.isVanillaFallStep(-2.24, -2.80), "FastFall jump must fail vanilla step");
+        org.junit.jupiter.api.Assertions.assertFalse(MovementChecks.isVanillaFallStep(-3.90, -4.10), "Above terminal velocity must fail");
+    }
 }

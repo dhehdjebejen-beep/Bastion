@@ -157,6 +157,11 @@ public final class SessionWriter {
         sink.u8(mounted ? 1 : 0).varint(typeRawId).varint(Math.max(0, entityId));
     }
 
+    public synchronized void firework(long ts, int lifeTimeTicks) {
+        if (!begin(R_FIREWORK, ts)) return;
+        sink.varint(Math.max(0, lifeTimeTicks));
+    }
+
     // ---------------------------------------------------------------- state sample
 
     /** Server-side snapshot, once a second. */

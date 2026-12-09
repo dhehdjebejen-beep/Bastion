@@ -73,7 +73,7 @@ public final class CombatPredictionEngine {
         try {
             var item=net.minecraft.registry.Registries.ITEM.get(raw);
             return item!=null&&item.getComponents().contains(net.minecraft.component.DataComponentTypes.KINETIC_WEAPON)?4.5:3;
-        } catch(RuntimeException e) {return 3;}
+        } catch(Throwable e) {return 3;}
     }
     public static Result predict(SessionData s,SessionData.Attack a) {
         int now=CombatFeatures.lastPos(s,a.t),before=now<0?-1:CombatFeatures.lastPos(s,s.moveT.a[now]-1);

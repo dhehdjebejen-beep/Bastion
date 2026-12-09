@@ -56,14 +56,22 @@ public final class ACConfig {
         public double enforceScore = 0.75;
         /** How long those sanctions stay on after the verdict that switched them on. */
         public int enforceMinutes = 30;
-        /** A guilty verdict bans with this many minutes of telemetry behind it (impossible facts: at once). */
-        public int banMinMinutes = 3;
+        /** A guilty verdict bans with this many minutes of telemetry behind it (impossible facts / multi-alerts / HighWatch: at once). */
+        public double banMinMinutes = 1.5;
         /** First look at a case this soon after the alert that opened it. */
         public int firstLookSeconds = 10;
         /** A case with fresh alerts is read again this often. */
-        public int reanalyzeSeconds = 30;
+        public int reanalyzeSeconds = 15;
         /** Telemetry read for a proactive verdict: the recent past, not the whole hour. */
         public int windowMinutes = 10;
+        /** Minutes of IP quarantine armed in BastionAuth after a cheat/evasion ban (0 = off). */
+        public int evasionQuarantineMinutes = 45;
+        /** Minutes a newly joined linked alt of a recently banned account stays under HighWatch (immediate enforcement + fast ban). */
+        public int evasionHighWatchMinutes = 120;
+        /** Hours back to look for recent bans on linked accounts when arming HighWatch. */
+        public int evasionBanLookbackHours = 168;
+        /** Minimum BastionAuth link score (non-TRUSTED) that triggers HighWatch when linked to a banned account. */
+        public int evasionLinkMinScore = 80;
         /** Checks whose harm cannot wait for Argus: they mitigate at once, as without the mode. */
         public java.util.List<String> alwaysMitigate = new java.util.ArrayList<>(ALWAYS_MITIGATE_DEFAULT);
     }
@@ -307,7 +315,7 @@ public final class ACConfig {
     }
 
     /** Current schema revision — see {@link General#configVersion}. */
-    public static final int CONFIG_VERSION = 18;
+    public static final int CONFIG_VERSION = 20;
 
     /** Telemetry v2: the per-session recording the analyzer and the owner read. */
     public static final class TelemetryCfg {
@@ -346,7 +354,7 @@ public final class ACConfig {
          * The final verdict comes at the latest this many minutes after the first
          * signal — sooner when it cannot change any more (guilty, or the player left).
          */
-        public int deadlineMinutes = 15;
+        public int deadlineMinutes = 7;
         /** A case with fresh signals is analysed again at most this often. */
         public int reanalyzeMinutes = 3;
         /** How much telemetry before the signal the analysis reads. */
@@ -357,6 +365,16 @@ public final class ACConfig {
         public double guiltyScore = 0.95;
         /** AUTO mode bans only from this score and only with independent evidence. */
         public double autoBanScore = 0.97;
+        /** Score from which multi-alert evidence counts as immediate solid ground without waiting for banMinMinutes. */
+        public double multiAlertFastBanScore = 0.99;
+        /** Distinct alert-level checks required (alongside multiAlertFastBanScore) for an immediate fast ban. */
+        public int multiAlertFastBanDistinct = 3;
+        /** Score from which a GUILTY verdict steps onto heavyBanStepsMinutes instead of starting at 15 min. */
+        public double confidentGuiltyHeavyScore = 0.99;
+        /** Score from which an unequivocal GUILTY starts at extremeGuiltyMinStepIndex on heavyBanStepsMinutes (e.g. 1 = 6 h). */
+        public double extremeGuiltyScore = 0.995;
+        /** Minimum index in heavyBanStepsMinutes applied at extremeGuiltyScore (1 = 360 min / 6 h). */
+        public int extremeGuiltyMinStepIndex = 1;
         /** AUTO mode also needs this many honest sessions in the baselines first. */
         public int minBaselineSessions = 20;
         /**
@@ -457,7 +475,10 @@ public final class ACConfig {
             "entitypredict",
             // v15 arrival: interacting through walls. Mitigates (the click is
             // dropped) and alerts; earns the ban once it stays quiet here.
-            "interactwalls");
+            "interactwalls",
+            // v19 (4.1.0) arrival: elytra flight physics, energy envelope and bounce.
+            // Alert-only by default (no setbacks, kicks or bans) while collecting live data.
+            "elytra");
 
     /** Observe-only heuristics: v7 forces them back to mitigate/kick = -1, as the README promises. */
     static final java.util.List<String> OBSERVE_ONLY = java.util.List.of(
@@ -510,6 +531,10 @@ public final class ACConfig {
         public int chainWatchDistinctChecks = 2;
         /** Distinct ban-eligible checks at alert level that ban through the normal ladder. */
         public int chainBanDistinctChecks = 3;
+        /** Window (seconds) in which distinct PROBE checks open an early Argus investigation. */
+        public int chainProbeBurstWindowSeconds = 60;
+        /** Distinct PROBE checks in that window required to open an Argus investigation early. */
+        public int chainProbeBurstDistinctChecks = 2;
     }
 
     public static final class CheckCfg {
@@ -661,6 +686,10 @@ public final class ACConfig {
         // is CrystalAura. One flag already alerts and the hit is refused;
         // it stays out of the auto-ban until it has been watched here.
         m.put("entitypredict", new CheckCfg(3.0, 3, 3, 12, 0.2));
+        // --- v19 (4.1.0): Elytra flight physics (1:1 calcGlidingVelocity + rockets + energy + bounce) ---
+        // Alert-only out of the box (mitigateVl = -1, kickVl = -1, ban-excluded): alerts staff,
+        // records telemetry and opens Argus cases without setbacks or punishments during live rollout.
+        m.put("elytra",        new CheckCfg(2.0, 4, -1, -1, 0.35));
         return m;
     }
 
@@ -795,6 +824,21 @@ public final class ACConfig {
                     punishment.banExcludedChecks.add(key);
                 }
             }
+            if (general.configVersion < 20) {
+                // v20 (26.11.2026): tighten Argus reaction timers, enable PROBE burst intake,
+                // confident GUILTY heavy ban steps, and anti-evasion defaults.
+                if (argus.deadlineMinutes == 15) argus.deadlineMinutes = 7;
+                if (Math.abs(proactive.banMinMinutes - 3.0) < 1e-6) proactive.banMinMinutes = 1.5;
+                if (proactive.reanalyzeSeconds == 30) proactive.reanalyzeSeconds = 15;
+                if (proactive.evasionQuarantineMinutes == 0) proactive.evasionQuarantineMinutes = 45;
+                if (argus.extremeGuiltyMinStepIndex == 0) argus.extremeGuiltyMinStepIndex = 1;
+            }
+            if (general.configVersion < 19) {
+                // v19 (4.1.0): Elytra checks start alert-only and ban-excluded.
+                if (!punishment.banExcludedChecks.contains("elytra")) {
+                    punishment.banExcludedChecks.add("elytra");
+                }
+            }
             if (general.configVersion < 18) {
                 // v18 (08.11.2026): a stall longer than 10 s still read as a timer.
                 if (general.timerLagBankMs == 10_000 || general.timerLagBankMs == 3000) general.timerLagBankMs = 30_000;
@@ -910,10 +954,17 @@ public final class ACConfig {
         if (proactive != null) {
             proactive.enforceScore = clampD(proactive.enforceScore <= 0 ? 0.75 : proactive.enforceScore, 0.3, 0.99);
             proactive.enforceMinutes = clampInt(proactive.enforceMinutes <= 0 ? 30 : proactive.enforceMinutes, 1, 1440);
-            proactive.banMinMinutes = clampInt(proactive.banMinMinutes <= 0 ? 3 : proactive.banMinMinutes, 1, 60);
+            proactive.banMinMinutes = clampD(proactive.banMinMinutes <= 0 ? 1.5 : proactive.banMinMinutes, 0.25, 60.0);
             proactive.firstLookSeconds = clampInt(proactive.firstLookSeconds <= 0 ? 10 : proactive.firstLookSeconds, 1, 600);
-            proactive.reanalyzeSeconds = clampInt(proactive.reanalyzeSeconds <= 0 ? 30 : proactive.reanalyzeSeconds, 5, 1800);
+            proactive.reanalyzeSeconds = clampInt(proactive.reanalyzeSeconds <= 0 ? 15 : proactive.reanalyzeSeconds, 5, 1800);
             proactive.windowMinutes = clampInt(proactive.windowMinutes <= 0 ? 10 : proactive.windowMinutes, 2, 120);
+            proactive.evasionQuarantineMinutes = clampInt(proactive.evasionQuarantineMinutes, 0, 240);
+            if (proactive.evasionHighWatchMinutes <= 0) proactive.evasionHighWatchMinutes = 120;
+            proactive.evasionHighWatchMinutes = clampInt(proactive.evasionHighWatchMinutes, 10, 1440);
+            if (proactive.evasionBanLookbackHours <= 0) proactive.evasionBanLookbackHours = 168;
+            proactive.evasionBanLookbackHours = clampInt(proactive.evasionBanLookbackHours, 1, 720);
+            if (proactive.evasionLinkMinScore <= 0) proactive.evasionLinkMinScore = 80;
+            proactive.evasionLinkMinScore = clampInt(proactive.evasionLinkMinScore, 50, 150);
         }
         general.alertCooldownSeconds = clampInt(general.alertCooldownSeconds, 1, 300);
         if (general.netherViewDistance != 0) general.netherViewDistance = clampInt(general.netherViewDistance, 2, 32);
@@ -939,12 +990,21 @@ public final class ACConfig {
         }
         argus.mode = argus.mode.toUpperCase(Locale.ROOT);
         argus.collectMinutes = clampInt(argus.collectMinutes <= 0 ? 2 : argus.collectMinutes, 1, 240);
-        argus.deadlineMinutes = clampInt(argus.deadlineMinutes <= 0 ? 15 : argus.deadlineMinutes, argus.collectMinutes, 24 * 60);
+        argus.deadlineMinutes = clampInt(argus.deadlineMinutes <= 0 ? 7 : argus.deadlineMinutes, argus.collectMinutes, 24 * 60);
         argus.reanalyzeMinutes = clampInt(argus.reanalyzeMinutes <= 0 ? 3 : argus.reanalyzeMinutes, 1, 240);
         argus.windowMinutes = clampInt(argus.windowMinutes <= 0 ? 60 : argus.windowMinutes, 5, 24 * 60);
         argus.suspectScore = clampD(argus.suspectScore <= 0 ? 0.6 : argus.suspectScore, 0.2, 0.99);
         argus.guiltyScore = clampD(argus.guiltyScore <= 0 ? 0.95 : argus.guiltyScore, argus.suspectScore, 0.999);
         argus.autoBanScore = clampD(argus.autoBanScore <= 0 ? 0.97 : argus.autoBanScore, argus.guiltyScore, 0.9999);
+        if (argus.multiAlertFastBanScore <= 0) argus.multiAlertFastBanScore = 0.99;
+        argus.multiAlertFastBanScore = clampD(argus.multiAlertFastBanScore, 0.90, 0.9999);
+        if (argus.multiAlertFastBanDistinct <= 0) argus.multiAlertFastBanDistinct = 3;
+        argus.multiAlertFastBanDistinct = clampInt(argus.multiAlertFastBanDistinct, 2, 10);
+        if (argus.confidentGuiltyHeavyScore <= 0) argus.confidentGuiltyHeavyScore = 0.99;
+        argus.confidentGuiltyHeavyScore = clampD(argus.confidentGuiltyHeavyScore, 0.90, 0.9999);
+        if (argus.extremeGuiltyScore <= 0) argus.extremeGuiltyScore = 0.995;
+        argus.extremeGuiltyScore = clampD(argus.extremeGuiltyScore, argus.confidentGuiltyHeavyScore, 0.9999);
+        argus.extremeGuiltyMinStepIndex = clampInt(argus.extremeGuiltyMinStepIndex, 0, 4);
         argus.minBaselineSessions = clampInt(argus.minBaselineSessions, 0, 10_000);
         argus.autoBanMinMinutes = clampInt(argus.autoBanMinMinutes <= 0 ? 10 : argus.autoBanMinMinutes, 1, 240);
         argus.pauseAboveMspt = clampD(argus.pauseAboveMspt <= 0 ? 45 : argus.pauseAboveMspt, 10, 1000);
@@ -990,6 +1050,10 @@ public final class ACConfig {
         if (punishment.chainBanDistinctChecks <= 0) punishment.chainBanDistinctChecks = 3;
         punishment.chainBanDistinctChecks = clampInt(punishment.chainBanDistinctChecks,
                 punishment.chainWatchDistinctChecks, 10);
+        if (punishment.chainProbeBurstWindowSeconds <= 0) punishment.chainProbeBurstWindowSeconds = 60;
+        punishment.chainProbeBurstWindowSeconds = clampInt(punishment.chainProbeBurstWindowSeconds, 10, 600);
+        if (punishment.chainProbeBurstDistinctChecks <= 0) punishment.chainProbeBurstDistinctChecks = 2;
+        punishment.chainProbeBurstDistinctChecks = clampInt(punishment.chainProbeBurstDistinctChecks, 2, 10);
         punishment.banStepsMinutes.replaceAll(m -> clampInt(m == null ? 15 : m, 1, 525_600));
         punishment.heavyBanStepsMinutes.replaceAll(m -> clampInt(m == null ? 60 : m, 1, 525_600));
         for (CheckCfg c : checks.values()) {

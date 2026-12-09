@@ -3,6 +3,7 @@ package dev.bastionac.telemetry;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /** The round-trip range the reach check may compensate for (3.1.2). */
 class LagCompRangeTest {
@@ -27,5 +28,12 @@ class LagCompRangeTest {
     @Test
     void jitterGivesTheWholeRecentRange() {
         assertArrayEquals(new int[]{150, 380}, Telemetry.lagCompRange(380, new int[]{150, 350, 260}));
+    }
+
+    @Test
+    void measuredPingUsesFreshTransactionBeforeKeepAliveArrives() {
+        assertEquals(64, Telemetry.measuredPing(64, 10_000L, 0, 12_000L));
+        assertEquals(85, Telemetry.measuredPing(-1, 0L, 85, 12_000L));
+        assertEquals(90, Telemetry.measuredPing(64, 10_000L, 90, 90_000L));
     }
 }

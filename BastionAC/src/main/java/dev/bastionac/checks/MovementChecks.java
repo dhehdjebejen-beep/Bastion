@@ -86,7 +86,7 @@ public final class MovementChecks {
      */
     static double maxVanillaFallSpeed(int ticks) {
         double v = 0.0;
-        int n = Math.min(Math.max(ticks, 0), 60);
+        int n = Math.min(Math.max(ticks, 0), 400);
         for (int i = 0; i < n; i++) v = (v + 0.08) * 0.98;
         return v;
     }
@@ -94,11 +94,28 @@ public final class MovementChecks {
     /** The first tick of free fall at which vanilla reaches this downward speed. */
     static int ticksForFallSpeed(double speed) {
         double v = 0.0;
-        for (int n = 0; n < 60; n++) {
+        for (int n = 0; n < 400; n++) {
             if (v >= speed) return n;
             v = (v + 0.08) * 0.98;
         }
-        return 60;
+        return 400;
+    }
+
+    /**
+     * True when this single-tick descent obeys vanilla's free-fall step from the
+     * previous tick's downward velocity {@code v' = (v + 0.08) * 0.98} (with small
+     * floating-point slack), up to terminal velocity. Prevents false FastFall when
+     * {@code fallTicks} lagged behind the true fall duration.
+     */
+    static boolean isSpeedLimitDrop(double prevLimit, double nextLimit) {
+        return prevLimit > 0.0 && nextLimit > 0.0 && nextLimit < prevLimit * 0.75;
+    }
+
+    static boolean isVanillaFallStep(double lastDy, double dy) {
+        if (lastDy >= -0.1 || dy >= 0.0) return false;
+        double down = -dy;
+        double expected = (-lastDy + 0.08) * 0.98;
+        return down <= expected + 0.03 && down <= 3.95;
     }
 
     /**
@@ -127,6 +144,30 @@ public final class MovementChecks {
 
     static boolean thrownUp(long impulseTick, long tick, int graceTicks) {
         return impulseTick >= 0 && tick - impulseTick <= graceTicks;
+    }
+
+    static boolean isElytraHopDesync(ServerPlayerEntity player, PlayerData d, long tick, double gain) {
+        return ElytraChecks.hasUsableGlider(player)
+                && ((gain <= 2.35 && tick - d.lastValidGlideStartTick <= 15)
+                        || (d.desyncGlideStreak >= 2 && gain <= 4.0));
+    }
+
+    private static void consumePostGlideMove(PlayerData d, boolean gliding, long tick, double hDist) {
+        if (gliding) return;
+        if (d.elytraFireworkClientTicks > 0) {
+            d.elytraFireworkClientTicks--;
+        }
+        if (d.elytraGraceMoves > 0) {
+            d.elytraGraceMoves--;
+            if (!d.isFireworkActive(tick) && hDist <= 0.30) {
+                if (++d.elytraSlowPostGlideMoves >= 6) {
+                    d.elytraGraceMoves = 0;
+                    d.elytraSlowPostGlideMoves = 0;
+                }
+            } else {
+                d.elytraSlowPostGlideMoves = 0;
+            }
+        }
     }
 
     /** Blocks taken off the measured descent before the NoFall outcome check bills it. */
@@ -318,6 +359,7 @@ public final class MovementChecks {
         World world = player.getEntityWorld();
         if (d.lastWorld != world) {
             d.lastWorld = world;
+            dev.bastionac.core.FreezeManager.clearSetbackFreeze(player, d);
             d.respawnGraceUntil = Math.max(d.respawnGraceUntil, tick + 40);
             d.resetMovement(player.getX(), player.getY(), player.getZ());
             d.resetMovePackets();
@@ -366,6 +408,11 @@ public final class MovementChecks {
         }
 
         if (player.isCreative() || player.isSpectator() || BastionAC.isAuthFrozen(player)) {
+            if (BastionAC.isAuthFrozen(player)) {
+                d.joinGraceUntil = Math.max(d.joinGraceUntil, tick + 200);
+                d.timer.requestReset();
+                d.timerBuffer = 0;
+            }
             d.resetMovement(player.getX(), player.getY(), player.getZ());
             return Action.NONE;
         }
@@ -374,38 +421,48 @@ public final class MovementChecks {
         // told to stand still; anything but standing or falling straight down
         // is refused and the player is put back where they are held.
         if (dev.bastionac.core.FreezeManager.isFrozen(player, d, tick)) {
-            if (!packet.changesPosition()) return Action.NONE;
-            double fx = packet.getX(player.getX()) - d.freezeX;
-            double fz = packet.getZ(player.getZ()) - d.freezeZ;
-            double fy = packet.getY(player.getY()) - d.freezeY;
-            if (fx * fx + fz * fz <= 0.01 && fy <= 0.05) {
-                d.freezeY = Math.min(d.freezeY, packet.getY(player.getY()));
-                d.resetMovement(packet.getX(player.getX()), packet.getY(player.getY()), packet.getZ(player.getZ()));
-                return Action.NONE;
+            if (!dev.bastionac.core.FreezeManager.isStaffFrozen(player.getUuid()) && d.freezeWorld != world) {
+                dev.bastionac.core.FreezeManager.clearSetbackFreeze(player, d);
+            } else {
+                if (!packet.changesPosition()) return Action.NONE;
+                double fx = packet.getX(player.getX()) - d.freezeX;
+                double fz = packet.getZ(player.getZ()) - d.freezeZ;
+                double fy = packet.getY(player.getY()) - d.freezeY;
+                if (fx * fx + fz * fz <= 0.01 && fy <= 0.05) {
+                    d.freezeY = Math.min(d.freezeY, packet.getY(player.getY()));
+                    d.resetMovement(packet.getX(player.getX()), packet.getY(player.getY()), packet.getZ(player.getZ()));
+                    return Action.NONE;
+                }
+                if (tick - d.lastFreezeResyncTick >= 5) {
+                    d.lastFreezeResyncTick = tick;
+                    d.internalSetbackTeleport = true;
+                    try {
+                        player.networkHandler.requestTeleport(d.freezeX, d.freezeY, d.freezeZ, player.getYaw(), player.getPitch());
+                    } finally {
+                        d.internalSetbackTeleport = false;
+                    }
+                }
+                return Action.CANCEL;
             }
-            if (tick - d.lastFreezeResyncTick >= 5) {
-                d.lastFreezeResyncTick = tick;
-                player.networkHandler.requestTeleport(d.freezeX, d.freezeY, d.freezeZ, player.getYaw(), player.getPitch());
-            }
-            return Action.CANCEL;
         }
 
-        // Transition-only vehicle/elytra grace. Transport mods are gone, so a
-        // mount no longer justifies a rolling exemption: while riding, speed is
-        // the SERVER-side vehicle physics, which the client cannot inflate
-        // without also moving the vehicle server-side. The grace now covers only
-        // the dismount/mount instant (dismount-fling, glide start) and is never
-        // extended by further packets — a one-second window, state-tracked in
-        // PlayerData, instead of the old every-packet renewal that amounted to
-        // permanent movement-check immunity for anyone on a horse.
+        // Transition-only vehicle grace: while riding, VehicleChecks judges the
+        // mount itself, so only the mount/dismount instant needs grace.
+        // Elytra and riptide move the player through ordinary PlayerMove packets
+        // under server-authoritative flags (player.isGliding() / isUsingRiptide()),
+        // so their movement exemption stays active for the whole glide/riptide
+        // plus a 20-tick momentum tail after stopping.
         d.noteVehicleState(player.hasVehicle(), tick);
-        d.noteGlideState(player.isGliding(), tick);
+        int glidePingMs = player.networkHandler != null ? Math.max(0, player.networkHandler.getLatency()) : 0;
+        d.noteGlideState(player.isGliding(), tick, Math.max(200, glidePingMs));
         if (player.isUsingRiptide()) d.riptideGraceUntil = tick + 20;
 
         boolean fullyExempt = d.isFullyExempt(tick) || BastionAC.isServerLagging(tick);
         boolean movementExempt = fullyExempt || d.isMovementExempt(tick);
 
         Action action = Action.NONE;
+        long arrivedAt = d.currentArrivalMs > 0 ? d.currentArrivalMs : now;
+        boolean netStalled = d.netStalledNear(arrivedAt);
 
         // TIMER is judged by balance on the netty thread now (timerArrival):
         // the 30-packets-in-870-ms window read every lag spike — the client's
@@ -479,7 +536,13 @@ public final class MovementChecks {
             }
             // Keep-alive move packets: a player hovering mid-air keeps sending
             // them without position changes — that still accumulates hover.
-            if (!movementExempt && !d.lastSupport && d.airTicks > 6) {
+            // Under Shulker levitation pressed against a ceiling, position also
+            // stops changing while levitation holds the player up.
+            boolean levitating = player.hasStatusEffect(StatusEffects.LEVITATION)
+                    || tick - d.lastLevitationTick <= LEVITATION_TAIL_TICKS;
+            if (levitating) {
+                d.hoverStreak = 0;
+            } else if (!movementExempt && !netStalled && !d.lastSupport && d.airTicks > 6) {
                 d.hoverStreak++;
                 if (d.hoverStreak > 6) {
                     d.hoverStreak = 0;
@@ -487,6 +550,7 @@ public final class MovementChecks {
                     if (overflowFly(player, d, 0.0)) action = Action.max(action, Action.SETBACK);
                 }
             }
+            consumePostGlideMove(d, player.isGliding(), tick, 0.0);
             return finish(player, d, action, tick);
         }
 
@@ -510,6 +574,7 @@ public final class MovementChecks {
         double dz = newZ - d.lastZ;
         double hDist = MathUtil.horizontal(dx, dz);
         double distSq = dx * dx + dy * dy + dz * dz;
+        consumePostGlideMove(d, player.isGliding(), tick, hDist);
 
         // BIGMOVE: > 6 blocks in a single packet is impossible for a walking
         // player. This runs even during vehicle/elytra grace on purpose: a
@@ -542,6 +607,11 @@ public final class MovementChecks {
         // accepted packet; upward motion stays teleport-tight, because
         // nothing launches a player like that without a velocity packet.
         long moveGap = d.lastMoveTick <= 0 ? 1 : Math.max(1, tick - d.lastMoveTick);
+        if (player.isGliding()) {
+            // Rocket-boosted elytra flight reaches ~2.5-3.5 bl/tick; a brief 2-4 tick
+            // packet batch can legitimately exceed the 6-block walking teleport floor.
+            bigMoveLimit = Math.max(bigMoveLimit, 6.0 + 2.5 * Math.min(moveGap, 4));
+        }
         double descentAllow = Math.max(bigMoveLimit, 4.0 * Math.min(moveGap, 20) + 4.0);
         // FOOT TELEPORT (3.4): a client sends one position per tick, so one
         // packet is one tick of movement, however laggy the network. On foot a
@@ -614,6 +684,11 @@ public final class MovementChecks {
             // bow shot from 22 blocks behind. The padding is the signature.
             boolean padded = d.zeroMovesThisClientTick >= 3;
             boolean onlyFoot = footTeleport && !(hDist > bigMoveLimit || dy > bigMoveLimit || -dy > descentAllow);
+            // TCP stall bursts occasionally coalesce ~2.0-2.8 bl horizontal micro-steps
+            // without padding or vertical jump; keep clamping position cleanly without flagging.
+            if (onlyFoot && !padded && netStalled && hDist <= 2.8 && Math.abs(dy) <= 0.5) {
+                return finish(player, d, Action.SETBACK, tick);
+            }
             BastionAC.flag(player, d, CheckType.BIGMOVE, onlyFoot
                     ? String.format(Lang.t("телепорт пешком: %.1f бл по горизонтали за тик (предел %.1f, верт. %.1f)"),
                             hDist, footLimit, dy)
@@ -662,11 +737,14 @@ public final class MovementChecks {
                 env.cushionBelow |= start.cushionBelow;
             }
         }
-        if (!env.groundBelow && packet.isOnGround() && steppedUp(d.lastGroundedOnFace, d.lastDy, d.lastY, newY)
-                && floorFaceNear(player, world, newX, newY, newZ)) {
-            // A step-up onto a slab or a block edge ends with the hitbox over the
-            // step by however far the tick carried it, sometimes by less than the
-            // foot probe's hair (HighJump 1,75 after a step from 138,5 to 139,0).
+        if (!env.groundBelow && packet.isOnGround()
+                && (steppedUp(d.lastGroundedOnFace, d.lastDy, d.lastY, newY) || newY <= d.lastY)
+                && (floorFaceNear(player, world, newX, newY, newZ)
+                        || (newY <= d.lastY && floorFaceNear(player, world, d.lastX, newY, d.lastZ)))) {
+            // A step-up onto a slab or a block edge, or a landing from a jump onto
+            // a block corner followed by the tick's horizontal slide, ends with the
+            // hitbox a few centimetres past the foot probe while vanilla resolved
+            // vertical ground contact on that top face.
             env.support = true;
             env.groundBelow = true;
             env.floorFace = true;
@@ -702,20 +780,55 @@ public final class MovementChecks {
             // floor (HighJump 4,75 / 5,17 in the prod log).
             d.climbBaseY = newY;
             d.highJumpBase = Double.NaN;
-            // The fall origin has to follow the player through the exempt stretch
-            // too. A server lag spike exempts everyone for a few seconds; the origin
-            // used to stay where the spike began, and the first landing after it was
-            // measured from there: 02.11, sprint-hopping down a snowy slope right
-            // after an /rtp lag spike was billed as a 9,6- and a 7,2-block fall
-            // (NoFall, and 5 HP charged) for hops of two blocks each.
-            if (env.support || env.liquid || env.climbable || env.web || env.powder || env.bubble
+            // Controlled flight (elytra/riptide) is not a fall and must not leave
+            // stale airTicks, fallPeakY or rocket-speed samples behind once the
+            // 20-tick post-glide tail expires.
+            if (player.isGliding()) {
+                boolean nearSpecial = env.support || env.liquid || env.climbable || env.web || env.powder
+                        || env.bubble || env.slimeBelow || env.bedBelow;
+                Action elytraAction = ElytraChecks.onGlideMove(
+                        player, d, world, newX, newY, newZ, dx, dy, dz,
+                        packet.getYaw(player.getYaw()), packet.getPitch(player.getPitch()),
+                        nearSpecial, moveGap, tick);
+                action = Action.max(action, elytraAction);
+                d.fallPeakY = newY;
+                d.pendingFallTick = -1;
+                d.airTicks = 0;
+                d.hoverStreak = 0;
+                d.glideStreak = 0;
+                d.flyBuffer = 0;
+                d.speedBuffer = 0;
+                d.groundSpeedBuffer = 0;
+                d.fallTicks = 0;
+                d.fastFallBuffer = 0;
+                d.desyncGlideStreak = 0;
+                d.resetSpeedSamples();
+            } else if (player.isUsingRiptide()) {
+                d.fallPeakY = newY;
+                d.pendingFallTick = -1;
+                d.airTicks = 0;
+                d.hoverStreak = 0;
+                d.glideStreak = 0;
+                d.flyBuffer = 0;
+                d.speedBuffer = 0;
+                d.groundSpeedBuffer = 0;
+                d.fallTicks = 0;
+                d.fastFallBuffer = 0;
+                d.desyncGlideStreak = 0;
+                d.resetSpeedSamples();
+            } else if (env.support || env.liquid || env.climbable || env.web || env.powder || env.bubble
                     || (packet.isOnGround() && floorWithin(player, world, newX, newY, newZ, 1.0))) {
                 d.fallPeakY = newY;
+                d.airTicks = 0;
+                d.hoverStreak = 0;
+                d.glideStreak = 0;
+                d.flyBuffer = 0;
             } else if (newY > d.fallPeakY) {
                 d.fallPeakY = newY;
             }
             d.lastEnvSupport = env.support;
-            update(d, newX, newY, newZ, dy, env);
+            d.lastMoveTick = tick;
+            update(d, newX, newY, newZ, dy, env, packet.getYaw(player.getYaw()), packet.getPitch(player.getPitch()));
             return finish(player, d, action, tick);
         }
 
@@ -745,17 +858,26 @@ public final class MovementChecks {
         // the ceiling and re-jumps rapidly, never reaches it. This is why we do
         // not tighten it: the ground check below is what catches moderate hacks.
         double avgLimit = groundMax * 2.4 + 0.05;
-        if (d.iceMemoryTicks > 0) avgLimit *= 1.9;
         if (env.liquid) avgLimit *= player.hasStatusEffect(StatusEffects.DOLPHINS_GRACE) ? 2.2 : 1.5;
+        if (d.iceMemoryTicks > 0) avgLimit *= 1.9;
         avgLimit *= tol;
         if (velocityActive) avgLimit += Math.max(0, d.velocityBudget);
+
+        if (isSpeedLimitDrop(d.lastSpeedLimit, avgLimit)) {
+            d.resetSpeedSamples();
+            d.speedBuffer = 0;
+            d.groundSpeedBuffer = 0;
+            d.speedLimitDropGraceUntil = tick + 15;
+        }
+        d.lastSpeedLimit = avgLimit;
+        boolean speedDropGrace = tick < d.speedLimitDropGraceUntil;
 
         double avgSpeed = d.pushSpeedSampleAndAvg(hDist);
         // КСК (13.11): its arena freezes players through the speed attribute in the duel cell and
         // moves them itself (dashes, leaps, cell teleports) — the attribute-based limit means
         // nothing there and flagged the owner at 0,27 bl/tick against 0,26.
         boolean scriptedArena = player.getEntityWorld().getRegistryKey().getValue().getNamespace().equals("ksk");
-        if (!scriptedArena && !env.web && !env.powder && avgSpeed > avgLimit && hDist > groundMax * 1.1) {
+        if (!scriptedArena && !speedDropGrace && !env.web && !env.powder && avgSpeed > avgLimit && hDist > groundMax * 1.1) {
             d.speedBuffer += 1;
             if (d.speedBuffer > 4) {
                 d.speedBuffer = 2;
@@ -781,7 +903,7 @@ public final class MovementChecks {
         boolean groundStable = env.support && d.lastSupport && packet.isOnGround() && d.lastPacketGround
                 && !env.liquid && !env.entitySupport;
         d.lastPacketGround = packet.isOnGround();
-        if (!scriptedArena && groundStable && tick >= d.bounceGraceUntil) {
+        if (!scriptedArena && !speedDropGrace && groundStable && tick >= d.bounceGraceUntil) {
             double groundLimit = (groundMax * 1.3 + 0.03) * tol;
             if (d.iceMemoryTicks > 0) groundLimit *= 1.9;
             // Knockback: keep the check LIVE but widen the limit by the measured
@@ -993,7 +1115,15 @@ public final class MovementChecks {
             // under the feet ends the fall, as it does for vanilla. A NoFall that
             // claims the ground high in the air has no floor there and is still
             // caught by both detectors below.
-            d.airTicks++;
+            if (newY <= d.lastY && floorWithin(player, world, newX, newY, newZ, 0.6)) {
+                d.airTicks = 0;
+                d.hoverStreak = 0;
+                d.glideStreak = 0;
+                d.climbBaseY = newY;
+                d.highJumpBase = Double.NaN;
+            } else {
+                d.airTicks++;
+            }
             d.fallPeakY = newY;
         } else {
             d.airTicks++;
@@ -1006,11 +1136,20 @@ public final class MovementChecks {
         // like a 130-block drop that cost no damage. Keep the fall origin
         // pinned to the current height for as long as any of them is active,
         // so only what happens AFTER they stop counts as a fall.
+        boolean levitatingNow = player.hasStatusEffect(StatusEffects.LEVITATION)
+                || tick - d.lastLevitationTick <= LEVITATION_TAIL_TICKS;
         if (player.isGliding() || player.isUsingRiptide()
-                || player.hasStatusEffect(StatusEffects.LEVITATION)
+                || levitatingNow
                 || player.hasStatusEffect(StatusEffects.SLOW_FALLING)) {
             d.fallPeakY = newY;
             d.pendingFallTick = -1;
+        }
+        if (levitatingNow) {
+            d.climbBaseY = Math.max(d.climbBaseY, newY);
+            d.highJumpBase = Double.NaN;
+            d.airTicks = 0;
+            d.hoverStreak = 0;
+            d.flyBuffer = 0;
         }
 
         // ---------------- FASTFALL ----------------
@@ -1048,13 +1187,18 @@ public final class MovementChecks {
             if (moveGap == 1 && d.fallTicks >= 3) {
                 double cap = maxVanillaFallSpeed(d.fallTicks) * 1.15 + 0.10;
                 if (-dy > cap) {
-                    d.fastFallBuffer += 1;
-                    if (d.fastFallBuffer > 5) {
-                        d.fastFallBuffer = 1;
-                        boolean mitigate = BastionAC.flag(player, d, CheckType.FASTFALL, String.format(
-                                Lang.t("падение %.2f бл/тик (ванильный предел %.2f на %d-м тике)"), -dy, cap, d.fallTicks));
-                        if (mitigate || BastionAC.instantSetback(d)) {
-                            action = Action.max(action, Action.SETBACK);
+                    if (isVanillaFallStep(d.lastDy, dy)) {
+                        d.fallTicks = Math.max(d.fallTicks, ticksForFallSpeed(-dy));
+                        d.fastFallBuffer = Math.max(0, d.fastFallBuffer - 0.5);
+                    } else {
+                        d.fastFallBuffer += 1;
+                        if (d.fastFallBuffer > 5) {
+                            d.fastFallBuffer = 1;
+                            boolean mitigate = BastionAC.flag(player, d, CheckType.FASTFALL, String.format(
+                                    Lang.t("падение %.2f бл/тик (ванильный предел %.2f на %d-м тике)"), -dy, cap, d.fallTicks));
+                            if (mitigate || BastionAC.instantSetback(d)) {
+                                action = Action.max(action, Action.SETBACK);
+                            }
                         }
                     }
                 } else {
@@ -1079,21 +1223,39 @@ public final class MovementChecks {
         // special medium resets the height baseline — NOT a side wall (which the
         // wide support box counts as "resting"). This is what un-blinds Spider.
         boolean footing = env.groundBelow || env.climbable || env.liquid || env.web || env.powder || env.bubble;
+        boolean floorLanding = packet.isOnGround() && (env.support || floorWithin(player, world, newX, newY, newZ, 0.6));
         // A bubble column throws the player clear of the water: the rise after it is its momentum.
         if (env.bubble) d.upwardImpulseTick = tick;
-        if (footing && d.upwardImpulseTick >= 0 && tick - d.upwardImpulseTick > 10) d.upwardImpulseTick = -1;
-        if (footing) {
+        if (footing && dy <= 0.0 && !d.kbAwaitPong && tick >= d.velocityGraceUntil
+                && d.upwardImpulseTick >= 0 && tick - d.upwardImpulseTick > 20) {
+            d.upwardImpulseTick = -1;
+        }
+        if (footing || floorLanding) {
             d.climbBaseY = newY;
-            // A new take-off: the HighJump latch belongs to the previous one.
-            // Without this a second HighJump from the same height as the first
-            // (same floor, same Y) compared equal to the latch and was never
-            // reported — once per height instead of once per jump.
             d.highJumpBase = Double.NaN;
+        }
+        if (footing) {
             d.spiderBuffer = Math.max(0, d.spiderBuffer - 1);
+            d.desyncGlideStreak = 0;
+        } else if (!player.isGliding() && d.lastMoveDeltaValid && hDist > 0.08
+                && ElytraChecks.hasUsableGlider(player)) {
+            double moveGravity = player.getAttributeValue(EntityAttributes.GRAVITY);
+            if (!Double.isFinite(moveGravity) || moveGravity <= 0.0) moveGravity = 0.08;
+            double glideRes = ElytraChecks.glideResidual(
+                    d.lastMoveDx, d.lastDy, d.lastMoveDz,
+                    dx, dy, dz, packet.getYaw(player.getYaw()), packet.getPitch(player.getPitch()),
+                    d.lastMoveYaw, d.lastMovePitch, moveGravity);
+            if (glideRes <= 0.006) {
+                d.desyncGlideStreak++;
+            } else {
+                d.desyncGlideStreak = 0;
+            }
+        } else {
+            d.desyncGlideStreak = 0;
         }
 
         // ---------------- FLY ----------------
-        if (!resting) {
+        if (!resting && !netStalled) {
             boolean bounce = tick < d.bounceGraceUntil;
             boolean levitating = player.hasStatusEffect(StatusEffects.LEVITATION)
                     || tick - d.lastLevitationTick <= LEVITATION_TAIL_TICKS;
@@ -1137,7 +1299,8 @@ public final class MovementChecks {
             if (jb != null) maxJumpGain += (jb.getAmplifier() + 1) * 2.0; // Jump Boost jumps go much higher
             if (d.ghostUnder(tick, newX, newY, newZ)) d.climbBaseY = Math.max(d.climbBaseY, d.ghostTopY);
             double climbGain = newY - d.climbBaseY;
-            if (climbGain > maxJumpGain && !levitating && !bounce && !velocityActive
+            boolean elytraHop = isElytraHopDesync(player, d, tick, climbGain);
+            if (climbGain > maxJumpGain && !levitating && !bounce && !velocityActive && !elytraHop && !netStalled
                     && againstWall(world, newX, newY, newZ)) {
                 d.spiderBuffer += 1;
                 if (d.spiderBuffer > 2) {
@@ -1178,7 +1341,8 @@ public final class MovementChecks {
             double gain = newY - base;
             boolean exempt = player.hasStatusEffect(StatusEffects.LEVITATION)
                     || tick - d.lastLevitationTick <= LEVITATION_TAIL_TICKS
-                    || tick < d.bounceGraceUntil || velocityActive || thrownUp(d.upwardImpulseTick, tick, 60);
+                    || tick < d.bounceGraceUntil || velocityActive || thrownUp(d.upwardImpulseTick, tick, 60)
+                    || isElytraHopDesync(player, d, tick, gain);
             if (gain > maxGain + 0.35 && !exempt && d.highJumpBase != d.climbBaseY) {
                 d.highJumpBase = d.climbBaseY;
                 boolean mitigate = BastionAC.flag(player, d, CheckType.FLY, String.format(
@@ -1269,9 +1433,8 @@ public final class MovementChecks {
         // produce this pattern at all; between them the two cover both the
         // sustained spoof and the single well-timed packet.
         boolean claimedGround = packet.isOnGround();
-        long arrivedAt = d.currentArrivalMs > 0 ? d.currentArrivalMs : System.currentTimeMillis();
         if (claimedGround && !env.support && !env.liquid && !env.climbable && !env.bubble && d.airTicks > 2
-                && !d.netStalledNear(arrivedAt)) {
+                && !netStalled) {
             d.groundBuffer += 1;
             if (d.groundBuffer > 3) {
                 d.groundBuffer = 1;
@@ -1337,7 +1500,7 @@ public final class MovementChecks {
 
         d.lastEnvSupport = env.support;
         d.lastMoveTick = tick;
-        update(d, newX, newY, newZ, dy, env);
+        update(d, newX, newY, newZ, dy, env, packet.getYaw(player.getYaw()), packet.getPitch(player.getPitch()));
         return finish(player, d, action, tick);
     }
 
@@ -1368,6 +1531,10 @@ public final class MovementChecks {
         if (player.hasVehicle()) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_VEHICLE;
         if (player.isUsingRiptide()) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_RIPTIDE;
         if (player.getAbilities().flying) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_FLYING;
+        PlayerData pData = BastionAC.data(player);
+        if (pData != null && pData.isFireworkActive(BastionAC.serverTick())) {
+            b |= dev.bastionac.telemetry.TelemetryFormat.ENV_FIREWORK;
+        }
         if (player.hasStatusEffect(StatusEffects.LEVITATION)) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_LEVITATION;
         if (player.hasStatusEffect(StatusEffects.SLOW_FALLING)) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_SLOW_FALLING;
         BlockState ground = world.getBlockState(BlockPos.ofFloored(x, y - 0.5000001, z));
@@ -1497,6 +1664,11 @@ public final class MovementChecks {
     }
 
     public static void timerArrival(ServerPlayerEntity player, PlayerData d, long nowMs, boolean tickEnd) {
+        if (d.authFrozen || d.isFullyExempt(BastionAC.serverTick())) {
+            d.timer.requestReset();
+            d.timerBuffer = 0;
+            return;
+        }
         if (tickEnd) d.noteTickEnd(nowMs);
         int kind = d.tickEndKind;
         // Tick ends from the first one on, before the client's version is known as well: the switch
@@ -1506,18 +1678,38 @@ public final class MovementChecks {
         if (tickEnd != tickClock) return;
         var g = BastionAC.config().general;
         double balance = d.timer.onTick(nowMs, g.timerLagBankMs);
-        if (balance >= -g.timerMaxAheadMs) return;
+        if (balance >= -g.timerMaxAheadMs) {
+            if (balance >= 0) d.timerBuffer = Math.max(0, d.timerBuffer - 0.01);
+            return;
+        }
         double ahead = -balance;
         d.timer.settle();
         var srv = BastionAC.server();
         if (srv != null) srv.execute(() -> timerVerdict(player, d, ahead, tickClock));
     }
 
+    /** Pure decision helper for player timer bursts: single moderate spikes buffer, heavy or repeated ones flag. */
+    static boolean shouldFlagTimer(PlayerData d, double aheadMs) {
+        d.timerBuffer += aheadMs >= 800.0 ? 2.0 : 1.0;
+        if (d.timerBuffer < 2.0) return false;
+        d.timerBuffer = 0.5;
+        return true;
+    }
+
     private static void timerVerdict(ServerPlayerEntity player, PlayerData d, double aheadMs, boolean tickClock) {
         if (player.isRemoved() || BastionAC.data(player) != d) return;
         long tick = BastionAC.serverTick();
-        if (player.isCreative() || player.isSpectator() || BastionAC.isAuthFrozen(player)) return;
-        if (d.isFullyExempt(tick)) return;
+        if (player.isCreative() || player.isSpectator() || BastionAC.isAuthFrozen(player)) {
+            d.timer.requestReset();
+            d.timerBuffer = 0;
+            return;
+        }
+        if (d.isFullyExempt(tick)) {
+            d.timer.requestReset();
+            d.timerBuffer = 0;
+            return;
+        }
+        if (!shouldFlagTimer(d, aheadMs)) return;
         if (BastionAC.flag(player, d, CheckType.TIMER, String.format(java.util.Locale.ROOT,
                 Lang.t("клиент обогнал реальное время на %.0f мс (%s)"), aheadMs,
                 tickClock ? Lang.t("по концам тиков") : Lang.t("по пакетам движения")))) {
@@ -1538,11 +1730,16 @@ public final class MovementChecks {
         return mitigate || BastionAC.instantSetback(d);
     }
 
-    private static void update(PlayerData d, double x, double y, double z, double dy, Env env) {
+    private static void update(PlayerData d, double x, double y, double z, double dy, Env env, float yaw, float pitch) {
         d.prevMoveX = d.lastX;
         d.prevMoveY = d.lastY;
         d.prevMoveZ = d.lastZ;
-        d.lastMoveHDist = Math.sqrt((x - d.lastX) * (x - d.lastX) + (z - d.lastZ) * (z - d.lastZ));
+        d.lastMoveDx = x - d.lastX;
+        d.lastMoveDz = z - d.lastZ;
+        d.lastMoveYaw = yaw;
+        d.lastMovePitch = pitch;
+        d.lastMoveDeltaValid = true;
+        d.lastMoveHDist = Math.sqrt(d.lastMoveDx * d.lastMoveDx + d.lastMoveDz * d.lastMoveDz);
         d.lastMoveHDistTick = BastionAC.serverTick();
         d.lastX = x;
         d.lastY = y;
@@ -1579,7 +1776,12 @@ public final class MovementChecks {
         d.lastSetbackTick = tick;
         dev.bastionac.telemetry.Telemetry.acAction(player.getUuid(), dev.bastionac.telemetry.TelemetryFormat.ACT_SETBACK,
                 String.format(java.util.Locale.ROOT, Lang.t("к %.2f %.2f %.2f"), d.anchorX, d.anchorY, d.anchorZ));
-        player.networkHandler.requestTeleport(d.anchorX, d.anchorY, d.anchorZ, d.anchorYaw, d.anchorPitch);
+        d.internalSetbackTeleport = true;
+        try {
+            player.networkHandler.requestTeleport(d.anchorX, d.anchorY, d.anchorZ, d.anchorYaw, d.anchorPitch);
+        } finally {
+            d.internalSetbackTeleport = false;
+        }
         dev.bastionac.core.FreezeManager.afterSetback(player, d, tick, general.setbackFreezeTicks);
         return Action.SETBACK;
     }
@@ -1777,9 +1979,9 @@ public final class MovementChecks {
         return env;
     }
 
-    /** A top face at the feet anywhere under the hitbox widened by 2 cm. */
+    /** A top face at the feet anywhere under the hitbox widened for a corner landing slide. */
     private static boolean floorFaceNear(ServerPlayerEntity player, World world, double x, double y, double z) {
-        double h = 0.32;
+        double h = 0.40;
         Box probe = new Box(x - h, y - 0.0625, z - h, x + h, y + 0.03125, z + h);
         net.minecraft.block.ShapeContext ctx = net.minecraft.block.ShapeContext.of(player);
         for (BlockPos pos : BlockPos.iterate(MathHelper.floor(probe.minX), MathHelper.floor(y) - 2,

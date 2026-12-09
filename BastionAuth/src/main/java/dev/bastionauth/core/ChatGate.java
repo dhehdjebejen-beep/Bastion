@@ -112,7 +112,10 @@ public final class ChatGate {
         if (kind == Kind.PASS) return false;
         if (!BastionAuth.isBlocked(player)) return false;
         if (player.getUuid().equals(SPEAKING_TO.get())) return false;
-        if (kind == Kind.HOLD) hold(player.getUuid(), packet);
+        AuthManager m = BastionAuth.manager();
+        if (kind == Kind.HOLD && !(BotCaptcha.isPending(player.getUuid()) || (m != null && m.isAntiBotQuietMode()))) {
+            hold(player.getUuid(), packet);
+        }
         return true;
     }
 

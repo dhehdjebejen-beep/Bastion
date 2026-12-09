@@ -62,4 +62,56 @@ class RateLimitersTest {
         blocks.cleanup(t + 200);
         assertFalse(blocks.isBlocked("b", t + 150)); // already cleaned
     }
+
+    @Test
+    void dualWindowBlocksSixRapidRegistrationsAndRespectsShortAndLongWindows() {
+        long min = 60_000L;
+        RateLimiters.DualWindowRegistrationLimiter limiter =
+                new RateLimiters.DualWindowRegistrationLimiter(true, 2, 10 * min, 3, 60 * min);
+        long t0 = 10_000_000L;
+
+        // First 2 registrations in a minute succeed; 3rd..6th are blocked by short window (10 min).
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip1", t0));
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip1", t0 + 10_000L));
+        for (int i = 2; i < 6; i++) {
+            long wait = limiter.tryAcquireWaitMillis("ip1", t0 + i * 10_000L);
+            assertTrue(wait > 0L, "registration #" + (i + 1) + " should be blocked");
+        }
+        // Independent IP is unaffected.
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip2", t0 + 30_000L));
+
+        // After 10 min from t0, 3rd registration is allowed.
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip1", t0 + 10 * min));
+
+        // 4th registration at t0 + 25 min is under short limit (1 in last 10m),
+        // but blocked by long limit (3 in last 60m) with wait = (t0 + 60m) - (t0 + 25m) = 35m.
+        assertEquals(35 * min, limiter.tryAcquireWaitMillis("ip1", t0 + 25 * min));
+
+        // At t0 + 60 min, the first registration expires from the long window -> allowed.
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip1", t0 + 60 * min));
+    }
+
+    @Test
+    void dualWindowRollbackAndDisableAndCleanup() {
+        long min = 60_000L;
+        RateLimiters.DualWindowRegistrationLimiter limiter =
+                new RateLimiters.DualWindowRegistrationLimiter(true, 2, 10 * min, 3, 60 * min);
+        long t0 = 20_000_000L;
+
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip1", t0));
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip1", t0 + 1000L));
+        // Rollback second slot (e.g. DB error) -> slot is freed.
+        limiter.rollback("ip1", t0 + 1000L);
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip1", t0 + 2000L));
+        assertTrue(limiter.tryAcquireWaitMillis("ip1", t0 + 3000L) > 0L);
+
+        // Disabled mode allows immediately.
+        limiter.reconfigure(false, 2, 10 * min, 3, 60 * min);
+        assertEquals(0L, limiter.tryAcquireWaitMillis("ip1", t0 + 4000L));
+
+        // Cleanup drops expired keys.
+        limiter.reconfigure(true, 2, 10 * min, 3, 60 * min);
+        limiter.cleanup(t0 + 61 * min);
+        assertEquals(0, limiter.trackedKeys());
+    }
 }

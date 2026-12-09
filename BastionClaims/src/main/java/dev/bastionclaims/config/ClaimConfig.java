@@ -47,6 +47,7 @@ public final class ClaimConfig {
     public String language = "ru";
 
     public Progression progression = new Progression();
+    public Expansion expansion = new Expansion();
 
     /** Operators (permission level >= 2) ignore claim-count and size limits. */
     public boolean opBypassLimits = true;
@@ -63,7 +64,7 @@ public final class ClaimConfig {
      * 1.17.2 (Gson leaves it 0), which is how {@link #loadOrCreate} knows to
      * migrate them.
      */
-    public int configVersion = 0;
+    public int configVersion;
 
     public Protection protection = new Protection();
     public WorldEdit worldEdit = new WorldEdit();
@@ -78,7 +79,7 @@ public final class ClaimConfig {
      * usual arrangement on public servers, where an owner opening explosions
      * or hoppers onto neighbours is how griefing starts.
      */
-    public List<String> playerFlags = new ArrayList<>(List.of("pvp", "mobdmg"));
+    public List<String> playerFlags = new ArrayList<>(List.of("pvp", "mobdmg", "mobspawn"));
     /**
      * The protected area around spawn, owned by nobody. It behaves like a
      * claim with every flag closed, so spawn needs no claim of its own and
@@ -145,6 +146,16 @@ public final class ClaimConfig {
 
     public static final class Progression {
         public List<Tier> tiers = new ArrayList<>();
+    }
+
+    /** Paid expansion of a player's claim block-limit beyond their play-time tier. */
+    public static final class Expansion {
+        public boolean enabled = true;
+        public long blocksPerPack = 100_000;
+        /** Price per pack in kopecks (12 000 RUB = 1 200 000 kopecks). */
+        public long priceKopecks = 1_200_000;
+        /** Maximum packs per player (0 = unlimited). */
+        public int maxPacks = 0;
     }
 
     /** Operator-only WorldEdit-style block editing with the same wand/selection. */
@@ -268,7 +279,10 @@ public final class ClaimConfig {
         if (cfg.configVersion < 3 && cfg.messages != null && OLD_PROGRESS.equals(cfg.messages.get("limit.progress"))) {
             cfg.messages.remove("limit.progress");   // the tiers are filled in at runtime now
         }
-        cfg.configVersion = 3;
+        if (cfg.configVersion < 4 && existed && cfg.playerFlags != null && !cfg.playerFlags.contains("mobspawn")) {
+            cfg.playerFlags.add("mobspawn");
+        }
+        cfg.configVersion = 4;
         cfg.fillDefaults();
         cfg.clamp();
         Files.writeString(file, GSON.toJson(cfg) + System.lineSeparator(), StandardCharsets.UTF_8);
@@ -336,6 +350,7 @@ public final class ClaimConfig {
         if (progression == null) progression = new Progression();
         if (progression.tiers == null) progression.tiers = new ArrayList<>();
         if (progression.tiers.isEmpty()) progression.tiers.addAll(defaultTiers());
+        if (expansion == null) expansion = new Expansion();
         if (protection == null) protection = new Protection();
         if (worldEdit == null) worldEdit = new WorldEdit();
         if (wandItem == null || wandItem.isBlank()) wandItem = "minecraft:wooden_axe";
@@ -381,7 +396,7 @@ public final class ClaimConfig {
     }
 
     private void clamp() {
-        if (playerFlags == null) playerFlags = new ArrayList<>(List.of("pvp", "mobdmg"));
+        if (playerFlags == null) playerFlags = new ArrayList<>(List.of("pvp", "mobdmg", "mobspawn"));
         if (spawnZone == null) spawnZone = new SpawnZone();
         spawnZone.radius = Math.max(8, Math.min(5_000, spawnZone.radius));
         if (spawnZone.dim == null || spawnZone.dim.isBlank()) spawnZone.dim = "minecraft:overworld";
@@ -402,6 +417,13 @@ public final class ClaimConfig {
         wandCooldownSeconds = Math.max(1, Math.min(3600, wandCooldownSeconds));
         if (wandBurstResetMinutes <= 0) wandBurstResetMinutes = 5;
         wandBurstResetMinutes = Math.max(1, Math.min(1440, wandBurstResetMinutes));
+        if (progression == null) progression = new Progression();
+        if (progression.tiers == null) progression.tiers = new ArrayList<>();
+        if (expansion == null) expansion = new Expansion();
+        if (expansion.blocksPerPack <= 0) expansion.blocksPerPack = 100_000;
+        expansion.blocksPerPack = Math.min(100_000_000L, expansion.blocksPerPack);
+        if (expansion.priceKopecks <= 0) expansion.priceKopecks = 1_200_000;
+        expansion.maxPacks = Math.max(0, Math.min(1000, expansion.maxPacks));
         for (Tier t : progression.tiers) {
             t.minHours = Math.max(0, t.minHours);
             t.maxClaims = Math.max(0, Math.min(1000, t.maxClaims));
@@ -454,6 +476,8 @@ public final class ClaimConfig {
         m.put("zone.notFound", Lang.k("&cЗоны &f#%s&c нет. Список: &f/claim zones"));
         m.put("zone.primary", Lang.k("&cЗону &f#1&c убрать нельзя — это основа привата. "
                 + "&7Удалить целиком: &f/claim delete"));
+        m.put("resize.success", Lang.k("&aРазмер привата &f%s&a обновлён! &7Блоков: &f%s"));
+        m.put("resize.overlapSelf", Lang.k("&cНовый размер пересекается с другой зоной этого же привата."));
         m.put("presence.enterOwn", Lang.k("&a🛡 Ваш приват &f%s"));
         m.put("presence.enterMember", Lang.k("&a🛡 Приват &f%s&a — у вас есть доступ"));
         m.put("presence.enterOther", Lang.k("&c🛡 Приват &f%s&c — владелец &f%s"));

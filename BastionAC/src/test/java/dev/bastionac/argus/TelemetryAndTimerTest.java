@@ -29,6 +29,8 @@ class TelemetryAndTimerTest {
         w.input(5_010, IN_FORWARD | IN_JUMP);
         w.move(5_050, true, 100.25, 64.0, -2000.123456, true, -715.6f, 12.5f, true, false);
         w.move(5_100, false, 0, 0, 0, true, -710.0f, 13f, false, true);
+        w.firework(5_120, 26);
+        w.env(5_120, ENV_GLIDING | ENV_FIREWORK);
         w.move(5_150, true, 100.5, 64.42, -2000.0, false, 0, 0, false, false);
         w.tickEnd(5_151);
         w.teleportSent(5_200, 7, 1.5, 70, 2.5, 0);
@@ -60,6 +62,9 @@ class TelemetryAndTimerTest {
         assertEquals(64.42, d.moveY.a[2], 1.0 / 4096);
         assertEquals(IN_FORWARD | IN_JUMP, d.moveInput.a[0]);
         assertEquals(ENV_LIQUID, d.moveEnv.a[0]);
+        assertEquals(ENV_GLIDING | ENV_FIREWORK, d.moveEnv.a[2]);
+        assertEquals(1, d.fireworkT.n);
+        assertEquals(26, d.fireworkLife.a[0]);
         assertEquals(77, d.moveGround.a[0]);
         assertEquals(0.13f, d.moveSpeed.a[0], 0f);
         assertTrue((d.moveFlags.a[1] & MV_HCOLL) != 0);
@@ -177,5 +182,16 @@ class TelemetryAndTimerTest {
         assertTrue(d.consumeTeleportConfirm(6));
         assertFalse(d.consumeTeleportConfirm(6), "each id answers once");
         assertEquals(0, d.outstandingTeleports());
+    }
+
+    @Test
+    void timerArrivalSettlesDuringJoinOrTeleportExemptWindow() {
+        PlayerData d = new PlayerData(UUID.randomUUID(), "p");
+        d.joinGraceUntil = 100L; // > BastionAC.serverTick() (0 in unit tests)
+        long now = 10_000L;
+        for (int i = 0; i < 40; i++) {
+            dev.bastionac.checks.MovementChecks.timerArrival(null, d, now, true);
+        }
+        assertEquals(0.0, d.timer.balance(), 0.001, "timer must settle during join/teleport exemption");
     }
 }

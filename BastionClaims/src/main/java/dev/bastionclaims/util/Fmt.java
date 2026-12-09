@@ -64,5 +64,10 @@ public final class Fmt {
                 .withHoverEvent(new HoverEvent.ShowText(text(hover))));
     }
 
+    /** Formats a long with spaces as thousands separators (e.g. {@code 100 000}). */
+    public static String num(long value) {
+        return String.format(java.util.Locale.ROOT, "%,d", value).replace(',', ' ');
+    }
+
     private Fmt() {}
 }

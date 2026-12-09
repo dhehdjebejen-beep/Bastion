@@ -12,6 +12,8 @@ import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -91,5 +93,26 @@ class ClaimTransferTest {
         ClaimManager.setOwner(c, "Alice", MAX_NAME);
         assertFalse(c.isMember("Alice"), "the owner must not also sit in the guest list");
         assertTrue(c.isTrusted("Alice"));
+    }
+
+    @Test
+    void operatorSenderBypassesTargetBlockAndCountLimits() {
+        assertNull(ClaimService.transferProblem(
+                true, false, "RegularPlayer", 0, 2, 2, 5_000_000L, 80_000L));
+    }
+
+    @Test
+    void regularSenderStillEnforcesTargetBlockAndCountLimits() {
+        String tooBig = ClaimService.transferProblem(
+                false, false, "RegularPlayer", 0, 0, 2, 5_000_000L, 80_000L);
+        assertNotNull(tooBig);
+
+        String tooMany = ClaimService.transferProblem(
+                false, false, "RegularPlayer", 0, 2, 2, 10_000L, 80_000L);
+        assertNotNull(tooMany);
+
+        // If the receiver is an operator with bypass enabled, they also accept any size.
+        assertNull(ClaimService.transferProblem(
+                false, true, "Admin", 0, 50, 2, 5_000_000L, 80_000L));
     }
 }

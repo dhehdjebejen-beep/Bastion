@@ -34,13 +34,21 @@ final class ACHistoryMenu {
     // ------------------------------------------------------------------ per-player
 
     static void openPlayerAlerts(ServerPlayerEntity admin, UUID uuid, String name, int page) {
+        openPlayerAlerts(admin, uuid, name, page, () -> ACPlayerMenu.openCardOrDossier(admin, uuid, name));
+    }
+
+    static void openPlayerAlerts(ServerPlayerEntity admin, UUID uuid, String name, int page, Runnable back) {
         feed(admin, Lang.t("&8[&cBAC&8] &7Алерты &f") + name, HistoryManager.alertsFor(uuid, 500), page, false,
-                () -> ACPlayerMenu.openCard(admin, uuid), pg -> openPlayerAlerts(admin, uuid, name, pg));
+                back, pg -> openPlayerAlerts(admin, uuid, name, pg, back));
     }
 
     static void openPlayerPunishments(ServerPlayerEntity admin, UUID uuid, String name, int page) {
+        openPlayerPunishments(admin, uuid, name, page, () -> ACPlayerMenu.openCardOrDossier(admin, uuid, name));
+    }
+
+    static void openPlayerPunishments(ServerPlayerEntity admin, UUID uuid, String name, int page, Runnable back) {
         feed(admin, Lang.t("&8[&cBAC&8] &7Наказания &f") + name, HistoryManager.punishmentsFor(uuid, 500), page, false,
-                () -> ACPlayerMenu.openCard(admin, uuid), pg -> openPlayerPunishments(admin, uuid, name, pg));
+                back, pg -> openPlayerPunishments(admin, uuid, name, pg, back));
     }
 
     // ------------------------------------------------------------------ renderer
@@ -91,12 +99,10 @@ final class ACHistoryMenu {
             } catch (IllegalArgumentException ignored) {
             }
         }
-        // Alert / other → jump to the player's card if they are online.
+        // Alert / other → jump to the player's card if online, or dossier if offline.
         try {
             UUID uuid = UUID.fromString(e.uuid);
-            if (admin.getEntityWorld().getServer().getPlayerManager().getPlayer(uuid) != null) {
-                ACPlayerMenu.openCard(admin, uuid);
-            }
+            ACPlayerMenu.openCardOrDossier(admin, uuid, e.name);
         } catch (IllegalArgumentException ignored) {
         }
     }
@@ -105,7 +111,7 @@ final class ACHistoryMenu {
      * An alert in the history (3.3.2): left — Argus investigates the session
      * that was running at that moment, online or not; right — teleport to
      * where it happened; shift-left — the player's cases; shift-right — the
-     * player's card (online only).
+     * player's card (online) or dossier (offline).
      */
     private static void onAlertClick(ServerPlayerEntity admin, Event e, ChestGui.ClickType t, Runnable back) {
         UUID uuid;
@@ -118,13 +124,7 @@ final class ACHistoryMenu {
             case LEFT -> ArgusMenu.investigate(admin, uuid, e.name, e.time);
             case RIGHT -> teleportTo(admin, e);
             case SHIFT_LEFT -> ArgusMenu.openPlayer(admin, uuid, e.name, back);
-            case SHIFT_RIGHT -> {
-                if (admin.getEntityWorld().getServer().getPlayerManager().getPlayer(uuid) != null) {
-                    ACPlayerMenu.openCard(admin, uuid);
-                } else {
-                    admin.sendMessage(TextFmt.literal("&7[BAC] " + e.name + Lang.t(" не в сети — ЛКМ: расследование Аргуса")), false);
-                }
-            }
+            case SHIFT_RIGHT -> ACPlayerMenu.openCardOrDossier(admin, uuid, e.name);
         }
     }
 

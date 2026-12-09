@@ -42,9 +42,34 @@ public final class AuthConfig {
     public Session session = new Session();
     public Protection protection = new Protection();
     public Linking linking = new Linking();
+    public AntiEvasionSection antiEvasion = new AntiEvasionSection();
     public TwoFactorSection twoFactor = new TwoFactorSection();
     public CodewordSection codeword = new CodewordSection();
+    public AntiBot antiBot = new AntiBot();
     public Map<String, String> messages = new LinkedHashMap<>();
+
+    public static final class AntiBot {
+        public boolean enabled = true;
+        public int yellowThresholdMin = 8;
+        public double yellowOnlineRatio = 0.25;
+        public int orangeThresholdMin = 16;
+        public double orangeOnlineRatio = 0.50;
+        public int redThresholdPer10s = 40;
+        public int maxPendingUnauthNormal = 16;
+        public int maxPendingUnauthOrange = 8;
+        public int maxPendingUnauthRed = 4;
+        public boolean reconnectGateEnabled = true;
+        public int reconnectMinWaitMs = 2000;
+        public int reconnectWindowMs = 120_000;
+        public int riskCaptchaThreshold = 50;
+        public int captchaTimeoutSeconds = 45;
+        public int agreementMinReadMillis = 2500;
+        public int subnetFailLimit = 3;
+        public int subnetBlockMinutes = 15;
+        public int cooldownSeconds = 180;
+        public boolean quietModeInAttack = true;
+        public int minPlaySecondsForLinking = 120;
+    }
 
     public static final class TwoFactorSection {
         /** Players may enable a TOTP second factor (/2fa включить). */
@@ -76,7 +101,7 @@ public final class AuthConfig {
         /** Allow /register for new players. Turn off to freeze the player base. */
         public boolean allowRegistration = true;
         /** Seconds a player may stay connected without logging in before being kicked. */
-        public int loginTimeoutSeconds = 60;
+        public int loginTimeoutSeconds = 180;
         /**
          * Seconds a player has to accept the user agreement before being
          * kicked. Separate from the login timeout on purpose: the agreement
@@ -90,6 +115,37 @@ public final class AuthConfig {
         public String usernameRegex = "^[A-Za-z0-9_]{3,16}$";
         /** Refuse joins whose name differs from the registered name only by letter case. */
         public boolean enforceExactNameCase = true;
+        /** Reserved lore, NPC and system account names (exact match, case-insensitive). */
+        public List<String> blockedExactNames = defaultBlockedExactNames();
+        /** Offensive/profane roots and reserved substrings forbidden anywhere in a nickname. */
+        public List<String> blockedNameSubstrings = defaultBlockedNameSubstrings();
+    }
+
+    public static List<String> defaultBlockedExactNames() {
+        return new ArrayList<>(List.of(
+                "herobrine", "herobrin", "xepobpuh", "xerobrine", "хиробрин",
+                "major", "tovarish_major", "tovarishch_major", "tovarishmajor", "comrade_major", "майор", "товарищ_майор",
+                "server", "сервер", "maxcore", "maxcora", "bastion", "bastionac", "bastionauth", "bastionclaims",
+                "argus", "console", "admin", "administrator", "moderator", "root", "system", "owner", "operator",
+                "gosuslugi", "госуслуги", "rkn", "ркн", "roskomnadzor", "mvd", "мвд", "fsb", "фсб", "fso", "цб"
+        ));
+    }
+
+    public static List<String> defaultBlockedNameSubstrings() {
+        return new ArrayList<>(List.of(
+                "herobrin", "xerobrin", "xepobpuh", "tovarishmajor", "comrademajor", "хиробрин", "товарищ_майор",
+                "pidor", "pidar", "pedik", "pedr", "p1dor", "p1dar", "пидор", "пидар", "педик",
+                "huylo", "hui", "huy", "xuy", "xui", "xyu", "xyi", "khuy", "khui", "хуй", "хуе", "хуя", "хуи",
+                "pizd", "p1zd", "пизд",
+                "ebal", "ebat", "eban", "eblan", "eblo", "ebnut", "zaeb", "poeb", "ueb", "vyeb", "dolboeb", "dalbaeb",
+                "ебал", "ебат", "ебан", "еблан", "долбоеб",
+                "blya", "blat", "blyad", "bljad", "бля",
+                "suka", "cyka", "suk4", "сука",
+                "shluh", "shlyuh", "shlux", "шлюх",
+                "gandon", "gondon", "гандон", "mudak", "mudil", "мудак", "zalup", "залуп",
+                "sperm", "chlen", "minet", "porno", "p0rno", "порно",
+                "faggot", "nigger", "nigga", "n1gger", "n1gga", "hitler", "gitler", "гитлер", "svastik", "swastik"
+        ));
     }
 
     public static final class PasswordRules {
@@ -159,6 +215,16 @@ public final class AuthConfig {
          * the server for a quarter of an hour.
          */
         public boolean blockJoinsFromBlockedIp = false;
+        /** Rate-limit rapid serial registrations from the same IP (anti-alt-farm guard). */
+        public boolean ipRegisterRateLimitEnabled = true;
+        /** Maximum registrations allowed from one IP within the short window. */
+        public int maxRegistrationsPerIpShort = 2;
+        /** Short registration rate-limit window, in minutes. */
+        public int registrationShortWindowMinutes = 10;
+        /** Maximum registrations allowed from one IP within the long window. */
+        public int maxRegistrationsPerIpLong = 3;
+        /** Long registration rate-limit window, in minutes. */
+        public int registrationLongWindowMinutes = 60;
     }
 
     public static final class Session {
@@ -203,6 +269,28 @@ public final class AuthConfig {
         public String reportGrade = "LIKELY";
         /** Re-run the analysis with the plugin-channel list this many seconds after login. */
         public int channelsDelaySeconds = 5;
+    }
+
+    public static final class AntiEvasionSection {
+        public boolean enabled = true;
+        /** Minutes after a cheat/evasion ban during which new registrations and CONFIRMED/ALT links from that IP are quarantined. */
+        public int quarantineMinutes = 45;
+        /** Refuse unregistered accounts connecting from a quarantined IP. */
+        public boolean blockNewRegistrations = true;
+        /** Refuse existing accounts with a CONFIRMED (score >= confirmedMinScore) or ALT link to the banned account. */
+        public boolean blockConfirmedLinks = true;
+        /** Minimum link score treated as CONFIRMED for quarantine refusal. */
+        public int confirmedMinScore = 100;
+        /** Reason keywords (case-insensitive) that qualify a vanilla /ban entry for automatic IP quarantine. */
+        public List<String> cheatBanKeywords = defaultCheatBanKeywords();
+    }
+
+    public static List<String> defaultCheatBanKeywords() {
+        return new ArrayList<>(List.of(
+                "чит", "cheat", "обход", "evasion", "твинк", "alt", "хак", "hack",
+                "аргус", "argus", "bastionac", "bac", "xray", "x-ray", "fly",
+                "killaura", "speed", "цепочка нарушений"
+        ));
     }
 
     public static final class Protection {
@@ -257,25 +345,60 @@ public final class AuthConfig {
         if (session == null) session = new Session();
         if (protection == null) protection = new Protection();
         if (linking == null) linking = new Linking();
+        if (antiEvasion == null) antiEvasion = new AntiEvasionSection();
+        if (antiBot == null) antiBot = new AntiBot();
+        if (antiEvasion.cheatBanKeywords == null || antiEvasion.cheatBanKeywords.isEmpty()) {
+            antiEvasion.cheatBanKeywords = defaultCheatBanKeywords();
+        }
         if (language == null || language.isBlank()) language = "ru";
         if (linking.reportGrade == null || linking.reportGrade.isBlank()) linking.reportGrade = "LIKELY";
         if (protection.extraCommandWhitelist == null) protection.extraCommandWhitelist = new ArrayList<>();
         if (general.usernameRegex == null || general.usernameRegex.isBlank()) {
             general.usernameRegex = "^[A-Za-z0-9_]{3,16}$";
         }
-        Map<String, String> merged = defaultMessages();
+        if (general.blockedExactNames == null || general.blockedExactNames.isEmpty()) {
+            general.blockedExactNames = defaultBlockedExactNames();
+        }
+        if (general.blockedNameSubstrings == null || general.blockedNameSubstrings.isEmpty()) {
+            general.blockedNameSubstrings = defaultBlockedNameSubstrings();
+        }
+        Map<String, String> defaults = defaultMessages();
+        Map<String, String> merged = new LinkedHashMap<>(defaults);
         if (messages != null) merged.putAll(messages);
         // 1.8.3: a trusted pair is no longer one borrower. The 1.8.1 line
         // said otherwise and was saved into config.json; replace it unless the
         // admin rewrote it.
         if (OLD_TRUSTED_NOTE.equals(merged.get("admin.links.trustedNote"))) {
-            merged.put("admin.links.trustedNote", defaultMessages().get("admin.links.trustedNote"));
+            merged.put("admin.links.trustedNote", defaults.get("admin.links.trustedNote"));
         }
+        // Migrate previous two-argument register prompt defaults to the single-argument /reg <пароль> form.
+        migrateOldDefault(merged, defaults, "join.subtitle.register",
+                "&7Придумайте пароль: &f/reg <пароль> <пароль>",
+                "&7Придумайте пароль: &f/register <пароль> <пароль>");
+        migrateOldDefault(merged, defaults, "reminder.register",
+                "&e→ &7Регистрация: &f/reg <пароль> <пароль> &8(от 8 симв., буквы + цифры, дважды)",
+                "&e→ &7Регистрация: &f/register <пароль> <пароль>");
+        migrateOldDefault(merged, defaults, "register.syntax",
+                "&e→ &7Введите пароль &fдва раза&7: &f/reg <пароль> <пароль> &8(от 8 симв., буквы и цифры)");
+        migrateOldDefault(merged, defaults, "login.notRegistered",
+                "&cВы не зарегистрированы. Используйте &f/register <пароль> <пароль>");
         // 1.9.1: the 1.9.0 line used a {0} placeholder that String.format
         // never fills, so ops saw a literal "{0}". Fix the saved copy too.
         String strictOff = merged.get("opstrict.off");
         if (strictOff != null && strictOff.contains("{0}")) merged.put("opstrict.off", strictOff.replace("{0}", "%s"));
         messages = merged;
+    }
+
+    private static void migrateOldDefault(Map<String, String> merged, Map<String, String> defaults,
+                                          String key, String... oldValues) {
+        String current = merged.get(key);
+        if (current == null) return;
+        for (String old : oldValues) {
+            if (old.equals(current)) {
+                merged.put(key, defaults.get(key));
+                return;
+            }
+        }
     }
 
     /** Writes the config back, e.g. after {@code /auth lang} changed the language. */
@@ -327,10 +450,37 @@ public final class AuthConfig {
         bruteForce.extraAccountWaitDays = clampInt(bruteForce.extraAccountWaitDays <= 0 ? 7 : bruteForce.extraAccountWaitDays, 1, 365);
         bruteForce.maxAccountsPerIpHard = clampInt(bruteForce.maxAccountsPerIpHard, 0, 1000);
         bruteForce.quotaIgnoresDormantDays = clampInt(bruteForce.quotaIgnoresDormantDays, 0, 3650);
+        if (bruteForce.maxRegistrationsPerIpShort <= 0) bruteForce.maxRegistrationsPerIpShort = 2;
+        bruteForce.maxRegistrationsPerIpShort = clampInt(bruteForce.maxRegistrationsPerIpShort, 1, 50);
+        if (bruteForce.registrationShortWindowMinutes <= 0) bruteForce.registrationShortWindowMinutes = 10;
+        bruteForce.registrationShortWindowMinutes = clampInt(bruteForce.registrationShortWindowMinutes, 1, 1440);
+        if (bruteForce.maxRegistrationsPerIpLong <= 0) bruteForce.maxRegistrationsPerIpLong = 3;
+        bruteForce.maxRegistrationsPerIpLong = clampInt(bruteForce.maxRegistrationsPerIpLong, bruteForce.maxRegistrationsPerIpShort, 100);
+        if (bruteForce.registrationLongWindowMinutes <= 0) bruteForce.registrationLongWindowMinutes = 60;
+        bruteForce.registrationLongWindowMinutes = clampInt(bruteForce.registrationLongWindowMinutes, bruteForce.registrationShortWindowMinutes, 10080);
         session.ttlMinutes = clampInt(session.ttlMinutes, 1, 1440);
         session.settingChangesAllowed = clampInt(session.settingChangesAllowed, 0, 4);
         linking.timingWindowHours = clampInt(linking.timingWindowHours, 1, 24 * 365);
         linking.channelsDelaySeconds = clampInt(linking.channelsDelaySeconds, 1, 120);
+        if (antiEvasion.quarantineMinutes <= 0) antiEvasion.quarantineMinutes = 45;
+        antiEvasion.quarantineMinutes = clampInt(antiEvasion.quarantineMinutes, 5, 240);
+        if (antiEvasion.confirmedMinScore <= 0) antiEvasion.confirmedMinScore = 100;
+        antiEvasion.confirmedMinScore = clampInt(antiEvasion.confirmedMinScore, 80, 200);
+        antiBot.yellowThresholdMin = clampInt(antiBot.yellowThresholdMin, 4, 100);
+        antiBot.orangeThresholdMin = clampInt(antiBot.orangeThresholdMin, antiBot.yellowThresholdMin, 200);
+        antiBot.redThresholdPer10s = clampInt(antiBot.redThresholdPer10s, 10, 500);
+        antiBot.maxPendingUnauthNormal = clampInt(antiBot.maxPendingUnauthNormal, 4, 64);
+        antiBot.maxPendingUnauthOrange = clampInt(antiBot.maxPendingUnauthOrange, 2, 32);
+        antiBot.maxPendingUnauthRed = clampInt(antiBot.maxPendingUnauthRed, 1, 16);
+        antiBot.reconnectMinWaitMs = clampInt(antiBot.reconnectMinWaitMs, 500, 15_000);
+        antiBot.reconnectWindowMs = clampInt(antiBot.reconnectWindowMs, 10_000, 600_000);
+        antiBot.riskCaptchaThreshold = clampInt(antiBot.riskCaptchaThreshold, 20, 100);
+        antiBot.captchaTimeoutSeconds = clampInt(antiBot.captchaTimeoutSeconds, 15, 180);
+        antiBot.agreementMinReadMillis = clampInt(antiBot.agreementMinReadMillis, 0, 15_000);
+        antiBot.subnetFailLimit = clampInt(antiBot.subnetFailLimit, 2, 20);
+        antiBot.subnetBlockMinutes = clampInt(antiBot.subnetBlockMinutes, 1, 120);
+        antiBot.cooldownSeconds = clampInt(antiBot.cooldownSeconds, 30, 1800);
+        antiBot.minPlaySecondsForLinking = clampInt(antiBot.minPlaySecondsForLinking, 0, 600);
     }
 
     private static int clampInt(int v, int lo, int hi) {
@@ -358,9 +508,12 @@ public final class AuthConfig {
     private static Map<String, String> defaultMessages() {
         Map<String, String> m = new LinkedHashMap<>();
         m.put("join.title", Lang.k("&6&lАВТОРИЗАЦИЯ"));
-        m.put("join.subtitle.register", Lang.k("&7Придумайте пароль: &f/register <пароль> <пароль>"));
+        m.put("join.title.agreement", Lang.k("&6&lСОГЛАШЕНИЕ"));
+        m.put("join.subtitle.agreement", Lang.k("&7Откройте чат &f(T) &7и нажмите &a[ПРИНЯТЬ СОГЛАШЕНИЕ]"));
+        m.put("join.subtitle.register", Lang.k("&7Придумайте пароль: &f/reg <пароль>"));
         m.put("join.subtitle.login", Lang.k("&7Введите пароль: &f/login <пароль>"));
-        m.put("reminder.register", Lang.k("&e→ &7Регистрация: &f/register <пароль> <пароль>"));
+        m.put("reminder.register", Lang.k("&e→ &7Регистрация: &f/reg <пароль> &8(от 8 симв., буквы + цифры)"));
+        m.put("register.syntax", Lang.k("&e→ &7Регистрация: &f/reg <пароль> &8(от 8 симв., буквы и цифры)"));
         m.put("reminder.login", Lang.k("&e→ &7Вход: &f/login <пароль> &8(осталось %s сек.)"));
         m.put("reminder.agreement", Lang.k("&e→ &7Примите соглашение: &f/agreement accept &8(осталось %s мин)"));
         m.put("agreement.button", Lang.k("&a&l[ ✔ ПРИНЯТЬ СОГЛАШЕНИЕ ]"));
@@ -374,8 +527,9 @@ public final class AuthConfig {
         m.put("register.mismatch", Lang.k("&cПароли не совпадают, попробуйте ещё раз."));
         m.put("register.ipLimit", Lang.k("&cС вашего IP уже зарегистрировано слишком много аккаунтов."));
         m.put("register.ipWait", Lang.k("&cС вашего IP уже &f%s&c аккаунтов. Следующий можно будет зарегистрировать &f%s &7(через %s)&c."));
+        m.put("register.ipRateLimit", Lang.k("&cС вашего IP зарегистрировано слишком много аккаунтов за короткое время. Попробуйте снова через &f%s&c."));
         m.put("register.success", Lang.k("&aРегистрация успешна. Добро пожаловать!"));
-        m.put("login.notRegistered", Lang.k("&cВы не зарегистрированы. Используйте &f/register <пароль> <пароль>"));
+        m.put("login.notRegistered", Lang.k("&cВы не зарегистрированы. Используйте &f/reg <пароль>"));
         m.put("login.already", Lang.k("&aВы уже вошли."));
         m.put("login.wrong", Lang.k("&cНеверный пароль. Осталось попыток: &f%s"));
         m.put("login.tooManyTries", Lang.k("&cСлишком много неверных попыток."));
@@ -399,10 +553,12 @@ public final class AuthConfig {
         m.put("busy", Lang.k("&eСервер сейчас занят, попробуйте через пару секунд."));
         m.put("inProgress", Lang.k("&eПодождите — предыдущий запрос ещё обрабатывается."));
         m.put("join.denied.badName", Lang.k("Ник не подходит: 3–16 символов, только A-Z, a-z, 0-9 и _"));
+        m.put("join.denied.blockedName", Lang.k("Этот никнейм запрещён или зарезервирован сервером.\nВыберите другое имя аккаунта."));
         m.put("join.denied.caseMismatch", Lang.k("Этот ник зарегистрирован как «%s».\nЗайдите с точно таким же написанием букв."));
         m.put("join.denied.online", Lang.k("Игрок с этим ником уже находится на сервере.\nЕсли это вы и у вас сменился IP — подождите полминуты и зайдите снова."));
         m.put("join.denied.throttle", Lang.k("Слишком частые подключения с вашего IP. Подождите минуту."));
         m.put("join.denied.ipBlocked", Lang.k("Слишком много неверных попыток входа с вашего IP. Зайдите позже."));
+        m.put("join.denied.evasionQuarantine", Lang.k("Вход с вашего IP временно ограничен из-за недавней блокировки за нарушения.\nПопробуйте снова через %s мин."));
         m.put("admin.unregistered", Lang.k("&aАккаунт %s удалён. Игрок сможет зарегистрироваться заново."));
         m.put("admin.notFound", Lang.k("&cАккаунт %s не найден."));
         m.put("admin.dbError", Lang.k("&cОшибка базы данных, ничего не изменено."));
@@ -493,6 +649,24 @@ public final class AuthConfig {
         m.put("codeword.wrong", Lang.k("&cНеверное кодовое слово."));
         m.put("codeword.unlocked", Lang.k("&aКодовое слово принято. &7Защищённые действия открыты на %s мин."));
         m.put("codeword.removed", Lang.k("&eКодовое слово снято."));
+        // 2.0: anti-bot & captcha
+        m.put("antibot.reconnect", Lang.k("&eВключена защита от ботов.\n&7Пожалуйста, перезайдите на сервер через &f%s сек&7."));
+        m.put("antibot.queueFull", Lang.k("&eОчередь проверки новичков заполнена.\n&7Попробуйте подключиться через &f%s сек&7."));
+        m.put("antibot.subnetBlocked", Lang.k("&cС вашей подсети зафиксированы провалы проверки.\n&7Попробуйте снова через &f%s сек&7."));
+        m.put("antibot.redGate", Lang.k("&eСервер под защитой от бот-атаки.\n&7Обновите список серверов и перезайдите через &f%s сек&7."));
+        m.put("antibot.botPasswordBlocked", Lang.k("&cРегистрация отклонена системой защиты от ботов. Выберите другой пароль."));
+        m.put("captcha.gui.prompt", Lang.k("&6▎ Проверка: &fнажмите в окне на нужный предмет &8(если закрыли — &f/капча&8)."));
+        m.put("captcha.gui.retry", Lang.k("&cНеверный предмет. &7Попробуйте ещё раз в новом окне."));
+        m.put("captcha.gui.escalated", Lang.k("&eПройдите проверку по карте: &7введите 4 символа с карты в руках прямо в чат."));
+        m.put("captcha.map.prompt", Lang.k("&6▎ Проверка: &fпосмотрите на карту в руке и напишите 4 символа с неё в чат &8(обновить: &f/капча&8)."));
+        m.put("captcha.map.wrong", Lang.k("&cНеверный код с карты. &7Осталось попыток: &f%s &8(обновить карту: &f/капча&8)."));
+        m.put("captcha.map.refreshed", Lang.k("&7Карта с кодом перерисована. Напишите 4 символа в чат."));
+        m.put("captcha.passed", Lang.k("&a✔ Проверка пройдена! &7Теперь ознакомьтесь с правилами и зарегистрируйтесь."));
+        m.put("captcha.timeout", Lang.k("&cВремя на прохождение проверки вышло. Подключитесь снова."));
+        m.put("captcha.failed", Lang.k("&cПроверка не пройдена. Подключитесь снова."));
+        m.put("captcha.none", Lang.k("&7Сейчас проверка не требуется."));
+        m.put("agreement.tooFast", Lang.k("&eПожалуйста, ознакомьтесь с соглашением хотя бы пару секунд перед принятием."));
+        m.put("reminder.captcha", Lang.k("&e→ &7Пройдите проверку на ботов &8(осталось %s сек., команда: &f/капча&8)"));
         return m;
     }
 }

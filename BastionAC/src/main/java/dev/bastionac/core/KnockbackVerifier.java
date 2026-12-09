@@ -58,6 +58,7 @@ public final class KnockbackVerifier {
         double horiz = Math.sqrt(vx * vx + vz * vz);
         if (horiz < MIN_HORIZONTAL || player.isCreative() || player.isSpectator()
                 || player.hasVehicle() || player.isGliding()) {
+            if (d.kbPending || d.kbActive) d.kbBlocked = true;
             return;
         }
         d.kbNeedPing = true;
@@ -112,6 +113,12 @@ public final class KnockbackVerifier {
         if (!d.kbAwaitPong || id != d.kbPingId) return;
         d.kbAwaitPong = false;
         d.kbUnanswered = 0;
+        if (d.kbVy > 0.05) {
+            long nowTick = BastionAC.serverTick();
+            d.upwardImpulseTick = nowTick;
+            int liftGrace = 6 + Math.min(18, (int) Math.ceil((d.kbSpeed + d.kbVy) * 8.0));
+            d.velocityGraceUntil = Math.max(d.velocityGraceUntil, nowTick + liftGrace);
+        }
         d.kbActive = true;
         d.kbAnchorX = player.getX();
         d.kbAnchorZ = player.getZ();
@@ -164,7 +171,10 @@ public final class KnockbackVerifier {
         }
         if (!d.kbActive) return;
         World world = player.getEntityWorld();
-        if (slowingGround(world, x, y, z)) d.kbBlocked = true;
+        long arrivedAt = d.currentArrivalMs > 0 ? d.currentArrivalMs : System.currentTimeMillis();
+        if (slowingGround(world, x, y, z) || pushedByEntities(world, player) || d.netStalledNear(arrivedAt)) {
+            d.kbBlocked = true;
+        }
 
         double dy = y - d.kbLastY;
         boolean firstTick = d.kbCount == 0;
@@ -255,6 +265,16 @@ public final class KnockbackVerifier {
         BlockState feet = world.getBlockState(BlockPos.ofFloored(x, y + 0.1, z));
         return below.getBlock().getVelocityMultiplier() < 1.0f || feet.getBlock().getVelocityMultiplier() < 1.0f
                 || feet.isOf(Blocks.SWEET_BERRY_BUSH) || feet.isOf(Blocks.COBWEB) || feet.isOf(Blocks.POWDER_SNOW);
+    }
+
+    /** Pushable mobs/entities crammed against the player physically push back during knockback. */
+    private static boolean pushedByEntities(World world, ServerPlayerEntity player) {
+        try {
+            return !world.getOtherEntities(player, player.getBoundingBox().expand(0.3, 0.2, 0.3),
+                    e -> e.isPushable() && e != player.getVehicle()).isEmpty();
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /**

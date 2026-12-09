@@ -14,6 +14,7 @@ import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerInteractBlockC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerInteractEntityC2SPacket;
 import net.minecraft.network.packet.c2s.play.ClickSlotC2SPacket;
+import net.minecraft.network.packet.c2s.play.ClientCommandC2SPacket;
 import net.minecraft.network.packet.c2s.play.ClientTickEndC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
 import net.minecraft.network.packet.c2s.play.UpdateSelectedSlotC2SPacket;
@@ -421,6 +422,17 @@ public abstract class ServerPlayNetworkHandlerMixin {
         }
     }
 
+    @Inject(method = "onClientCommand", at = @At("HEAD"))
+    private void bastionac$onClientCommand(ClientCommandC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$netty(packet) != null) return;
+        if (!bastionac$ready()) return;
+        if (packet.getMode() != ClientCommandC2SPacket.Mode.START_FALL_FLYING) return;
+        PlayerData d = BastionAC.data(player);
+        if (d != null) {
+            dev.bastionac.checks.ElytraChecks.onStartGlidePacket(player, d);
+        }
+    }
+
     /**
      * AutoTotem by the swap key: a click puts the totem in the hotbar, the
      * swap-hands packet (F) moves it to the off hand in the same tick. Only
@@ -451,11 +463,19 @@ public abstract class ServerPlayNetworkHandlerMixin {
         net.minecraft.item.ItemStack held = player.getStackInHand(packet.getHand());
         if (!(held.getItem() instanceof net.minecraft.item.BlockItem)) return;
         net.minecraft.util.hit.BlockHitResult hit = packet.getBlockHitResult();
-        net.minecraft.util.math.BlockPos cell = hit.getBlockPos().offset(hit.getSide());
+        net.minecraft.util.math.BlockPos clicked = hit.getBlockPos();
+        net.minecraft.util.math.BlockPos cell = clicked.offset(hit.getSide());
+        if (!player.getEntityWorld().getBlockState(cell).isReplaceable()) return;   // it was placed
+        long nowMs = System.currentTimeMillis();
+        long pingMs = player.networkHandler != null ? Math.max(0, player.networkHandler.getLatency()) : 0;
+        long rttWindow = Math.min(1200L, Math.max(400L, pingMs + 350L));
+        if (!player.getEntityWorld().getBlockState(clicked).isAir()
+                || d.wasRecentlyTouched(clicked.asLong(), nowMs, rttWindow)) {
+            d.noteTouchedBlock(cell.asLong(), nowMs);
+        }
         double px = player.getX(), py = player.getY(), pz = player.getZ();
         if (Math.abs(cell.getX() + 0.5 - px) > 0.9 || Math.abs(cell.getZ() + 0.5 - pz) > 0.9) return;
         if (cell.getY() + 1 > py + 0.6 || cell.getY() + 1 < py - 2.5) return;
-        if (!player.getEntityWorld().getBlockState(cell).isReplaceable()) return;   // it was placed
         d.ghostTopY = cell.getY() + 1;
         d.ghostX = cell.getX();
         d.ghostZ = cell.getZ();
@@ -567,7 +587,13 @@ public abstract class ServerPlayNetworkHandlerMixin {
     private void bastionac$onRequestTeleport(double x, double y, double z, float yaw, float pitch, CallbackInfo ci) {
         if (player == null) return;
         PlayerData d = BastionAC.data(player);
-        if (d != null) d.beginTeleport(x, y, z, BastionAC.serverTick());
+        if (d != null) {
+            if (!d.internalSetbackTeleport && d.setbackFreezeUntil > 0
+                    && !dev.bastionac.core.FreezeManager.isStaffFrozen(player.getUuid())) {
+                dev.bastionac.core.FreezeManager.clearSetbackFreeze(player, d);
+            }
+            d.beginTeleport(x, y, z, BastionAC.serverTick());
+        }
     }
 
     /**
@@ -616,6 +642,10 @@ public abstract class ServerPlayNetworkHandlerMixin {
         double ax = relX ? player.getX() + target.x : target.x;
         double ay = relY ? player.getY() + target.y : target.y;
         double az = relZ ? player.getZ() + target.z : target.z;
+        if (!d.internalSetbackTeleport && d.setbackFreezeUntil > 0
+                && !dev.bastionac.core.FreezeManager.isStaffFrozen(player.getUuid())) {
+            dev.bastionac.core.FreezeManager.clearSetbackFreeze(player, d);
+        }
         d.beginTeleport(ax, ay, az, BastionAC.serverTick());
     }
 }

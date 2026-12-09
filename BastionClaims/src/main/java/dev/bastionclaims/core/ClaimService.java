@@ -74,8 +74,8 @@ public final class ClaimService {
                 return failRaw(cfg().message("create.limitClaims", maxClaims, hours)
                         + "\n" + cfg().message("limit.progress", cfg().progressText(hours)));
             }
-            long maxBlocks = cfg().maxBlocksFor(hours);
-            if (cost > maxBlocks) return fail("create.limitBlocks", cost, maxBlocks);
+            long maxBlocks = maxBlocksFor(p);
+            if (cost > maxBlocks) return failRaw(cfg().message("create.limitBlocks", cost, maxBlocks) + expandHint());
         }
 
         Claim overlap = ClaimManager.firstOverlap(dim, minX, minY, minZ, maxX, maxY, maxZ, null);
@@ -133,15 +133,101 @@ public final class ClaimService {
 
         boolean unlimited = ProtectionService.isOp(p) && cfg().opBypassLimits;
         if (!unlimited) {
-            int hours = ProtectionService.playHours(p);
-            long maxBlocks = cfg().maxBlocksFor(hours);
+            long maxBlocks = maxBlocksFor(p);
             long after = c.cost() + (c.fullHeight ? zone.area() : zone.volume());
-            if (after > maxBlocks) return fail("create.limitBlocks", after, maxBlocks);
+            if (after > maxBlocks) return failRaw(cfg().message("create.limitBlocks", after, maxBlocks) + expandHint());
         }
 
         ClaimManager.addZone(c, zone);
         Selection.clear(p.getUuid());
         return new Result(true, cfg().message("zone.added", c.name, c.zoneCount(), c.cost()), c);
+    }
+
+    /**
+     * Resizes an existing zone of {@code c} ({@code zoneIndex == 0} for primary,
+     * {@code >= 1} for extra zones) to the player's current wand selection,
+     * verifying side length, overlaps, self-zone constraints, and block limits.
+     */
+    public static Result tryResize(ServerPlayerEntity p, Claim c, int zoneIndex) {
+        if (c == null) return fail("delete.notFound", "?");
+        Selection sel = Selection.of(p.getUuid());
+        if (!sel.complete()) return fail("sel.none");
+        if (!sel.dim.equals(c.dim)) return failRaw(cfg().message("sel.diffWorld"));
+
+        int idx = (zoneIndex >= 0 && zoneIndex < c.zoneCount()) ? zoneIndex : 0;
+
+        int minX = Math.min(sel.x1, sel.x2), maxX = Math.max(sel.x1, sel.x2);
+        int minY = Math.min(sel.y1, sel.y2), maxY = Math.max(sel.y1, sel.y2);
+        int minZ = Math.min(sel.z1, sel.z2), maxZ = Math.max(sel.z1, sel.z2);
+
+        ServerWorld world = resolve(p.getEntityWorld().getServer(), c.dim);
+        if (c.fullHeight && world != null) {
+            minY = world.getBottomY();
+            maxY = world.getBottomY() + world.getHeight() - 1;
+        }
+
+        int sideX = maxX - minX + 1, sideZ = maxZ - minZ + 1;
+        if (Math.min(sideX, sideZ) < cfg().minSideLength) {
+            return fail("create.tooSmall", cfg().minSideLength);
+        }
+
+        Claim.Box newBox = Claim.Box.of(minX, minY, minZ, maxX, maxY, maxZ);
+
+        Claim overlap = ClaimManager.firstOverlap(c.dim, minX, minY, minZ, maxX, maxY, maxZ, c.id);
+        if (overlap != null) return fail("create.overlap", overlap.name, overlap.owner);
+
+        String selfProblem = resizeSelfConflict(c, idx, newBox, cfg().zoneMaxDistance);
+        if (selfProblem != null) {
+            if ("overlap".equals(selfProblem)) return fail("resize.overlapSelf");
+            int gap = Integer.parseInt(selfProblem);
+            return failRaw(cfg().message("zone.tooFar", gap, cfg().zoneMaxDistance));
+        }
+
+        boolean unlimited = ProtectionService.isOp(p) && cfg().opBypassLimits;
+        long afterCost = resizeCostAfter(c, idx, newBox);
+        if (!unlimited) {
+            long maxBlocks = maxBlocksFor(p);
+            if (afterCost > maxBlocks) {
+                return failRaw(cfg().message("create.limitBlocks", afterCost, maxBlocks) + expandHint());
+            }
+        }
+
+        ClaimManager.resizeZone(c, idx, newBox);
+        Selection.clear(p.getUuid());
+        return new Result(true, cfg().message("resize.success", c.name, c.cost()), c);
+    }
+
+    /** Pure cost calculation after replacing zone {@code zoneIndex} with {@code newBox}. */
+    public static long resizeCostAfter(Claim c, int zoneIndex, Claim.Box newBox) {
+        java.util.List<Claim.Box> boxes = c.zones();
+        long total = 0;
+        for (int i = 0; i < boxes.size(); i++) {
+            Claim.Box b = (i == zoneIndex) ? newBox : boxes.get(i);
+            total += c.fullHeight ? b.area() : b.volume();
+        }
+        return total;
+    }
+
+    /**
+     * Checks self-overlap and max-distance against the claim's other zones.
+     * Returns {@code null} if OK, {@code "overlap"} if overlapping another zone of {@code c},
+     * or the gap distance as a decimal string if too far from the other zones.
+     */
+    public static String resizeSelfConflict(Claim c, int zoneIndex, Claim.Box newBox, int maxDistance) {
+        java.util.List<Claim.Box> boxes = c.zones();
+        if (boxes.size() <= 1) return null;
+        int nearest = Integer.MAX_VALUE;
+        for (int i = 0; i < boxes.size(); i++) {
+            if (i == zoneIndex) continue;
+            Claim.Box other = boxes.get(i);
+            if (Claim.boxesIntersect(newBox.minX, newBox.minY, newBox.minZ, newBox.maxX, newBox.maxY, newBox.maxZ,
+                    other.minX, other.minY, other.minZ, other.maxX, other.maxY, other.maxZ)) {
+                return "overlap";
+            }
+            nearest = Math.min(nearest, newBox.distanceTo(other));
+        }
+        if (nearest > maxDistance) return String.valueOf(nearest);
+        return null;
     }
 
     /**
@@ -160,24 +246,104 @@ public final class ClaimService {
         return primary + primaryNote + "\n" + other;
     }
 
+    /** Effective block limit for {@code p} (play-time tier plus purchased expansions). */
+    public static long maxBlocksFor(ServerPlayerEntity p) {
+        return maxBlocksFor(ProtectionService.playHours(p), PlayerExpansions.bonusBlocks(p.getUuid()));
+    }
+
+    /** Effective block limit from play-time hours and purchased bonus blocks (overflow-safe). */
+    public static long maxBlocksFor(int playHours, long bonusBlocks) {
+        long base = cfg().maxBlocksFor(playHours);
+        if (bonusBlocks <= 0) return base;
+        return base > Long.MAX_VALUE - bonusBlocks ? Long.MAX_VALUE : base + bonusBlocks;
+    }
+
+    private static String expandHint() {
+        ClaimConfig.Expansion ex = cfg().expansion;
+        if (ex == null || !ex.enabled) return "";
+        return "\n" + String.format(Lang.t("&7Увеличить лимит на &f%s&7 блоков за &f%s&7: &f/claim expand"),
+                Fmt.num(ex.blocksPerPack), MaxCoreBridge.formatMoney(ex.priceKopecks));
+    }
+
+    /**
+     * Purchases one block-limit expansion pack via MaxCore Treasury and records it
+     * atomically in {@link PlayerExpansions}.
+     */
+    public static Result tryExpandBlocks(ServerPlayerEntity p) {
+        ClaimConfig.Expansion ex = cfg().expansion;
+        if (ex == null || !ex.enabled) {
+            return failRaw(Lang.t("&cПокупка расширения приватов сейчас отключена."));
+        }
+        if (ProtectionService.isOp(p) && cfg().opBypassLimits) {
+            return failRaw(Lang.t("&7У операторов и так нет лимита блоков — покупать расширение не нужно."));
+        }
+        if (PlayerExpansions.isReadFailed()) {
+            return failRaw(Lang.t("&cНе удалось сохранить расширение: повреждён файл expansions.json. Обратитесь к администрации."));
+        }
+        int currentPacks = PlayerExpansions.packsOf(p.getUuid());
+        if (ex.maxPacks > 0 && currentPacks >= ex.maxPacks) {
+            return failRaw(String.format(Lang.t("&cДостигнут предел купленных расширений (%s)."), ex.maxPacks));
+        }
+        long currentBonus = PlayerExpansions.bonusBlocks(p.getUuid());
+        if (currentBonus > Long.MAX_VALUE / 4 - ex.blocksPerPack) {
+            return failRaw(Lang.t("&cДостигнут максимальный предел расширения блоков."));
+        }
+        if (!MaxCoreBridge.hasEconomy()) {
+            return failRaw(Lang.t("&cПокупка недоступна: экономика сервера не отвечает."));
+        }
+        MaxCoreBridge.ChargeResult charge = MaxCoreBridge.charge(
+                p, ex.priceKopecks, "claim.expand", "+" + ex.blocksPerPack + " блоков лимита привата");
+        if (!charge.ok()) {
+            return failRaw(charge.errorMessage());
+        }
+        PlayerExpansions.grant(p.getUuid(), p.getGameProfile().name(), ex.blocksPerPack, ex.priceKopecks);
+        long nextLimit = maxBlocksFor(p);
+        String msg = String.format(
+                Lang.t("&aЛимит блоков расширен на &f+%s&a за &f%s&a! &7Новый лимит: &f%s &7блоков."),
+                Fmt.num(ex.blocksPerPack), MaxCoreBridge.formatMoney(ex.priceKopecks), Fmt.num(nextLimit));
+        return new Result(true, msg, null);
+    }
+
     /**
      * Why {@code target} may not take ownership of {@code c}, or {@code null}
-     * when they may. The receiver's own tier is what counts — otherwise handing
-     * claims around would be a way to launder past the limits.
+     * when they may. Checks target limits unless bypassed.
      */
     public static String transferProblem(ServerPlayerEntity target, Claim c) {
-        boolean unlimited = ProtectionService.isOp(target) && cfg().opBypassLimits;
-        if (unlimited) return null;
+        return transferProblem(null, target, c);
+    }
+
+    /**
+     * Why {@code target} may not take ownership of {@code c} from {@code from},
+     * or {@code null} when allowed. An operator with {@code opBypassLimits}
+     * ignores the receiver's claim-count and block-size caps so admin-built
+     * claims can be handed over to regular players without hitting their cap.
+     */
+    public static String transferProblem(ServerPlayerEntity from, ServerPlayerEntity target, Claim c) {
+        boolean senderUnlimited = from != null && ProtectionService.isOp(from) && cfg().opBypassLimits;
+        boolean targetUnlimited = ProtectionService.isOp(target) && cfg().opBypassLimits;
         int hours = ProtectionService.playHours(target);
-        int maxClaims = cfg().maxClaimsFor(hours);
-        if (ClaimManager.countOf(target.getUuid()) >= maxClaims) {
-            return Lang.t("&cУ игрока &f") + target.getGameProfile().name() + Lang.t("&c уже максимум приватов (")
-                    + maxClaims + Lang.t(" при ") + hours + Lang.t("ч игры).");
+        return transferProblem(
+                senderUnlimited,
+                targetUnlimited,
+                target.getGameProfile().name(),
+                hours,
+                ClaimManager.countOf(target.getUuid()),
+                cfg().maxClaimsFor(hours),
+                c.cost(),
+                maxBlocksFor(target));
+    }
+
+    static String transferProblem(boolean senderUnlimited, boolean targetUnlimited,
+                                  String targetName, int targetHours, int targetClaimCount,
+                                  int targetMaxClaims, long claimCost, long targetMaxBlocks) {
+        if (senderUnlimited || targetUnlimited) return null;
+        if (targetClaimCount >= targetMaxClaims) {
+            return Lang.t("&cУ игрока &f") + targetName + Lang.t("&c уже максимум приватов (")
+                    + targetMaxClaims + Lang.t(" при ") + targetHours + Lang.t("ч игры).");
         }
-        long maxBlocks = cfg().maxBlocksFor(hours);
-        if (c.cost() > maxBlocks) {
-            return Lang.t("&cЭтот приват (&f") + c.cost() + Lang.t("&c блоков) больше лимита игрока &f")
-                    + target.getGameProfile().name() + "&c (&f" + maxBlocks + Lang.t("&c при ") + hours + Lang.t("ч игры).");
+        if (claimCost > targetMaxBlocks) {
+            return Lang.t("&cЭтот приват (&f") + claimCost + Lang.t("&c блоков) больше лимита игрока &f")
+                    + targetName + "&c (&f" + targetMaxBlocks + Lang.t("&c при ") + targetHours + Lang.t("ч игры).");
         }
         return null;
     }

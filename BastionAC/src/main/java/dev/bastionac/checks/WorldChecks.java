@@ -365,8 +365,24 @@ public final class WorldChecks {
             }
             if (perSecond > 16) action = Action.max(action, Action.CANCEL);
         }
-        rhythm(player, d, now);
+        if (!isCropPlanting(player.getEntityWorld(), packet.getBlockHitResult())) {
+            rhythm(player, d, now);
+        }
         return action;
+    }
+
+    /** True when the player is planting seeds/crops on farmland or soul sand while walking a row. */
+    private static boolean isCropPlanting(World world, BlockHitResult hit) {
+        if (hit == null) return false;
+        try {
+            net.minecraft.block.BlockState clicked = world.getBlockState(hit.getBlockPos());
+            return clicked.isOf(net.minecraft.block.Blocks.FARMLAND)
+                    || clicked.isOf(net.minecraft.block.Blocks.SOUL_SAND)
+                    || clicked.getBlock() instanceof net.minecraft.block.CropBlock
+                    || clicked.getBlock() instanceof net.minecraft.block.NetherWartBlock;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /**
@@ -574,6 +590,23 @@ public final class WorldChecks {
         return seesClick(world, player, null, eye, point, target);
     }
 
+    /** Advances {@code pos} along {@code dirUnit} past the exit face of {@code voxel} so rays do not re-hit the same crop/plant. */
+    static Vec3d advancePastVoxel(Vec3d pos, Vec3d dirUnit, BlockPos voxel) {
+        double tExit = Double.POSITIVE_INFINITY;
+        double[] p = {pos.x, pos.y, pos.z};
+        double[] d = {dirUnit.x, dirUnit.y, dirUnit.z};
+        int[] b = {voxel.getX(), voxel.getY(), voxel.getZ()};
+        for (int axis = 0; axis < 3; axis++) {
+            double da = d[axis];
+            if (Math.abs(da) < 1.0e-9) continue;
+            double bound = da > 0 ? b[axis] + 1.0 : b[axis];
+            double t = (bound - p[axis]) / da;
+            if (t >= 0 && t < tExit) tExit = t;
+        }
+        double step = Double.isFinite(tExit) ? Math.max(0.02, tExit + 0.005) : 0.05;
+        return pos.add(dirUnit.multiply(step));
+    }
+
     /**
      * Whether nothing stands between the eyes and the clicked point: the
      * client's own ray (block outlines, fluids ignored), run a hair past the
@@ -583,13 +616,14 @@ public final class WorldChecks {
         Vec3d dir = point.subtract(eye);
         double len = dir.length();
         if (len < 1.0e-3) return true;
-        Vec3d end = point.add(dir.multiply(0.02 / len));
+        Vec3d dirUnit = dir.multiply(1.0 / len);
+        Vec3d end = point.add(dirUnit.multiply(0.02));
         Vec3d from = eye;
         long nowMs = System.currentTimeMillis();
         long recentWindowMs = player != null && player.networkHandler != null
                 ? Math.min(800L, Math.max(350L, player.networkHandler.getLatency() + 250L)) : 350L;
         // Plants and blocks broken by this player inside the RTT window are not walls.
-        for (int guard = 0; guard < 6; guard++) {
+        for (int guard = 0; guard < 12; guard++) {
             BlockHitResult r = world.raycast(new net.minecraft.world.RaycastContext(from, end,
                     net.minecraft.world.RaycastContext.ShapeType.OUTLINE,
                     net.minecraft.world.RaycastContext.FluidHandling.NONE, player));
@@ -600,12 +634,19 @@ public final class WorldChecks {
             // Grazing an edge the clicked block shares with its neighbour.
             if (r.getPos().squaredDistanceTo(point) < 0.08 * 0.08) return true;
             net.minecraft.block.BlockState hit = world.getBlockState(r.getBlockPos());
+            boolean fullCube = true;
+            try {
+                fullCube = net.minecraft.block.Block.isShapeFullCube(hit.getOutlineShape(world, r.getBlockPos()));
+            } catch (RuntimeException ignored) {
+            }
+            if (!fullCube && r.getPos().squaredDistanceTo(point) < 0.16 * 0.16) return true;
             boolean recentlyTouched = d != null && d.wasRecentlyTouched(r.getBlockPos().asLong(), nowMs, recentWindowMs);
             if (!recentlyTouched && (!hit.getCollisionShape(world, r.getBlockPos()).isEmpty()
                     || hit.getHardness(world, r.getBlockPos()) != 0.0f)) {
                 return false;
             }
-            from = r.getPos().add(dir.multiply(0.01 / len));
+            from = advancePastVoxel(r.getPos(), dirUnit, r.getBlockPos());
+            if (from.subtract(eye).dotProduct(dirUnit) >= len + 0.01) return true;
         }
         return false;
     }
@@ -670,6 +711,7 @@ public final class WorldChecks {
 
     private static boolean airPlace(ServerPlayerEntity player, PlayerData d, PlayerInteractBlockC2SPacket packet) {
         if (!BastionAC.config().check(CheckType.AIRPLACE.key).enabled) return false;
+        if (d.netStalledNear(d.currentArrivalMs > 0 ? d.currentArrivalMs : System.currentTimeMillis())) return false;
         BlockHitResult hit = packet.getBlockHitResult();
         if (hit == null) return false;
         World world = player.getEntityWorld();
@@ -689,6 +731,17 @@ public final class WorldChecks {
         }
         if (!nothingThere) {
             d.airPlaceBuffer = Math.max(0, d.airPlaceBuffer - 0.5);
+            return false;
+        }
+        resync(player, packet);
+        long nowMs = System.currentTimeMillis();
+        long pingMs = player.networkHandler != null ? Math.max(0, player.networkHandler.getLatency()) : 0;
+        long recentWindowMs = Math.min(1200L, Math.max(400L, pingMs + 350L));
+        long tick = BastionAC.serverTick();
+        boolean ghostCell = d.wasRecentlyTouched(pos.asLong(), nowMs, recentWindowMs)
+                || (tick < d.ghostSupportUntil && pos.getX() == d.ghostX && pos.getZ() == d.ghostZ
+                        && Math.abs((pos.getY() + 1) - d.ghostTopY) <= 1.0);
+        if (ghostCell) {
             return false;
         }
         d.airPlaceBuffer += 1;

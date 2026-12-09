@@ -84,6 +84,38 @@ public final class HistoryManager {
         AcJournal.write("alert", e.name, e.uuid, e.check, vl, details, evidence);
     }
 
+    /**
+     * Records a sub-threshold [VL] violation into history.json so staff can review all console
+     * [VL] flags in the GUI even when a single episode stayed below alertVl (e.g. fly VL 4.0 < 5.0).
+     * Coalesces bursts of the same check for the same player within 1.5s.
+     */
+    public static synchronized void recordFlag(ServerPlayerEntity player, CheckType type, double vl, String details,
+                                               Map<String, String> evidence) {
+        long now = System.currentTimeMillis();
+        String uid = player.getUuid().toString();
+        for (var it = ALERTS.descendingIterator(); it.hasNext(); ) {
+            Event prev = it.next();
+            if (now - prev.time > 1500L) break;
+            if (uid.equals(prev.uuid) && type.key.equals(prev.check)) {
+                if (vl >= prev.vl) {
+                    prev.vl = vl;
+                    prev.details = details;
+                    prev.time = now;
+                    if (evidence != null && !evidence.isEmpty()) prev.evidence = new LinkedHashMap<>(evidence);
+                    dirty = true;
+                }
+                return;
+            }
+        }
+        Event e = base(Kind.ALERT, player.getUuid(), player.getGameProfile().name());
+        e.check = type.key;
+        e.vl = vl;
+        e.details = details;
+        e.evidence = evidence == null || evidence.isEmpty() ? null : new LinkedHashMap<>(evidence);
+        add(ALERTS, e, MAX_ALERTS);
+        dirty = true;
+    }
+
     public static void recordPunishment(Kind kind, UUID uuid, String name, String check, int hours, String details) {
         record(kind, uuid, name, check, hours, 0, hours > 0 ? hours + Lang.t(" ч; ") : "", details);
     }
@@ -145,20 +177,69 @@ public final class HistoryManager {
         return n;
     }
 
+    /** Known account from alert/punishment history, ordered by most recent event. */
+    public record KnownPlayer(UUID uuid, String name, long lastSeen) {}
+
+    public static synchronized List<KnownPlayer> knownPlayers() {
+        Map<UUID, KnownPlayer> map = new LinkedHashMap<>();
+        for (Event e : ALERTS) {
+            putKnown(map, e);
+        }
+        for (Event e : PUNISH) {
+            putKnown(map, e);
+        }
+        List<KnownPlayer> out = new ArrayList<>(map.values());
+        out.sort(java.util.Comparator.comparingLong(KnownPlayer::lastSeen).reversed());
+        return out;
+    }
+
+    private static void putKnown(Map<UUID, KnownPlayer> map, Event e) {
+        if (e == null || e.uuid == null || e.name == null || e.name.isBlank()) return;
+        try {
+            UUID id = UUID.fromString(e.uuid);
+            KnownPlayer prev = map.get(id);
+            if (prev == null || e.time >= prev.lastSeen()) {
+                map.put(id, new KnownPlayer(id, e.name, e.time));
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    /** Latest known display name for a UUID in history, or null. */
+    public static synchronized String latestNameFor(UUID uuid) {
+        if (uuid == null) return null;
+        String id = uuid.toString();
+        String name = null;
+        long best = Long.MIN_VALUE;
+        for (Event e : ALERTS) {
+            if (id.equals(e.uuid) && e.name != null && e.time >= best) {
+                best = e.time;
+                name = e.name;
+            }
+        }
+        for (Event e : PUNISH) {
+            if (id.equals(e.uuid) && e.name != null && e.time >= best) {
+                best = e.time;
+                name = e.name;
+            }
+        }
+        return name;
+    }
+
     private static List<Event> newestFirst(Deque<Event> deque, int limit) {
         List<Event> out = new ArrayList<>(deque);
-        java.util.Collections.reverse(out);
-        return out.size() > limit ? out.subList(0, limit) : out;
+        out.sort(java.util.Comparator.comparingLong((Event e) -> e.time).reversed());
+        return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
     }
 
     private static List<Event> filtered(Deque<Event> deque, UUID uuid, int limit) {
         String id = uuid.toString();
         List<Event> out = new ArrayList<>();
-        Event[] arr = deque.toArray(new Event[0]);
-        for (int i = arr.length - 1; i >= 0 && out.size() < limit; i--) {
-            if (id.equals(arr[i].uuid)) out.add(arr[i]);
+        for (Event e : deque) {
+            if (e != null && id.equals(e.uuid)) out.add(e);
         }
-        return out;
+        out.sort(java.util.Comparator.comparingLong((Event e) -> e.time).reversed());
+        return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
     }
 
     // ------------------------------------------------------------------ persistence
@@ -173,18 +254,93 @@ public final class HistoryManager {
     private static synchronized void load() {
         ALERTS.clear();
         PUNISH.clear();
-        if (file == null || !Files.exists(file)) return;
-        try {
-            Store store = GSON.fromJson(Files.readString(file, StandardCharsets.UTF_8), Store.class);
-            if (store != null) {
-                long cutoff = System.currentTimeMillis() - RETENTION_MS;
-                if (store.alerts != null) store.alerts.forEach(e -> { if (e != null && e.time >= cutoff) add(ALERTS, e, MAX_ALERTS); });
-                if (store.punishments != null) store.punishments.forEach(e -> { if (e != null && e.time >= cutoff) add(PUNISH, e, MAX_PUNISH); });
+        long cutoff = System.currentTimeMillis() - RETENTION_MS;
+        List<Event> alertList = new ArrayList<>();
+        List<Event> punishList = new ArrayList<>();
+        if (file != null && Files.exists(file)) {
+            try {
+                Store store = GSON.fromJson(Files.readString(file, StandardCharsets.UTF_8), Store.class);
+                if (store != null) {
+                    if (store.alerts != null) {
+                        for (Event e : store.alerts) {
+                            if (e != null && e.time >= cutoff) alertList.add(e);
+                        }
+                    }
+                    if (store.punishments != null) {
+                        for (Event e : store.punishments) {
+                            if (e != null && e.time >= cutoff) punishList.add(e);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                BastionAC.LOGGER.error("Failed to read history.json", e);
             }
-            BastionAC.LOGGER.info("BastionAC history: {} alert(s), {} punishment(s)", ALERTS.size(), PUNISH.size());
-        } catch (Exception e) {
-            BastionAC.LOGGER.error("Failed to read history.json", e);
         }
+        int backfilled = backfillFromJournals(alertList, cutoff);
+        alertList.sort(java.util.Comparator.comparingLong(e -> e.time));
+        punishList.sort(java.util.Comparator.comparingLong(e -> e.time));
+        for (Event e : alertList) add(ALERTS, e, MAX_ALERTS);
+        for (Event e : punishList) add(PUNISH, e, MAX_PUNISH);
+        if (backfilled > 0) dirty = true;
+        BastionAC.LOGGER.info("BastionAC history: {} alert(s) ({} backfilled from journal), {} punishment(s)",
+                ALERTS.size(), backfilled, PUNISH.size());
+    }
+
+    private static int backfillFromJournals(List<Event> alertList, long cutoff) {
+        if (file == null) return 0;
+        Path gameDir = file.toAbsolutePath().normalize().getParent();
+        if (gameDir != null && gameDir.getParent() != null && gameDir.getParent().getParent() != null) {
+            gameDir = gameDir.getParent().getParent();
+        } else {
+            gameDir = Path.of(".");
+        }
+        Path journalDir = gameDir.resolve("logs").resolve("bastionac");
+        if (!Files.isDirectory(journalDir)) return 0;
+        int added = 0;
+        try (var stream = Files.list(journalDir)) {
+            List<Path> files = stream
+                    .filter(p -> p.getFileName().toString().startsWith("journal-") && p.getFileName().toString().endsWith(".jsonl"))
+                    .sorted()
+                    .toList();
+            for (Path jf : files) {
+                List<String> lines;
+                try {
+                    lines = Files.readAllLines(jf, StandardCharsets.UTF_8);
+                } catch (IOException ignored) {
+                    continue;
+                }
+                for (String line : lines) {
+                    if (line == null || line.isBlank()) continue;
+                    Event ev;
+                    try {
+                        ev = GSON.fromJson(line, Event.class);
+                    } catch (Exception ignored) {
+                        continue;
+                    }
+                    if (ev == null || ev.time < cutoff || ev.uuid == null || ev.check == null) continue;
+                    if (!"flag".equalsIgnoreCase(ev.kind) && !"alert".equalsIgnoreCase(ev.kind)) continue;
+                    ev.kind = Kind.ALERT.name();
+                    boolean dup = false;
+                    for (int i = alertList.size() - 1; i >= 0; i--) {
+                        Event ex = alertList.get(i);
+                        if (Math.abs(ex.time - ev.time) <= 2000L && ev.uuid.equals(ex.uuid) && ev.check.equals(ex.check)) {
+                            if (ev.vl > ex.vl) {
+                                ex.vl = ev.vl;
+                                if (ev.details != null && !ev.details.isBlank()) ex.details = ev.details;
+                            }
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        alertList.add(ev);
+                        added++;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return added;
     }
 
     /**

@@ -263,18 +263,10 @@ public final class Argus {
         in.uuid = c.uuid;
         in.name = c.name;
         long now = System.currentTimeMillis();
-        if (c.windowTo > 0) {
-            in.from = c.windowFrom;
-            in.to = c.windowTo;
-        } else if (dev.bastionac.core.Proactive.enabled() && c.count(Signal.Kind.MANUAL) == 0) {
-            // A proactive verdict is about what the player is doing now: the
-            // recent minutes, undiluted by an hour of honest play before.
-            in.from = now - BastionAC.config().proactive.windowMinutes * 60_000L;
-            in.to = now;
-        } else {
-            in.from = CaseLifecycle.readFrom(c, now, cfg.windowMinutes * 60_000L);
-            in.to = now;
-        }
+        long[] win = analysisWindow(c, now, cfg, dev.bastionac.core.Proactive.enabled(),
+                BastionAC.config().proactive.windowMinutes);
+        in.from = win[0];
+        in.to = win[1];
         in.worldSample = srv.getPlayerManager().getPlayer(uuid) != null
                 && (c.count(Signal.Kind.XRAY_PROBE) > 0 || c.count(Signal.Kind.MANUAL) > 0
                 || c.count(Signal.Kind.CHAIN_BURNED) > 0 || c.count(Signal.Kind.SESSION_SCAN) > 0);
@@ -311,15 +303,73 @@ public final class Argus {
         });
     }
 
-    /** What the signals are worth before the telemetry says anything (diminishing per kind). */
+    /** Selects telemetry [from, to] for an Argus analysis without losing final-pass or X-ray evidence. */
+    static long[] analysisWindow(CaseFile c, long now, ACConfig.ArgusCfg cfg,
+                                 boolean proactiveEnabled, int proactiveWindowMinutes) {
+        if (c.windowTo > 0) {
+            return new long[]{c.windowFrom, c.windowTo};
+        }
+        long fullFrom = CaseLifecycle.readFrom(c, now, cfg.windowMinutes * 60_000L);
+        if (proactiveEnabled && c.count(Signal.Kind.MANUAL) == 0
+                && !c.finalPass && c.count(Signal.Kind.XRAY_PROBE) == 0) {
+            long proFrom = now - proactiveWindowMinutes * 60_000L;
+            if (c.lastSignalAt > 0 && c.lastSignalAt < proFrom + 60_000L) {
+                proFrom = Math.max(fullFrom, c.lastSignalAt - 60_000L);
+            }
+            return new long[]{proFrom, now};
+        }
+        return new long[]{fullFrom, now};
+    }
+
+    /** What the signals are worth before the telemetry says anything (per kind, separating distinct alert checks). */
     static double signalEvidence(CaseFile c) {
+        if (c == null) return 0;
         double sum = 0;
         for (Signal.Kind k : Signal.Kind.values()) {
+            if (k == Signal.Kind.ALERT) continue;
             int n = c.count(k);
             if (n <= 0 || k.prior <= 0) continue;
             sum += k.prior * Math.min(3.0, 1 + Math.log(n));
         }
+        int totalAlerts = c.count(Signal.Kind.ALERT);
+        if (totalAlerts > 0) {
+            java.util.Map<String, Integer> alertsByCheck = new java.util.LinkedHashMap<>();
+            int keyedAlerts = 0;
+            if (c.signals != null) {
+                for (CaseFile.SignalEntry e : c.signals) {
+                    if (e == null || !Signal.Kind.ALERT.name().equals(e.kind)) continue;
+                    String key = checkKeyFromDetail(e.detail);
+                    if (!key.isEmpty()) {
+                        alertsByCheck.merge(key, 1, Integer::sum);
+                        keyedAlerts++;
+                    }
+                }
+            }
+            if (alertsByCheck.isEmpty()) {
+                sum += Signal.Kind.ALERT.prior * Math.min(3.0, 1 + Math.log(totalAlerts));
+            } else {
+                for (int count : alertsByCheck.values()) {
+                    sum += Signal.Kind.ALERT.prior * Math.min(2.5, 1 + Math.log(count));
+                }
+                int unkeyed = totalAlerts - keyedAlerts;
+                if (unkeyed > 0) {
+                    sum += Signal.Kind.ALERT.prior * Math.min(1.5, Math.log(1 + unkeyed));
+                }
+                int distinct = alertsByCheck.size();
+                boolean hasChain = c.count(Signal.Kind.CHAIN_WATCH) > 0 || c.count(Signal.Kind.CHAIN_BURNED) > 0;
+                int extra = hasChain ? Math.max(0, distinct - 2) : Math.max(0, distinct - 1);
+                sum += Math.min(1.2, 0.30 * extra);
+            }
+        }
         return Math.min(2.5, sum);
+    }
+
+    private static String checkKeyFromDetail(String detail) {
+        if (detail == null || detail.isBlank()) return "";
+        int sp = detail.indexOf(' ');
+        String raw = (sp > 0 ? detail.substring(0, sp) : detail).trim();
+        if (raw.endsWith(":")) raw = raw.substring(0, raw.length() - 1).trim();
+        return raw.toLowerCase(Locale.ROOT);
     }
 
     // ---------------------------------------------------------------- results
@@ -437,7 +487,7 @@ public final class Argus {
     static CaseFile.Verdict verdictOf(Scorer.Result r, ACConfig.ArgusCfg cfg) {
         if (!r.enoughData() && r.signalEvidence() < 1.0) return CaseFile.Verdict.INSUFFICIENT;
         if (r.score() >= cfg.guiltyScore && (r.strong() >= 2 || r.hardHit())) return CaseFile.Verdict.GUILTY;
-        if (r.score() >= cfg.suspectScore) return CaseFile.Verdict.SUSPECT;
+        if (r.score() >= cfg.suspectScore && !onlyWeakPingGapSuspect(r)) return CaseFile.Verdict.SUSPECT;
         return r.enoughData() ? CaseFile.Verdict.CLEAN : CaseFile.Verdict.INSUFFICIENT;
     }
 
@@ -462,22 +512,96 @@ public final class Argus {
 
     /**
      * A verdict that may stand without more data: a physically impossible fact,
-     * or at least {@code autoBanMinMinutes} of telemetry behind it.
+     * high-confidence multi-alert convergence, or at least {@code autoBanMinMinutes}
+     * of telemetry behind it.
      */
     static boolean solidGround(Scorer.Result r, CaseFile c, ACConfig.ArgusCfg cfg) {
-        return r.hardHit() || c.dataMinutes >= cfg.autoBanMinMinutes;
+        return r.hardHit() || c.dataMinutes >= cfg.autoBanMinMinutes || multiAlertGround(r, c, cfg);
+    }
+
+    /** Distinct alert-level check keys behind this case (individual alerts + EDR chain summaries). */
+    static int distinctAlertChecks(CaseFile c) {
+        if (c == null || c.signals == null) return 0;
+        Set<String> checks = new HashSet<>();
+        for (CaseFile.SignalEntry e : c.signals) {
+            if (e == null || e.detail == null || e.detail.isBlank()) continue;
+            if (Signal.Kind.ALERT.name().equals(e.kind)) {
+                int sp = e.detail.indexOf(' ');
+                String key = (sp > 0 ? e.detail.substring(0, sp) : e.detail).trim().toLowerCase(Locale.ROOT);
+                if (!key.isEmpty()) checks.add(key);
+            } else if (Signal.Kind.CHAIN_WATCH.name().equals(e.kind)
+                    || Signal.Kind.CHAIN_BURNED.name().equals(e.kind)) {
+                for (String part : e.detail.split("\\+")) {
+                    String key = part.trim().toLowerCase(Locale.ROOT);
+                    if (!key.isEmpty()) checks.add(key);
+                }
+            }
+        }
+        return checks.size();
+    }
+
+    /**
+     * High-confidence multi-module convergence: when Argus scores >= 0.99 alongside
+     * >= 3 distinct alert checks (or an EDR chain escalation), waiting several minutes
+     * for more telemetry is unnecessary — treat it identically to a hard hit.
+     */
+    static boolean multiAlertGround(Scorer.Result r, CaseFile c, ACConfig.ArgusCfg cfg) {
+        if (r == null || c == null || cfg == null) return false;
+        if (r.score() < cfg.multiAlertFastBanScore) return false;
+        return distinctAlertChecks(c) >= cfg.multiAlertFastBanDistinct
+                || c.count(Signal.Kind.CHAIN_WATCH) > 0
+                || c.count(Signal.Kind.CHAIN_BURNED) > 0;
     }
 
     private static boolean autoBanAllowed(CaseFile c, Scorer.Result r, ACConfig.ArgusCfg cfg) {
         return autoBanAllowed(c, r, cfg, cfg.autoBanMinMinutes);
     }
 
-    private static boolean autoBanAllowed(CaseFile c, Scorer.Result r, ACConfig.ArgusCfg cfg, int minMinutes) {
-        if (r.score() < cfg.autoBanScore) return false;
-        // With a two-minute collection the first verdict can rest on very
-        // little; a ban waits for enough telemetry unless a fact is impossible.
-        // Staff are told meanwhile, and the deadline pass reads it again.
-        if (!(r.hardHit() || c.dataMinutes >= minMinutes)) return false;
+    static boolean onlyWeakGcdSuspect(Scorer.Result r) {
+        if (r == null || r.hardHit() || r.rows().isEmpty()) return false;
+        boolean hasGcd = false;
+        for (Scorer.Row row : r.rows()) {
+            if (row.evidence() <= 0.3) continue;
+            if ("cmb.gcd_off".equals(row.spec().key())) {
+                hasGcd = true;
+            } else {
+                return false;
+            }
+        }
+        return hasGcd;
+    }
+
+    /**
+     * An isolated keep-alive ping gap without any check signals or other feature
+     * evidence is usually a transient ISP/route jitter spike, not a ping spoof.
+     */
+    static boolean onlyWeakPingGapSuspect(Scorer.Result r) {
+        if (r == null || r.hardHit() || r.signalEvidence() >= 0.2 || r.rows().isEmpty()) return false;
+        boolean hasPingGap = false;
+        for (Scorer.Row row : r.rows()) {
+            if (row.evidence() <= 0.3) continue;
+            if ("pkt.ping_gap".equals(row.spec().key())) {
+                if (row.support() >= 12 && row.evidence() >= 2.8) return false;
+                hasPingGap = true;
+            } else {
+                return false;
+            }
+        }
+        return hasPingGap;
+    }
+
+    private static boolean autoBanAllowed(CaseFile c, Scorer.Result r, ACConfig.ArgusCfg cfg, double minMinutes) {
+        if (r.score() < cfg.autoBanScore || onlyWeakGcdSuspect(r) || onlyWeakPingGapSuspect(r)) return false;
+        boolean highWatch = false;
+        try {
+            highWatch = dev.bastionac.core.Proactive.isHighWatch(UUID.fromString(c.uuid), System.currentTimeMillis());
+        } catch (IllegalArgumentException ignored) {
+        }
+        boolean fastGround = r.hardHit() || multiAlertGround(r, c, cfg) || highWatch;
+        // With a short initial collection the first verdict can rest on very
+        // little; wait for minMinutes unless a fact is impossible, multiple
+        // independent checks already fired with extreme score, or the player is under HighWatch.
+        if (!(fastGround || c.dataMinutes >= minMinutes)) return false;
         if (r.score() <= calibration.maxCleanScore + 0.01) return false;
         if (baselines.sessions() < cfg.minBaselineSessions && !r.hardHit()) return false;
         MinecraftServer srv = BastionAC.server();
@@ -499,7 +623,8 @@ public final class Argus {
             ban(c.id, Lang.t("Аргус (проактивный)"));
             return;
         }
-        if (r.score() >= p.enforceScore && dev.bastionac.core.Proactive.enforce(uuid, p.enforceMinutes, now)) {
+        if (r.score() >= p.enforceScore && !onlyWeakGcdSuspect(r) && !onlyWeakPingGapSuspect(r)
+                && dev.bastionac.core.Proactive.enforce(uuid, p.enforceMinutes, now)) {
             AcJournal.write("argus-enforce", c.name, c.uuid, "argus", 0, String.format(Locale.ROOT,
                     Lang.t("дело #%s: оценка %.3f — откаты и отмены включены на %d мин"), c.id, r.score(), p.enforceMinutes), null);
             if (!"SHADOW".equals(mode())) {
@@ -725,11 +850,26 @@ public final class Argus {
         return false;
     }
 
+    /** Heavy ladder applies to physical impossibilities or high-confidence GUILTY verdicts. */
+    static boolean isHeavyVerdict(CaseFile c, ACConfig.ArgusCfg cfg) {
+        if (c == null) return false;
+        if (heavyEvidence(c)) return true;
+        return cfg != null && c.score >= cfg.confidentGuiltyHeavyScore;
+    }
+
+    /** Unequivocal GUILTY verdicts (>= extremeGuiltyScore) skip the shortest initial step. */
+    static int minBanStepIndex(CaseFile c, ACConfig.ArgusCfg cfg) {
+        if (c == null || cfg == null) return 0;
+        return c.score >= cfg.extremeGuiltyScore ? Math.max(0, cfg.extremeGuiltyMinStepIndex) : 0;
+    }
+
     public static boolean ban(String id, String by) {
         CaseFile c = store == null ? null : store.byId(id);
         if (c == null) return false;
+        ACConfig.ArgusCfg cfg = BastionAC.config().argus;
         String reason = c.findings.isEmpty() ? c.verdict.label() : c.findings.get(0);
-        BanManager.argusBan(UUID.fromString(c.uuid), c.name, c.id, reason, by, heavyEvidence(c));
+        BanManager.argusBan(UUID.fromString(c.uuid), c.name, c.id, reason, by,
+                isHeavyVerdict(c, cfg), minBanStepIndex(c, cfg));
         c.action = CaseFile.Action.BANNED;
         c.actionBy = by;
         c.actionAt = System.currentTimeMillis();

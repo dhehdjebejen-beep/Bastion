@@ -92,7 +92,8 @@ public final class CorrectionTracker {
                         Lang.t("блоки у ног отправлены заново после ") + d.corrCollideStreak + Lang.t(" откатов"));
             } else if (collides && d.corrResynced && now >= d.corrResyncAtMs) {
                 d.corrAfterResync++;
-                if (d.corrAfterResync == EPISODE_AFTER_RESYNC && now - d.corrReportedMs > 60_000) {
+                if (d.corrAfterResync == EPISODE_AFTER_RESYNC && now - d.corrReportedMs > 60_000
+                        && !isBenignPinchCollision(world, player, claimed, sx, sy, sz, cx, cy, cz)) {
                     d.corrReportedMs = now;
                     String block = world.getBlockState(feet).getBlock().getName().getString();
                     String detail = String.format(java.util.Locale.ROOT,
@@ -130,5 +131,48 @@ public final class CorrectionTracker {
             player.networkHandler.sendPacket(new BlockUpdateS2CPacket(pos.toImmutable(), world.getBlockState(pos)));
             if (++sent >= 64) break;
         }
+    }
+
+    /**
+     * An opening Shulker Box expands its hitbox into a nearby player, and a slab/stair seam can
+     * pinch a stationary player without any full-cube wall collision. Resync still runs to help
+     * unstick the client, but neither is a Phase/NoClip episode.
+     */
+    private static boolean isBenignPinchCollision(World world, ServerPlayerEntity player, Box claimed,
+                                                  double sx, double sy, double sz, double cx, double cy, double cz) {
+        Box scan = claimed.expand(0.25);
+        int x0 = MathHelper.floor(scan.minX), x1 = MathHelper.floor(scan.maxX);
+        int y0 = MathHelper.floor(scan.minY), y1 = MathHelper.floor(scan.maxY);
+        int z0 = MathHelper.floor(scan.minZ), z1 = MathHelper.floor(scan.maxZ);
+        boolean sawDynamicOrPartial = false;
+        boolean sawFullCubeCollision = false;
+        net.minecraft.block.ShapeContext ctx = net.minecraft.block.ShapeContext.of(player);
+        Box core = claimed.contract(0.04, 0.04, 0.04);
+        for (BlockPos pos : BlockPos.iterate(x0, y0, z0, x1, y1, z1)) {
+            net.minecraft.block.BlockState state = world.getBlockState(pos);
+            if (state.isAir()) continue;
+            Block b = state.getBlock();
+            if (b instanceof net.minecraft.block.ShulkerBoxBlock
+                    || b instanceof net.minecraft.block.PistonExtensionBlock) {
+                return true;
+            }
+            net.minecraft.util.shape.VoxelShape shape = state.getCollisionShape(world, pos, ctx);
+            if (shape.isEmpty()) continue;
+            boolean hitsCore = false;
+            for (Box bb : shape.getBoundingBoxes()) {
+                if (bb.offset(pos.getX(), pos.getY(), pos.getZ()).intersects(core)) {
+                    hitsCore = true;
+                    break;
+                }
+            }
+            if (!hitsCore) continue;
+            if (Block.isShapeFullCube(shape)) {
+                sawFullCubeCollision = true;
+            } else {
+                sawDynamicOrPartial = true;
+            }
+        }
+        double hStepSq = (cx - sx) * (cx - sx) + (cz - sz) * (cz - sz);
+        return !sawFullCubeCollision && (sawDynamicOrPartial || hStepSq <= 0.35 * 0.35);
     }
 }

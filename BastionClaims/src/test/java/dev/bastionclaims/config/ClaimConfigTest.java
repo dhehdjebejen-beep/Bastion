@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ClaimConfigTest {
 
@@ -64,7 +65,8 @@ class ClaimConfigTest {
         ClaimConfig cfg = defaults(dir);
         assertEquals(2, cfg.maxClaimsFor(0));
         assertEquals(250_000, cfg.maxBlocksFor(20));
-        assertEquals(3, cfg.configVersion);
+        assertEquals(4, cfg.configVersion);
+        assertTrue(cfg.playerFlags.contains("mobspawn"));
     }
 
     @Test
@@ -74,5 +76,23 @@ class ClaimConfigTest {
         ClaimConfig cfg = defaults(dir);
         assertEquals(1, cfg.maxClaimsFor(100));
         assertEquals(10_000, cfg.maxBlocksFor(100));
+    }
+
+    @Test
+    void expansionDefaultsAndCustomValues(@TempDir Path dir) throws IOException {
+        ClaimConfig cfg = defaults(dir);
+        assertTrue(cfg.expansion.enabled);
+        assertEquals(100_000L, cfg.expansion.blocksPerPack);
+        assertEquals(1_200_000L, cfg.expansion.priceKopecks);
+        assertEquals(0, cfg.expansion.maxPacks);
+
+        Files.writeString(dir.resolve("config.json"),
+                "{\"configVersion\": 3, \"expansion\": {\"enabled\": false, \"blocksPerPack\": 50000, \"priceKopecks\": 600000, \"maxPacks\": 5}}",
+                StandardCharsets.UTF_8);
+        ClaimConfig custom = defaults(dir);
+        assertEquals(false, custom.expansion.enabled);
+        assertEquals(50_000L, custom.expansion.blocksPerPack);
+        assertEquals(600_000L, custom.expansion.priceKopecks);
+        assertEquals(5, custom.expansion.maxPacks);
     }
 }

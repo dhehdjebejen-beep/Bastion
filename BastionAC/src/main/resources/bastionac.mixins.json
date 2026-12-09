@@ -20,7 +20,8 @@
     "ServerWorldShieldMixin",
     "ChunkLoadingManagerAccessor",
     "EntityTrackerShieldMixin",
-    "ChunkDataSenderShieldMixin"
+    "ChunkDataSenderShieldMixin",
+    "FireworkRocketEntityMixin"
   ],
   "injectors": {
     "defaultRequire": 1

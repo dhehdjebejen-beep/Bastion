@@ -554,6 +554,28 @@ public final class ProtectionService {
         return c != null && !c.allowMobGriefing;
     }
 
+    /** Whether an enderman is forbidden from picking up or placing a block at {@code pos}. */
+    public static boolean endermanGriefBlockedAt(net.minecraft.world.World world, BlockPos pos) {
+        return mobGriefBlockedAt(world, pos);
+    }
+
+    /** Pure decision — unit-testable. */
+    public static boolean endermanGriefBlocked(ClaimConfig.Protection p, Claim c) {
+        return p != null && p.mobGriefProtection && c != null && !c.allowMobGriefing;
+    }
+
+    /** Whether natural hostile mob spawning is blocked inside the claim at {@code pos}. */
+    public static boolean hostileSpawnBlockedAt(ServerWorld world, BlockPos pos) {
+        if (world == null || pos == null) return false;
+        Claim c = claimAt(world, pos);
+        return hostileSpawnBlocked(c);
+    }
+
+    /** Pure decision — unit-testable. */
+    public static boolean hostileSpawnBlocked(Claim c) {
+        return c != null && c.denyHostileSpawns;
+    }
+
     /**
      * Whether {@code actor} may not alter the block at {@code pos} without a
      * click — trampling farmland, freezing water with Frost Walker. A player is

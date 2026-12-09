@@ -222,11 +222,29 @@ public final class CombatChecks {
         // Point-blank is still skipped (a big hitbox subtends a wide, noisy angle
         // there), but the dead zone is tightened 1.2 -> 1.0 so a close-range 360
         // aura has less room. The dot threshold + buffer below keep FPs out.
-        if (best > 1.0 && !burst && !teleported) {
+        if (best > 1.0 && judgeable && !burst && !teleported) {
             Vec3d look = player.getRotationVec(1.0F);
             Box eb = bestBox.expand(0.1);
+            if (!playerTarget) {
+                Box prevTarget = bestBox.offset(target.lastX - target.getX(), target.lastY - target.getY(),
+                        target.lastZ - target.getZ());
+                Vec3d tv = target.getVelocity();
+                Box velTarget = bestBox.offset(-tv.x * 3.0, -tv.y * 3.0, -tv.z * 3.0);
+                eb = eb.union(prevTarget).union(velTarget).expand(Math.min(0.6, drift * 0.35));
+            }
             double dot = MathUtil.lookDotToBox(eye.x, eye.y, eye.z, look.x, look.y, look.z,
                     eb.minX, eb.minY, eb.minZ, eb.maxX, eb.maxY, eb.maxZ);
+            double eyeH = player.getEyeHeight(player.getPose());
+            for (int i = 0; i < d.samples; i++) {
+                double sx = d.sampleX[i], sy = d.sampleY[i] + eyeH, sz = d.sampleZ[i];
+                dot = Math.max(dot, MathUtil.lookDotToBox(sx, sy, sz, look.x, look.y, look.z,
+                        eb.minX, eb.minY, eb.minZ, eb.maxX, eb.maxY, eb.maxZ));
+                if (i < d.rotSamples) {
+                    double[] rl = AimTracker.look(d.rotYaw[i], d.rotPitch[i]);
+                    dot = Math.max(dot, MathUtil.lookDotToBox(sx, sy, sz, rl[0], rl[1], rl[2],
+                            eb.minX, eb.minY, eb.minZ, eb.maxX, eb.maxY, eb.maxZ));
+                }
+            }
             if (dot < 0.42) {
                 d.angleBuffer += dot < -0.1 ? 2 : 1;
                 if (d.angleBuffer >= 3) {
@@ -500,8 +518,7 @@ public final class CombatChecks {
         if (dist <= 1.5 || dist > 7.0) return false;
         Vec3d[] points = at != null
                 ? new Vec3d[]{target.getEntityPos().add(at)}
-                : new Vec3d[]{box.getCenter(), closestPoint(eye, box.expand(0.05)),
-                        new Vec3d(box.getCenter().x, box.maxY - 0.1, box.getCenter().z)};
+                : interactProbePoints(eye, box);
         Boolean seen = WorldChecks.seenFromSomewhere(player, d, from -> {
             for (Vec3d p : points) if (!outlineBlocked(player, from, p)) return true;
             return false;
@@ -535,9 +552,39 @@ public final class CombatChecks {
      * nearest point alone left out a mob seen over a ledge from above: 06.11-07.11 two players hitting
      * zombies and piglins two blocks below them, in plain view of part of the box.
      */
+    static Vec3d[] interactProbePoints(Vec3d eye, Box box) {
+        Box in = box.contract(0.05);
+        Vec3d c = in.getCenter();
+        double lowY = Math.min(in.maxY, in.minY + 0.25);
+        return new Vec3d[]{
+                box.getCenter(),
+                closestPoint(eye, box.expand(0.05)),
+                new Vec3d(c.x, box.maxY - 0.1, c.z),
+                new Vec3d(in.minX, c.y, c.z),
+                new Vec3d(in.maxX, c.y, c.z),
+                new Vec3d(c.x, c.y, in.minZ),
+                new Vec3d(c.x, c.y, in.maxZ),
+                new Vec3d(in.minX, lowY, c.z),
+                new Vec3d(in.maxX, lowY, c.z),
+                new Vec3d(c.x, lowY, in.minZ),
+                new Vec3d(c.x, lowY, in.maxZ)
+        };
+    }
+
     private static boolean cornersBlocked(ServerPlayerEntity player, Vec3d eye, Box b) {
         Box in = b.contract(0.05);
-        if (!rayBlocked(player, eye, new Vec3d(in.getCenter().x, in.maxY, in.getCenter().z))) return false;
+        Vec3d c = in.getCenter();
+        if (!rayBlocked(player, eye, new Vec3d(c.x, in.maxY, c.z))) return false;
+        double lowY = Math.min(in.maxY, in.minY + 0.25);
+        Vec3d[] faceMid = new Vec3d[]{
+                new Vec3d(in.minX, c.y, c.z), new Vec3d(in.maxX, c.y, c.z),
+                new Vec3d(c.x, c.y, in.minZ), new Vec3d(c.x, c.y, in.maxZ),
+                new Vec3d(in.minX, lowY, c.z), new Vec3d(in.maxX, lowY, c.z),
+                new Vec3d(c.x, lowY, in.minZ), new Vec3d(c.x, lowY, in.maxZ)
+        };
+        for (Vec3d p : faceMid) {
+            if (!rayBlocked(player, eye, p)) return false;
+        }
         for (int i = 0; i < 8; i++) {
             Vec3d p = new Vec3d((i & 1) == 0 ? in.minX : in.maxX, (i & 2) == 0 ? in.minY : in.maxY, (i & 4) == 0 ? in.minZ : in.maxZ);
             if (!rayBlocked(player, eye, p)) return false;

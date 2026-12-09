@@ -70,6 +70,20 @@ public final class LinkCommands {
                             .executes(ctx -> bulk(ctx, LinkVerdict.TRUSTED, getString(ctx, Lang.arg("заметка")))))));
         }
 
+        for (String word : new String[]{"удалить", "delete", "remove"}) {
+            root.then(literal(word).then(argument(Lang.arg("первый"), word())
+                    .then(argument(Lang.arg("второй"), word())
+                            .executes(ctx -> deletePair(ctx)))));
+        }
+        for (String word : new String[]{"удалить-все", "удалить-всё", "delete-all"}) {
+            root.then(literal(word).then(argument(Lang.arg("ник"), word())
+                    .executes(ctx -> deleteAll(ctx))));
+        }
+        for (String word : new String[]{"зачистить", "purge"}) {
+            root.then(literal(word).then(argument(Lang.arg("ник"), word())
+                    .executes(ctx -> purgeAll(ctx))));
+        }
+
         // Bare name: that account's links. Registered last so the literals
         // above win the parse — "доверять" would otherwise read as a nick.
         return root.then(argument(Lang.arg("ник"), word()).executes(ctx -> {
@@ -108,6 +122,27 @@ public final class LinkCommands {
         AuthManager m = BastionAuth.manager();
         if (m == null) return 0;
         m.adminSetAllLinkVerdicts(ctx.getSource(), getString(ctx, Lang.arg("ник")), verdict, note);
+        return 1;
+    }
+
+    private static int deletePair(CommandContext<ServerCommandSource> ctx) {
+        AuthManager m = BastionAuth.manager();
+        if (m == null) return 0;
+        m.adminDeleteLink(ctx.getSource(), getString(ctx, Lang.arg("первый")), getString(ctx, Lang.arg("второй")));
+        return 1;
+    }
+
+    private static int deleteAll(CommandContext<ServerCommandSource> ctx) {
+        AuthManager m = BastionAuth.manager();
+        if (m == null) return 0;
+        m.adminDeleteAllLinks(ctx.getSource(), getString(ctx, Lang.arg("ник")));
+        return 1;
+    }
+
+    private static int purgeAll(CommandContext<ServerCommandSource> ctx) {
+        AuthManager m = BastionAuth.manager();
+        if (m == null) return 0;
+        m.adminPurgeLinks(ctx.getSource(), getString(ctx, Lang.arg("ник")));
         return 1;
     }
 

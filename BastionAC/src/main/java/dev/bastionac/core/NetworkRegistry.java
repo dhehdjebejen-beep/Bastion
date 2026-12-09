@@ -244,6 +244,18 @@ public final class NetworkRegistry {
         return rec == null ? null : rec.maskedIp;
     }
 
+    /** Raw connection IP for internal cross-mod quarantine handoff (never persisted). */
+    public static String rawIpOf(ServerPlayerEntity player) {
+        return player == null ? null : ipOf(player);
+    }
+
+    /** True if {@code uuid} recorded a ban in the network registry within {@code lookbackMs}. */
+    public static boolean hasRecentBan(UUID uuid, long lookbackMs, long now) {
+        if (uuid == null || lookbackMs <= 0) return false;
+        BanNetwork rec = BAN_NETWORKS.get(uuid);
+        return rec != null && rec.at > 0 && now - rec.at <= lookbackMs;
+    }
+
     /**
      * Join check: reports to staff when the joiner's subnet matches the
      * subnet of a recent ban. A staff signal only — CGNAT shares subnets

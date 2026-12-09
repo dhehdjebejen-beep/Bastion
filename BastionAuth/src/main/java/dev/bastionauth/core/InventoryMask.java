@@ -67,6 +67,7 @@ public final class InventoryMask {
             }
             player.networkHandler.sendPacket(new InventoryS2CPacket(
                     handler.syncId, handler.getRevision(), masked, ItemStack.EMPTY));
+            BotCaptcha.refreshMapIfActive(player);
         } catch (Throwable t) {
             // A failure here must never cost anybody their login; it costs
             // privacy, which is worth a loud line and nothing more.

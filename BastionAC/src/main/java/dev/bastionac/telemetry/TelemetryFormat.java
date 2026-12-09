@@ -97,6 +97,8 @@ public final class TelemetryFormat {
     public static final int R_ORE_CONTEXT = 31;
     /** The client closed a screen. varint sync. */
     public static final int R_CLOSE = 32;
+    /** Elytra firework rocket boost started. varint lifeTime ticks. */
+    public static final int R_FIREWORK = 33;
 
     // ---------------------------------------------------------------- bits
 
@@ -112,7 +114,7 @@ public final class TelemetryFormat {
             ENV_PUSHABLE_NEAR = 1 << 15, ENV_GLIDING = 1 << 16, ENV_VEHICLE = 1 << 17,
             ENV_SPRINTING = 1 << 18, ENV_LEVITATION = 1 << 19, ENV_SLOW_FALLING = 1 << 20,
             ENV_HONEY_OR_SOUL = 1 << 21, ENV_SCAFFOLDING = 1 << 22, ENV_BERRY = 1 << 23,
-            ENV_RIPTIDE = 1 << 24, ENV_FLYING = 1 << 25;
+            ENV_RIPTIDE = 1 << 24, ENV_FLYING = 1 << 25, ENV_FIREWORK = 1 << 26;
 
     /** STATE flags. */
     public static final int ST_VEHICLE = 1, ST_GLIDING = 1 << 1, ST_SWIMMING = 1 << 2, ST_SLEEPING = 1 << 3,

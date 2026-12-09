@@ -3,6 +3,7 @@ package dev.bastionac.argus;
 import dev.bastionac.BastionAC;
 import dev.bastionac.argus.features.ClientFeatures;
 import dev.bastionac.argus.features.CombatFeatures;
+import dev.bastionac.argus.features.ElytraFeatures;
 import dev.bastionac.argus.features.FeatureSet;
 import dev.bastionac.argus.features.Features;
 import dev.bastionac.argus.features.MiningFeatures;
@@ -73,19 +74,28 @@ final class Analysis {
         }
       }); }
       public boolean spear(int raw) {
-          var item=net.minecraft.registry.Registries.ITEM.get(raw);
-          return item!=null&&item.getComponents().contains(net.minecraft.component.DataComponentTypes.KINETIC_WEAPON);
+          if (raw < 0) return false;
+          try {
+              var item = net.minecraft.registry.Registries.ITEM.get(raw);
+              return item != null && item.getComponents().contains(net.minecraft.component.DataComponentTypes.KINETIC_WEAPON);
+          } catch (Throwable t) {
+              return false;
+          }
       }
       public float useMultiplier(int raw) {
-          if(raw<0)return Float.NaN;
-          var item=net.minecraft.registry.Registries.ITEM.get(raw);
-          if(item==null)return Float.NaN;
-          if(spear(raw))return 1f;
-          var action=item.getDefaultStack().getUseAction();
-          return switch(action) {
-              case EAT, DRINK, BLOCK, BOW, CROSSBOW, SPEAR -> .2f;
-              default -> Float.NaN;
-          };
+          if (raw < 0) return Float.NaN;
+          try {
+              var item = net.minecraft.registry.Registries.ITEM.get(raw);
+              if (item == null) return Float.NaN;
+              if (spear(raw)) return 1f;
+              var action = item.getDefaultStack().getUseAction();
+              return switch(action) {
+                  case EAT, DRINK, BLOCK, BOW, CROSSBOW, SPEAR -> .2f;
+                  default -> Float.NaN;
+              };
+          } catch (Throwable t) {
+              return Float.NaN;
+          }
       }
     };
 
@@ -100,21 +110,29 @@ final class Analysis {
     static final VehicleFeatures.Context VEHICLES = new VehicleFeatures.Context() {
         public String vehicle(int storedType) {
             if (storedType <= 0) return null;
-            var type = net.minecraft.registry.Registries.ENTITY_TYPE.get(storedType - 1);
-            return type == null ? null : net.minecraft.registry.Registries.ENTITY_TYPE.getId(type).toString();
+            try {
+                var type = net.minecraft.registry.Registries.ENTITY_TYPE.get(storedType - 1);
+                return type == null ? null : net.minecraft.registry.Registries.ENTITY_TYPE.getId(type).toString();
+            } catch (Throwable t) {
+                return null;
+            }
         }
 
         public VehicleFeatures.Surface surface(int raw) {
-            var state = Block.getStateFromRawId(raw);
-            var block = state.getBlock();
-            var kind = VehicleFeatures.SurfaceKind.UNKNOWN;
-            if (state.isAir()) kind = VehicleFeatures.SurfaceKind.AIR;
-            else if (!state.getFluidState().isEmpty()) kind = VehicleFeatures.SurfaceKind.LIQUID;
-            else if (block.getSlipperiness() > 0.9f) kind = VehicleFeatures.SurfaceKind.ICE;
-            else if (block != net.minecraft.block.Blocks.SLIME_BLOCK && block != net.minecraft.block.Blocks.HONEY_BLOCK
-                    && state.isFullCube(net.minecraft.world.EmptyBlockView.INSTANCE, net.minecraft.util.math.BlockPos.ORIGIN))
-                kind = VehicleFeatures.SurfaceKind.LAND;
-            return new VehicleFeatures.Surface(kind, block.getSlipperiness());
+            try {
+                var state = Block.getStateFromRawId(raw);
+                var block = state.getBlock();
+                var kind = VehicleFeatures.SurfaceKind.UNKNOWN;
+                if (state.isAir()) kind = VehicleFeatures.SurfaceKind.AIR;
+                else if (!state.getFluidState().isEmpty()) kind = VehicleFeatures.SurfaceKind.LIQUID;
+                else if (block.getSlipperiness() > 0.9f) kind = VehicleFeatures.SurfaceKind.ICE;
+                else if (block != net.minecraft.block.Blocks.SLIME_BLOCK && block != net.minecraft.block.Blocks.HONEY_BLOCK
+                        && state.isFullCube(net.minecraft.world.EmptyBlockView.INSTANCE, net.minecraft.util.math.BlockPos.ORIGIN))
+                    kind = VehicleFeatures.SurfaceKind.LAND;
+                return new VehicleFeatures.Surface(kind, block.getSlipperiness());
+            } catch (Throwable t) {
+                return new VehicleFeatures.Surface(VehicleFeatures.SurfaceKind.UNKNOWN, 0.6);
+            }
         }
     };
 
@@ -140,6 +158,7 @@ final class Analysis {
                 step(p, i, n);
                 MovementFeatures.analyze(sessions.get(i), out.features, BLOCKS);
                 VehicleFeatures.analyze(sessions.get(i), out.features, VEHICLES);
+                ElytraFeatures.analyze(sessions.get(i), out.features);
             }
             at(p, ArgusProgress.Stage.PACKETS);
             for (int i = 0; i < n; i++) {
@@ -151,6 +170,7 @@ final class Analysis {
                 step(p, i, n);
                 CombatFeatures.analyze(sessions.get(i), out.features);
             }
+            int actKicks = 0;
             for (SessionData s : sessions) {
                 out.minutes += s.durationMs() / 60_000.0;
                 out.attacks += s.attacks.size();
@@ -159,6 +179,9 @@ final class Analysis {
                 for (int i = 0; i < s.flagT.n; i++) {
                     out.flags++;
                     out.flagsByCheck.merge(s.flagCheck.get(i), 1, Integer::sum);
+                }
+                for (int i = 0; i < s.actKind.n; i++) {
+                    if (s.actKind.a[i] == dev.bastionac.telemetry.TelemetryFormat.ACT_KICK) actKicks++;
                 }
                 if (s.hasInput) out.keys = true;
             }
@@ -177,7 +200,8 @@ final class Analysis {
                 MiningFeatures.analyze(sessions.get(i), out.features, CLASSIFY, sample);
             }
             at(p, ArgusProgress.Stage.SCORING);
-            out.result = Scorer.score(out.features, base, in.uuid, cal, in.signalEvidence);
+            double sig = Math.max(in.signalEvidence, telemetryFlagEvidence(out.flagsByCheck, actKicks));
+            out.result = Scorer.score(out.features, base, in.uuid, cal, sig);
         } catch (Throwable t) {
             out.error = t.toString();
             BastionAC.LOGGER.warn("Argus analysis of {} failed", in.name, t);
@@ -309,5 +333,33 @@ final class Analysis {
             if (v != null && Double.isFinite(v.value()) && v.support() >= spec.minSupport()) m.put(spec.key(), v.value());
         }
         return m;
+    }
+
+    /**
+     * Multi-check flag burst evidence recorded in session telemetry (including
+     * cooldown-suppressed repeats and sub-alert probes across distinct checks).
+     * Requires at least two distinct checks flagging repeatedly so isolated
+     * lag hiccups or single-check quirks stay 0.
+     */
+    static double telemetryFlagEvidence(Map<String, Integer> flagsByCheck) {
+        return telemetryFlagEvidence(flagsByCheck, 0);
+    }
+
+    static double telemetryFlagEvidence(Map<String, Integer> flagsByCheck, int actKicks) {
+        double sum = 0;
+        int repeatedChecks = 0;
+        if (flagsByCheck != null && !flagsByCheck.isEmpty()) {
+            for (int count : flagsByCheck.values()) {
+                if (count < 2) continue;
+                repeatedChecks++;
+                sum += Signal.Kind.ALERT.prior * Math.min(2.5, 1.0 + Math.log(count));
+            }
+        }
+        if (actKicks > 0) {
+            sum += Signal.Kind.AC_KICK.prior * Math.min(1.5, 1.0 + 0.25 * (actKicks - 1));
+            return Math.min(2.5, sum + 0.35 * Math.max(0, repeatedChecks - 1));
+        }
+        if (repeatedChecks < 2) return 0;
+        return Math.min(2.5, sum + 0.35 * (repeatedChecks - 1));
     }
 }

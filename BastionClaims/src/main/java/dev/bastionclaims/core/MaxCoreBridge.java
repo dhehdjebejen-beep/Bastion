@@ -23,6 +23,12 @@ public final class MaxCoreBridge {
     private static volatile Method isActive;
     private static volatile Method allowedBlockId;
     private static volatile Method warmup;
+    private static volatile Method treasuryCharge;
+    private static volatile Method treasuryCannotAfford;
+    private static volatile Method treasuryReachable;
+    private static volatile Method moneyFormat;
+
+    public record ChargeResult(boolean ok, String errorMessage) {}
 
     private static void resolve() {
         if (resolved) return;
@@ -42,6 +48,19 @@ public final class MaxCoreBridge {
                     .getMethod("beginNamed", ServerPlayerEntity.class, String.class, java.util.function.Consumer.class);
         } catch (ReflectiveOperationException e) {
             warmup = null;
+        }
+        try {
+            Class<?> treasury = Class.forName("dev.maxcore.economy.Treasury");
+            treasuryCharge = treasury.getMethod("charge", ServerPlayerEntity.class, long.class, String.class, String.class);
+            treasuryCannotAfford = treasury.getMethod("cannotAfford", ServerPlayerEntity.class, long.class);
+            treasuryReachable = treasury.getMethod("reachable", ServerPlayerEntity.class);
+            Class<?> money = Class.forName("dev.maxcore.economy.Money");
+            moneyFormat = money.getMethod("format", long.class);
+        } catch (ReflectiveOperationException e) {
+            treasuryCharge = null;
+            treasuryCannotAfford = null;
+            treasuryReachable = null;
+            moneyFormat = null;
         }
     }
 
@@ -99,6 +118,60 @@ public final class MaxCoreBridge {
             return Boolean.TRUE.equals(allowedBlockId.invoke(null, id.toString()));
         } catch (ReflectiveOperationException e) {
             return false;
+        }
+    }
+
+    /** Whether MaxCore's Treasury economy API is available for claim expansion purchases. */
+    public static boolean hasEconomy() {
+        resolve();
+        return treasuryCharge != null && treasuryCannotAfford != null && treasuryReachable != null;
+    }
+
+    /** Formats an amount in kopecks using MaxCore's Money.format, with a plain rouble fallback. */
+    public static String formatMoney(long kopecks) {
+        resolve();
+        if (moneyFormat != null) {
+            try {
+                Object r = moneyFormat.invoke(null, kopecks);
+                if (r instanceof String s) return s;
+            } catch (ReflectiveOperationException ignored) {
+            }
+        }
+        long rub = kopecks / 100L;
+        long kop = Math.abs(kopecks % 100L);
+        String formattedRub = String.format(java.util.Locale.ROOT, "%,d", rub).replace(',', ' ');
+        return kop == 0 ? formattedRub + " ₽" : formattedRub + "." + String.format(java.util.Locale.ROOT, "%02d", kop) + " ₽";
+    }
+
+    /** Total reachable balance (wallet + deposit) in kopecks, or {@code -1} when economy is unavailable. */
+    public static long reachable(ServerPlayerEntity p) {
+        if (p == null) return -1L;
+        resolve();
+        if (treasuryReachable == null) return -1L;
+        try {
+            Object r = treasuryReachable.invoke(null, p);
+            return r instanceof Number n ? n.longValue() : -1L;
+        } catch (ReflectiveOperationException e) {
+            return -1L;
+        }
+    }
+
+    /** Charges {@code kopecks} from wallet + deposit via MaxCore Treasury into StateFund. */
+    public static ChargeResult charge(ServerPlayerEntity p, long kopecks, String reason, String detail) {
+        if (p == null || !hasEconomy()) {
+            return new ChargeResult(false, Lang.t("&cПокупка недоступна: экономика сервера не отвечает."));
+        }
+        try {
+            Object res = treasuryCharge.invoke(null, p, kopecks, reason, detail);
+            if (res == null) {
+                return new ChargeResult(false, Lang.t("&cПокупка недоступна: экономика сервера не отвечает."));
+            }
+            boolean ok = Boolean.TRUE.equals(res.getClass().getMethod("ok").invoke(res));
+            if (ok) return new ChargeResult(true, null);
+            Object err = treasuryCannotAfford.invoke(null, p, kopecks);
+            return new ChargeResult(false, err instanceof String s ? s : Lang.t("&cНедостаточно средств."));
+        } catch (ReflectiveOperationException e) {
+            return new ChargeResult(false, Lang.t("&cПокупка недоступна: экономика сервера не отвечает."));
         }
     }
 

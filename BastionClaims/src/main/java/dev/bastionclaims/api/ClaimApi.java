@@ -106,6 +106,16 @@ public final class ClaimApi {
         return ClaimManager.claimsOf(player.getUuid()).size();
     }
 
+    /** Purchased bonus claim blocks for {@code playerId}. */
+    public static long bonusBlocksOf(java.util.UUID playerId) {
+        return dev.bastionclaims.core.PlayerExpansions.bonusBlocks(playerId);
+    }
+
+    /** Effective claim block limit (tier + purchased expansions) for {@code player}. */
+    public static long maxBlocksOf(ServerPlayerEntity player) {
+        return player == null ? 0L : dev.bastionclaims.core.ClaimService.maxBlocksFor(player);
+    }
+
     /** Opens the claims menu — lets the МАХ app link straight into this mod. */
     public static void openMenu(ServerPlayerEntity player) {
         dev.bastionclaims.gui.ClaimMenu.open(player);

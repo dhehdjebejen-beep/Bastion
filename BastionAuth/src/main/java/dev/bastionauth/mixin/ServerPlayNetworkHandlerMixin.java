@@ -95,7 +95,27 @@ public abstract class ServerPlayNetworkHandlerMixin {
 
     @Inject(method = "onClickSlot", at = @At("HEAD"), cancellable = true)
     private void bastionauth$onClickSlot(ClickSlotC2SPacket packet, CallbackInfo ci) {
-        if (bastionauth$blocked()) ci.cancel();
+        if (!bastionauth$blocked()) return;
+        if (!dev.bastionauth.core.BotCaptcha.isCaptchaScreen(this.player)) {
+            ci.cancel();
+            return;
+        }
+        // Vanilla onClickSlot ignores clicks while in SPECTATOR mode; handle
+        // captcha GUI clicks on the server thread before vanilla skips them.
+        var server = this.player.getEntityWorld().getServer();
+        if (server != null && !server.isOnThread()) {
+            return;
+        }
+        AuthManager m = BastionAuth.manager();
+        if (m != null && packet.syncId() == this.player.currentScreenHandler.syncId) {
+            int slot = packet.slot();
+            if (slot >= 0 && slot < 27) {
+                dev.bastionauth.core.BotCaptcha.handleGuiClick(this.player, slot, m);
+            } else {
+                this.player.currentScreenHandler.syncState();
+            }
+        }
+        ci.cancel();
     }
 
     @Inject(method = "onCreativeInventoryAction", at = @At("HEAD"), cancellable = true)
@@ -116,7 +136,9 @@ public abstract class ServerPlayNetworkHandlerMixin {
      */
     @Inject(method = "onCloseHandledScreen", at = @At("TAIL"))
     private void bastionauth$remaskOnClose(CloseHandledScreenC2SPacket packet, CallbackInfo ci) {
-        if (bastionauth$blocked()) dev.bastionauth.core.InventoryMask.apply(this.player);
+        if (bastionauth$blocked()) {
+            dev.bastionauth.core.InventoryMask.apply(this.player);
+        }
     }
 
     /**

@@ -57,17 +57,119 @@ final class ACPlayerMenu {
         }
         if (players.isEmpty()) gui.button(22, GuiItems.item(Items.BARRIER, Lang.t("&7Никого нет онлайн")), () -> {});
 
+        gui.button(47, GuiItems.item(Items.KNOWLEDGE_BOOK, Lang.t("&6📂 Все игроки и офлайн-досье"),
+                Lang.t("&7Все аккаунты из истории алертов,"),
+                Lang.t("&7дел Аргуса и наказаний (от новых к старым)."),
+                Lang.t("&8➜ открыть список")), () -> openOffline(admin, 0));
         gui.button(49, GuiItems.back(Lang.t("в панель")), () -> ACPanel.open(admin));
+        gui.button(51, GuiItems.item(Items.NAME_TAG, Lang.t("&b🔍 Поиск игрока по нику"),
+                Lang.t("&7Открыть карточку или офлайн-досье"),
+                Lang.t("&7любого игрока без ввода команд в консоль."),
+                Lang.t("&8➜ ввести ник")), () -> promptSearch(admin, () -> openOnline(admin)));
         gui.fill(GuiItems.filler());
         gui.open(admin);
+    }
+
+    static void promptSearch(ServerPlayerEntity admin, Runnable back) {
+        dev.bastionac.util.AnvilGui.open(admin, Lang.t("&8Поиск игрока (ник)"), "", text -> {
+            String q = text == null ? "" : text.trim();
+            if (q.isEmpty()) {
+                if (back != null) back.run();
+                return;
+            }
+            openByName(admin, q);
+        });
+    }
+
+    static void openOffline(ServerPlayerEntity admin, int page) {
+        MinecraftServer srv = admin.getEntityWorld().getServer();
+        java.util.Map<UUID, HistoryManager.KnownPlayer> merged = new java.util.LinkedHashMap<>();
+        for (HistoryManager.KnownPlayer kp : HistoryManager.knownPlayers()) {
+            merged.put(kp.uuid(), kp);
+        }
+        for (dev.bastionac.argus.CaseFile c : dev.bastionac.argus.Argus.cases()) {
+            try {
+                UUID id = UUID.fromString(c.uuid);
+                long t = Math.max(c.openedAt, Math.max(c.lastSignalAt, c.lastAnalyzedAt));
+                HistoryManager.KnownPlayer prev = merged.get(id);
+                if (prev == null || t > prev.lastSeen()) {
+                    merged.put(id, new HistoryManager.KnownPlayer(id, c.name, t));
+                }
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        for (ServerPlayerEntity p : srv.getPlayerManager().getPlayerList()) {
+            merged.put(p.getUuid(), new HistoryManager.KnownPlayer(p.getUuid(), p.getGameProfile().name(), System.currentTimeMillis()));
+        }
+        List<HistoryManager.KnownPlayer> all = new ArrayList<>(merged.values());
+        all.sort(java.util.Comparator.comparingLong(HistoryManager.KnownPlayer::lastSeen).reversed());
+
+        int perPage = 45;
+        int pages = Math.max(1, (all.size() + perPage - 1) / perPage);
+        int shown = Math.max(0, Math.min(page, pages - 1));
+        ChestGui gui = new ChestGui(TextFmt.literal(Lang.t("&8[&cBAC&8] &7Все досье &8(&f") + all.size()
+                + "&8, " + (shown + 1) + "/" + pages + ")"), 6);
+
+        int start = shown * perPage;
+        for (int i = 0; i < perPage && start + i < all.size(); i++) {
+            HistoryManager.KnownPlayer kp = all.get(start + i);
+            boolean online = srv.getPlayerManager().getPlayer(kp.uuid()) != null;
+            int alerts = HistoryManager.alertCountFor(kp.uuid());
+            int cases = dev.bastionac.argus.Argus.casesOf(kp.uuid()).size();
+            boolean banned = BanManager.isBanned(kp.uuid(), kp.name());
+            List<String> lore = new ArrayList<>();
+            lore.add(online ? Lang.t("&aСейчас в сети") : Lang.t("&7Офлайн &8(активность: ") + GuiItems.stamp(kp.lastSeen()) + ")");
+            lore.add(Lang.t("&7Алертов в истории: &f") + alerts + Lang.t(" &8· &7Дел Аргуса: &f") + cases);
+            if (banned) lore.add(Lang.t("&cСейчас в бане"));
+            lore.add(Lang.t("&8ЛКМ — досье игрока"));
+            if (online) lore.add(Lang.t("&8ПКМ — онлайн-карточка"));
+            int slot = i;
+            gui.set(slot, GuiItems.head(kp.name(), (banned ? "&c" : online ? "&a" : "&e") + kp.name(), lore), (p, click) -> {
+                if (online && !click.left()) {
+                    openCard(admin, kp.uuid());
+                } else {
+                    ACDossierMenu.open(admin, kp.uuid(), kp.name());
+                }
+            });
+        }
+        if (all.isEmpty()) gui.button(22, GuiItems.item(Items.BOOK, Lang.t("&7Пока пусто")), () -> {});
+
+        if (shown > 0) gui.button(45, GuiItems.item(Items.ARROW, Lang.t("&7← Назад (стр.)")), () -> openOffline(admin, shown - 1));
+        gui.button(47, GuiItems.item(Items.PLAYER_HEAD, Lang.t("&aОнлайн-игроки"), Lang.t("&8➜ переключить")), () -> openOnline(admin));
+        gui.button(49, GuiItems.back(Lang.t("в панель")), () -> ACPanel.open(admin));
+        gui.button(51, GuiItems.item(Items.NAME_TAG, Lang.t("&b🔍 Поиск по нику"), Lang.t("&8➜ ввести ник")),
+                () -> promptSearch(admin, () -> openOffline(admin, shown)));
+        if (shown + 1 < pages) gui.button(53, GuiItems.item(Items.ARROW, Lang.t("&7Вперёд (стр.) →")), () -> openOffline(admin, shown + 1));
+        gui.fill(GuiItems.filler());
+        gui.open(admin);
+    }
+
+    static void openCardOrDossier(ServerPlayerEntity admin, UUID uuid, String fallbackName) {
+        MinecraftServer srv = admin.getEntityWorld().getServer();
+        ServerPlayerEntity target = srv.getPlayerManager().getPlayer(uuid);
+        if (target != null) {
+            openCard(admin, uuid);
+        } else {
+            String name = fallbackName;
+            if (name == null || name.isBlank()) name = HistoryManager.latestNameFor(uuid);
+            if (name == null || name.isBlank()) {
+                for (dev.bastionac.argus.CaseFile c : dev.bastionac.argus.Argus.casesOf(uuid)) {
+                    if (c.name != null && !c.name.isBlank()) {
+                        name = c.name;
+                        break;
+                    }
+                }
+            }
+            if (name == null || name.isBlank()) name = uuid.toString().substring(0, 8);
+            ACDossierMenu.open(admin, uuid, name);
+        }
     }
 
     static void openCard(ServerPlayerEntity admin, UUID uuid) {
         MinecraftServer srv = admin.getEntityWorld().getServer();
         ServerPlayerEntity target = srv.getPlayerManager().getPlayer(uuid);
         if (target == null) {
-            admin.sendMessage(TextFmt.literal(Lang.t("&c[BAC] Игрок вышел из сети")), false);
-            openOnline(admin);
+            openCardOrDossier(admin, uuid, null);
             return;
         }
         String name = target.getGameProfile().name();

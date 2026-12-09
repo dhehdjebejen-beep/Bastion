@@ -117,10 +117,14 @@ public final class BanManager {
         }
         save();
 
-        int minutes = banMinutes(priorBans, cfg.banStepsMinutes);
+        int step = effectiveStepIndex(uuid, priorBans, 0, now);
+        boolean useHeavy = Proactive.isHighWatch(uuid, now);
+        int minutes = banMinutes(step, useHeavy ? cfg.heavyBanStepsMinutes : cfg.banStepsMinutes);
         long until = now + minutes * 60_000L;
         String reason = TextFmt.strip(Lang.t(cfg.banReason));
         noteBanNetwork(uuid, name, player);
+        AuthLinks.notifyCheatBan(uuid, name, NetworkRegistry.rawIpOf(player),
+                BastionAC.config().proactive.evasionQuarantineMinutes, reason);
 
         MinecraftServer srv = server;
         if (srv != null) {
@@ -183,7 +187,8 @@ public final class BanManager {
             history.addLast(now);
         }
         save();
-        int minutes = banMinutes(priorBans, cfg.heavyBanStepsMinutes);
+        int step = effectiveStepIndex(uuid, priorBans, 0, now);
+        int minutes = banMinutes(step, cfg.heavyBanStepsMinutes);
         long until = now + minutes * 60_000L;
         String reason = Lang.t("BastionAC: цепочка нарушений (") + (kinds == null || kinds.isEmpty() ? Lang.t("несколько проверок") : kinds) + ")";
 
@@ -191,6 +196,8 @@ public final class BanManager {
         // the admin UI read below — a chain ban must appear on the "Network"
         // tab like every other ban does.
         noteBanNetwork(uuid, name, onlineNow, "chain");
+        AuthLinks.notifyCheatBan(uuid, name, NetworkRegistry.rawIpOf(onlineNow),
+                BastionAC.config().proactive.evasionQuarantineMinutes, reason);
         String maskedIp = NetworkRegistry.maskedIpOf(uuid);
         srv.execute(() -> {
             PlayerConfigEntry entry = new PlayerConfigEntry(uuid, name);
@@ -219,6 +226,15 @@ public final class BanManager {
      * kind in the history, its own words on the screen.
      */
     public static void argusBan(UUID uuid, String name, String caseId, String reason, String by, boolean heavy) {
+        argusBan(uuid, name, caseId, reason, by, heavy, 0);
+    }
+
+    /**
+     * Full Argus ban form allowing a minimum step floor on {@code heavyBanStepsMinutes}
+     * (e.g. unequivocal high-confidence GUILTY verdicts start past the shortest tier).
+     */
+    public static void argusBan(UUID uuid, String name, String caseId, String reason, String by,
+                                boolean heavy, int minStepIndex) {
         MinecraftServer srv = server;
         if (srv == null) return;
         ACConfig.Punishment cfg = BastionAC.config().punishment;
@@ -237,9 +253,13 @@ public final class BanManager {
             history.addLast(now);
         }
         save();
-        int minutes = banMinutes(priorBans, heavy ? cfg.heavyBanStepsMinutes : cfg.banStepsMinutes);
+        int step = effectiveStepIndex(uuid, priorBans, minStepIndex, now);
+        boolean useHeavy = heavy || Proactive.isHighWatch(uuid, now);
+        int minutes = banMinutes(step, useHeavy ? cfg.heavyBanStepsMinutes : cfg.banStepsMinutes);
         long until = now + minutes * 60_000L;
         noteBanNetwork(uuid, name, onlineNow, "argus");
+        AuthLinks.notifyCheatBan(uuid, name, NetworkRegistry.rawIpOf(onlineNow),
+                BastionAC.config().proactive.evasionQuarantineMinutes, Lang.t("Аргус, дело #") + caseId + ": " + reason);
         srv.execute(() -> {
             PlayerConfigEntry entry = new PlayerConfigEntry(uuid, name);
             srv.getPlayerManager().getUserBanList().add(new BannedPlayerEntry(
@@ -363,6 +383,8 @@ public final class BanManager {
             return;
         }
         noteBanNetwork(player.getUuid(), player.getGameProfile().name(), player);
+        AuthLinks.notifyCheatBan(player.getUuid(), player.getGameProfile().name(), NetworkRegistry.rawIpOf(player),
+                BastionAC.config().proactive.evasionQuarantineMinutes, "catastrophic: " + trigger);
         if (!cfg.catastrophicPermabanEnabled) {
             // Disabled by config: degrade to the harshest temp-ban step.
             manualBan(player, Math.max(1, cfg.heavyBanStepsMinutes.get(cfg.heavyBanStepsMinutes.size() - 1) / 60),
@@ -412,6 +434,8 @@ public final class BanManager {
         long until = now + hours * 3_600_000L;
         String reason = Lang.t("Ручной бан BastionAC (") + by + ")";
         noteBanNetwork(uuid, name, target, "manual");
+        AuthLinks.notifyCheatBan(uuid, name, NetworkRegistry.rawIpOf(target),
+                BastionAC.config().proactive.evasionQuarantineMinutes, reason);
 
         Deque<Long> history = BAN_HISTORY.computeIfAbsent(uuid, u -> new ArrayDeque<>());
         synchronized (history) {
@@ -442,6 +466,7 @@ public final class BanManager {
         PlayerConfigEntry entry = new PlayerConfigEntry(uuid, name);
         boolean was = srv.getPlayerManager().getUserBanList().get(entry) != null;
         srv.getPlayerManager().getUserBanList().remove(entry);
+        AuthLinks.clearCheatBan(uuid);
         if (was) {
             HistoryManager.recordPunishment(HistoryManager.Kind.UNBAN, uuid, name, null, 0, Lang.t("админ: ") + by);
             BastionAC.LOGGER.info("[UNBAN] {} unbanned by {}", name, by);
@@ -513,6 +538,10 @@ public final class BanManager {
         int days = Math.max(1, cfg.confirmedCheatBanDays);
         long now = System.currentTimeMillis();
         long until = now + days * 86_400_000L;
+        ServerPlayerEntity onlineNow = srv.getPlayerManager().getPlayer(uuid);
+        noteBanNetwork(uuid, name, onlineNow, "cheat");
+        AuthLinks.notifyCheatBan(uuid, name, NetworkRegistry.rawIpOf(onlineNow),
+                BastionAC.config().proactive.evasionQuarantineMinutes, Lang.t("читы: ") + why);
         Deque<Long> history = BAN_HISTORY.computeIfAbsent(uuid, u -> new ArrayDeque<>());
         synchronized (history) {
             history.addLast(now);
@@ -547,7 +576,60 @@ public final class BanManager {
             PlayerConfigEntry entry = new PlayerConfigEntry(uuid, name);
             if (srv.getPlayerManager().getUserBanList().contains(entry)) srv.getPlayerManager().getUserBanList().remove(entry);
         });
+        AuthLinks.clearCheatBan(uuid);
         BastionAC.LOGGER.warn("[FORGIVEN] {}: the ban of {} was false", name, new Date(atMs));
+    }
+
+    /** Effective step index on the ban ladder, factoring in HighWatch and extreme-score floor. */
+    static int effectiveStepIndex(UUID uuid, int priorBans, int minStepIndex, long now) {
+        int step = Math.max(Math.max(0, priorBans), Math.max(0, minStepIndex));
+        Proactive.HighWatchEntry hw = Proactive.highWatchInfo(uuid, now);
+        if (hw != null) {
+            step = Math.max(step, Math.max(priorBans, hw.inheritedPriorBans()) + 1);
+        }
+        return step;
+    }
+
+    /** Number of prior bans for {@code uuid} currently inside the configured history window. */
+    public static int recentBanCount(UUID uuid, long now) {
+        if (uuid == null) return 0;
+        Deque<Long> history = BAN_HISTORY.get(uuid);
+        if (history == null) return 0;
+        long historyMs = Math.max(1, BastionAC.config().punishment.banHistoryHours) * 3_600_000L;
+        int n = 0;
+        synchronized (history) {
+            for (Long ts : history) {
+                if (ts != null && now - ts <= historyMs) n++;
+            }
+        }
+        return n;
+    }
+
+    /** True if {@code uuid} received a ban within {@code lookbackMs} or has an active vanilla ban. */
+    public static boolean hasRecentCheatBan(UUID uuid, long lookbackMs, long now) {
+        if (uuid == null || lookbackMs <= 0) return false;
+        Deque<Long> history = BAN_HISTORY.get(uuid);
+        if (history != null) {
+            synchronized (history) {
+                for (Long ts : history) {
+                    if (ts != null && now - ts <= lookbackMs) return true;
+                }
+            }
+        }
+        MinecraftServer srv = server;
+        if (srv != null) {
+            try {
+                for (BannedPlayerEntry entry : srv.getPlayerManager().getUserBanList().values()) {
+                    var key = entry.getKey();
+                    if (key != null && uuid.equals(key.id())) {
+                        var exp = entry.getExpiryDate();
+                        if (exp == null || exp.getTime() > now) return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     /**

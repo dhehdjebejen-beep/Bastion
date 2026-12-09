@@ -73,6 +73,10 @@ public final class PlayerData {
     public double fallDamageRaw;
     /** Movement setback freeze: no movement until this tick (see FreezeManager). */
     public long setbackFreezeUntil = -1;
+    /** World where the setback freeze was armed, so cross-world teleports clear it. */
+    public World freezeWorld;
+    /** True while BastionAC itself is issuing an internal setback/freeze resync teleport. */
+    public boolean internalSetbackTeleport;
     /** Where a frozen player is held. */
     public double freezeX, freezeY, freezeZ;
     /** Last tick a frozen player was put back (rate limit). */
@@ -98,6 +102,10 @@ public final class PlayerData {
     public volatile long lastVehicleResyncMs = -1_000_000L;
     /** Buffer for vehicle timer overdraws so a single lag flush does not alert immediately. */
     public double vehicleTimerBuffer;
+    /** Buffer for player timer overdraws so a single post-login burst does not alert immediately. */
+    public double timerBuffer;
+    /** Written on server thread, read on Netty thread so Limbo ticks do not drain timer balance. */
+    public volatile boolean authFrozen;
 
     // ---------------- air place ----------------
     public double airPlaceBuffer;
@@ -346,7 +354,10 @@ public final class PlayerData {
 
     /** Movement-only exemption (vehicle, elytra, riptide and their tails). */
     public boolean isMovementExempt(long tick) {
-        return tick < vehicleGraceUntil || tick < elytraGraceUntil || tick < riptideGraceUntil;
+        return tick < vehicleGraceUntil
+                || tick < elytraGraceUntil
+                || (elytraGraceMoves > 0 && tick < elytraGraceWallCapTick)
+                || tick < riptideGraceUntil;
     }
 
     /**
@@ -364,13 +375,111 @@ public final class PlayerData {
         }
     }
 
-    /** Same policy for elytra: grace at the glide start, not while gliding. */
+    /**
+     * Elytra glide exemption: unlike vehicles (whose motion is judged by
+     * {@code VehicleChecks} on {@code VehicleMove} packets), gliding moves the
+     * player via ordinary {@code PlayerMove} packets at rocket speeds
+     * (~1.5-3.5 bl/tick) and sustained climbs ({@code dy > 1.0}). Because
+     * {@code player.isGliding()} is server-authoritative (requires an unbroken
+     * elytra in the chest slot, airborne, not in liquid), keep
+     * {@link #elytraGraceUntil} alive for the entire glide plus a 20-tick
+     * landing/momentum tail after stopping (ping/burst bounded by moves).
+     */
     private boolean wasGliding;
     public void noteGlideState(boolean gliding, long tick) {
-        if (gliding != wasGliding) {
-            wasGliding = gliding;
+        noteGlideState(gliding, tick, 0);
+    }
+
+    public void noteGlideState(boolean gliding, long tick, int pingMs) {
+        int wallTail = 20 + (pingMs > 0 ? Math.min(60, pingMs / 20) : 0);
+        if (gliding) {
+            if (!wasGliding) {
+                elytraCleanStepStreak = 0;
+                elytraStallCooldownMoves = 0;
+            }
+            wasGliding = true;
             elytraGraceUntil = tick + 20;
+            elytraGraceMoves = 20;
+            elytraGraceWallCapTick = Math.max(elytraGraceWallCapTick, tick + wallTail);
+            elytraSlowPostGlideMoves = 0;
+        } else if (wasGliding) {
+            wasGliding = false;
+            elytraGraceUntil = Math.max(elytraGraceUntil, tick + 20);
+            elytraGraceMoves = 20;
+            elytraGraceWallCapTick = Math.max(elytraGraceWallCapTick, tick + wallTail);
+            elytraSlowPostGlideMoves = 0;
+            elytraGlideTicks = 0;
+            elytraVelValid = false;
+            elytraSimValid = false;
+            elytraHoverStreak = 0;
+            elytraCleanStepStreak = 0;
+            elytraStallCooldownMoves = 0;
         }
+    }
+
+    // ---------------- elytra flight physics & rocket state ----------------
+    public int elytraGlideTicks;
+    public double elytraLastVx, elytraLastVy, elytraLastVz;
+    public double elytraSimVx, elytraSimVy, elytraSimVz;
+    public boolean elytraVelValid;
+    public boolean elytraSimValid;
+    public float elytraPrevYaw, elytraPrevPitch;
+    public boolean elytraHadAngle;
+    public long elytraFireworkUntilTick = -1_000_000L;
+    public long elytraLastFireworkTick = -1_000_000L;
+    public int elytraFireworkClientTicks;
+    public long elytraFireworkWallCapTick = -1_000_000L;
+    public int elytraGraceMoves;
+    public long elytraGraceWallCapTick = -1_000_000L;
+    public int elytraSlowPostGlideMoves;
+    public int elytraCleanStepStreak;
+    public int elytraStallCooldownMoves;
+    public long lastGlideServerTick = -1_000_000L;
+    public long lastValidGlideStartTick = -1_000_000L;
+    public double lastMoveDx, lastMoveDz;
+    public float lastMoveYaw, lastMovePitch;
+    public boolean lastMoveDeltaValid;
+    public int desyncGlideStreak;
+    public double elytraPhysicsBuffer;
+    public double elytraSpeedBuffer;
+    public int elytraHoverStreak;
+    public double elytraBounceBuffer;
+    public long elytraBadStartWindowMs;
+    public int elytraBadStartCount;
+    public double elytraAnchorX, elytraAnchorY, elytraAnchorZ;
+    public boolean elytraAnchorValid;
+
+    private final long[] elytraStartTimes = new long[16];
+    private int elytraStartIdx;
+    private int elytraStartCount;
+
+    public boolean isFireworkActive(long tick) {
+        return tick <= elytraFireworkUntilTick
+                || (elytraFireworkClientTicks > 0 && tick <= elytraFireworkWallCapTick);
+    }
+
+    public int recordElytraStartAndCount(long nowMs, long windowMs) {
+        elytraStartTimes[elytraStartIdx] = nowMs;
+        elytraStartIdx = (elytraStartIdx + 1) % elytraStartTimes.length;
+        if (elytraStartCount < elytraStartTimes.length) elytraStartCount++;
+        int n = 0;
+        for (int i = 0; i < elytraStartCount; i++) {
+            if (nowMs - elytraStartTimes[i] <= windowMs) n++;
+        }
+        return n;
+    }
+
+    public void resetElytraKinematics() {
+        elytraGlideTicks = 0;
+        elytraVelValid = false;
+        elytraSimValid = false;
+        elytraHadAngle = false;
+        elytraHoverStreak = 0;
+        elytraCleanStepStreak = 0;
+        elytraStallCooldownMoves = 0;
+        elytraPhysicsBuffer = 0;
+        elytraSpeedBuffer = 0;
+        elytraAnchorValid = false;
     }
 
     public void beginTeleport(double x, double y, double z, long tick) {
@@ -431,6 +540,9 @@ public final class PlayerData {
         noSlowMinHDist = -1;
         fallTicks = 0;
         fastFallBuffer = 0;
+        desyncGlideStreak = 0;
+        lastMoveDeltaValid = false;
+        resetElytraKinematics();
         resetSpeedSamples();
         lastSupport = true;
         // Seed a valid setback anchor at the reset point (join / respawn /
@@ -554,6 +666,8 @@ public final class PlayerData {
     /** Y at the last moment the player had legal support (ground/climbable/liquid);
      *  Spider compares current height against it — a jump can only gain ~1.25 blocks. */
     public double climbBaseY;
+    public double lastSpeedLimit = -1.0;
+    public long speedLimitDropGraceUntil = -1L;
 
     // Sliding window of horizontal speed for the sustained-average Speed check.
     private final double[] speedSamples = new double[20];

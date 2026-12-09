@@ -93,5 +93,111 @@ public final class RateLimiters {
         }
     }
 
+    /**
+     * Two-tier sliding-window limiter for serial registrations per IP (e.g. max 2 in 10 min
+     * and max 3 in 60 min). Supports atomic reserve + rollback on failed DB writes.
+     */
+    public static final class DualWindowRegistrationLimiter {
+        private final Map<String, Deque<Long>> hits = new ConcurrentHashMap<>();
+        private volatile boolean enabled;
+        private volatile int shortMax;
+        private volatile long shortWindowMillis;
+        private volatile int longMax;
+        private volatile long longWindowMillis;
+
+        public DualWindowRegistrationLimiter(boolean enabled, int shortMax, long shortWindowMillis,
+                                             int longMax, long longWindowMillis) {
+            reconfigure(enabled, shortMax, shortWindowMillis, longMax, longWindowMillis);
+        }
+
+        public void reconfigure(boolean enabled, int shortMax, long shortWindowMillis,
+                                int longMax, long longWindowMillis) {
+            this.enabled = enabled;
+            this.shortMax = Math.max(1, shortMax);
+            this.shortWindowMillis = Math.max(1000L, shortWindowMillis);
+            this.longMax = Math.max(this.shortMax, longMax);
+            this.longWindowMillis = Math.max(this.shortWindowMillis, longWindowMillis);
+        }
+
+        /**
+         * Attempts to reserve a registration slot for {@code key} at {@code now}.
+         *
+         * @return {@code 0} if allowed (and recorded), or positive milliseconds to wait until allowed.
+         */
+        public long tryAcquireWaitMillis(String key, long now) {
+            if (!enabled || key == null || key.isEmpty()) return 0L;
+            int sMax = this.shortMax;
+            long sWin = this.shortWindowMillis;
+            int lMax = this.longMax;
+            long lWin = this.longWindowMillis;
+            long maxWin = Math.max(sWin, lWin);
+
+            Deque<Long> d = hits.computeIfAbsent(key, k -> new ArrayDeque<>());
+            synchronized (d) {
+                while (!d.isEmpty() && now - d.peekFirst() >= maxWin) {
+                    d.pollFirst();
+                }
+                int shortCount = 0;
+                long oldestShort = Long.MAX_VALUE;
+                int longCount = 0;
+                long oldestLong = Long.MAX_VALUE;
+                for (long ts : d) {
+                    long age = now - ts;
+                    if (age < sWin) {
+                        shortCount++;
+                        if (ts < oldestShort) oldestShort = ts;
+                    }
+                    if (age < lWin) {
+                        longCount++;
+                        if (ts < oldestLong) oldestLong = ts;
+                    }
+                }
+                long shortWait = shortCount >= sMax ? Math.max(1L, (oldestShort + sWin) - now) : 0L;
+                long longWait = longCount >= lMax ? Math.max(1L, (oldestLong + lWin) - now) : 0L;
+                long wait = Math.max(shortWait, longWait);
+                if (wait > 0L) return wait;
+                d.addLast(now);
+                return 0L;
+            }
+        }
+
+        /** Removes a previously reserved timestamp if the registration did not commit. */
+        public void rollback(String key, long timestamp) {
+            if (key == null || key.isEmpty()) return;
+            Deque<Long> d = hits.get(key);
+            if (d == null) return;
+            synchronized (d) {
+                d.removeLastOccurrence(timestamp);
+                if (d.isEmpty()) hits.remove(key, d);
+            }
+        }
+
+        public void reset(String key) {
+            if (key != null) hits.remove(key);
+        }
+
+        public void clearAll() {
+            hits.clear();
+        }
+
+        public int trackedKeys() {
+            return hits.size();
+        }
+
+        public void cleanup(long now) {
+            long maxWin = Math.max(this.shortWindowMillis, this.longWindowMillis);
+            Iterator<Map.Entry<String, Deque<Long>>> it = hits.entrySet().iterator();
+            while (it.hasNext()) {
+                Deque<Long> d = it.next().getValue();
+                synchronized (d) {
+                    while (!d.isEmpty() && now - d.peekFirst() >= maxWin) {
+                        d.pollFirst();
+                    }
+                    if (d.isEmpty()) it.remove();
+                }
+            }
+        }
+    }
+
     private RateLimiters() {}
 }

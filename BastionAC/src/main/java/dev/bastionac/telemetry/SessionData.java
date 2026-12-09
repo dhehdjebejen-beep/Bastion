@@ -181,6 +181,8 @@ public final class SessionData {
     public final List<String> notes = new ArrayList<>();
     public final Prim.Longs vehicleT = new Prim.Longs();
     public final Prim.Ints vehicleMounted = new Prim.Ints();
+    public final Prim.Longs fireworkT = new Prim.Longs();
+    public final Prim.Ints fireworkLife = new Prim.Ints();
 
     /** First and last timestamp seen in the window. */
     public long firstT = Long.MAX_VALUE, lastT = Long.MIN_VALUE;

@@ -176,6 +176,7 @@ public final class BastionAC implements DedicatedServerModInitializer {
                                          String signals, String grade, String score) {
         dev.bastionac.core.NetworkRegistry.noteLinkedAccount(
                 name, uuid, withName, withUuid, signals, grade, score);
+        dev.bastionac.core.AntiEvasion.onLinkDetected(name, uuid, withName, withUuid, grade, score);
     }
 
     /**
@@ -206,7 +207,11 @@ public final class BastionAC implements DedicatedServerModInitializer {
         // any. Combined with the ground check now staying live (limit widened by
         // the budget), a trickle of micro-knockback can no longer buy a free
         // exemption window.
-        int graceTicks = 5 + Math.min(11, (int) Math.ceil(horiz * 6.0));
+        int pingTicks = player.networkHandler != null
+                ? Math.min(40, Math.max(0, (player.networkHandler.getLatency() + 49) / 50))
+                : 0;
+        double lift = Math.max(0.0, velocity.y);
+        int graceTicks = 5 + Math.min(18, (int) Math.ceil((horiz + lift) * 6.0)) + pingTicks;
         d.velocityGraceUntil = Math.max(d.velocityGraceUntil, tick + graceTicks);
         if (velocity.y > 0.05) d.upwardImpulseTick = tick;
 
@@ -289,7 +294,8 @@ public final class BastionAC implements DedicatedServerModInitializer {
         if (cfg.general.logViolationsToConsole) {
             LOGGER.info("[VL] {} {} -> {} ({})", d.name, type.key, String.format("%.1f", vl), details);
         }
-        dev.bastionac.core.AcJournal.write("flag", d.name, player.getUuidAsString(), type.key, vl, details, null);
+        java.util.Map<String, String> evidence = ShadowTelemetry.evidence(player, d);
+        dev.bastionac.core.AcJournal.write("flag", d.name, player.getUuidAsString(), type.key, vl, details, evidence);
         dev.bastionac.telemetry.Telemetry.flag(player, type.key, vl, details);
         // EDR chain feed: a borderline flag below the alert threshold is a
         // probe; reaching the alert threshold is an exploit event. Individually
@@ -315,7 +321,7 @@ public final class BastionAC implements DedicatedServerModInitializer {
         if (srv != null && vl >= alertVl
                 && d.vl.tryAlert(type, System.currentTimeMillis(), cfg.general.alertCooldownSeconds * 1000L)) {
             Alerts.send(srv, player, type, vl, details);
-            HistoryManager.recordAlert(player, type, vl, details, ShadowTelemetry.evidence(player, d));
+            HistoryManager.recordAlert(player, type, vl, details, evidence);
             // An alert opens (or feeds) an Argus case: the analyzer reads the whole session around it.
             dev.bastionac.argus.Argus.signal(player, dev.bastionac.argus.Signal.Kind.ALERT,
                     type.key + " VL " + String.format(java.util.Locale.ROOT, "%.1f", vl) + ": " + details);
@@ -327,6 +333,8 @@ public final class BastionAC implements DedicatedServerModInitializer {
                 d.punished = true; // banned — stop piling on this tick
                 return true;
             }
+        } else if (check.weight * Math.max(0.0, weightMultiplier) > 0) {
+            HistoryManager.recordFlag(player, type, vl, details, evidence);
         }
 
         if (mayMitigate && cfg.general.kickEnabled && check.kickVl > 0 && vl >= check.kickVl && srv != null) {
@@ -362,6 +370,8 @@ public final class BastionAC implements DedicatedServerModInitializer {
         LOGGER.warn("[KICK] {} kicked by check {}", name, type.key);
         dev.bastionac.telemetry.Telemetry.acAction(player.getUuid(), dev.bastionac.telemetry.TelemetryFormat.ACT_KICK,
                 Lang.t("кик по проверке ") + type.key);
+        dev.bastionac.argus.Argus.signal(player.getUuid(), name,
+                dev.bastionac.argus.Signal.Kind.AC_KICK, type.key);
         HistoryManager.recordPunishment(HistoryManager.Kind.KICK, player.getUuid(), name, type.key, 0, Lang.t("авто-кик по VL"));
         if (m.announceKickToEveryone) {
             srv.getPlayerManager().broadcast(
@@ -375,7 +385,8 @@ public final class BastionAC implements DedicatedServerModInitializer {
     public static void applyChainPolicy() {
         ACConfig.Punishment p = config.punishment;
         dev.bastionac.core.AttackChainDetector.configure(p.chainWindowMinutes, p.chainWatchDistinctChecks,
-                p.chainBanDistinctChecks, p.banExcludedChecks);
+                p.chainBanDistinctChecks, p.chainProbeBurstWindowSeconds, p.chainProbeBurstDistinctChecks,
+                p.banExcludedChecks);
     }
 
     public static void reloadConfig(Consumer<String> feedback) {
@@ -536,7 +547,9 @@ public final class BastionAC implements DedicatedServerModInitializer {
         ServerPlayConnectionEvents.JOIN.register((handler, sender, srv) -> dev.bastionac.core.Guard.run("join", () -> {
             ServerPlayerEntity player = handler.player;
             PlayerData d = new PlayerData(player.getUuid(), player.getGameProfile().name());
-            d.joinGraceUntil = tick + config.general.joinGraceTicks;
+            d.joinGraceUntil = tick + Math.max(200, config.general.joinGraceTicks);
+            d.authFrozen = isAuthFrozen(player);
+            if (d.authFrozen) d.timer.requestReset();
             d.lastWorld = player.getEntityWorld();
             d.clientProtocol = dev.bastionac.core.ClientVersion.protocolOf(player.getUuid());
             d.clientVersionLabel = dev.bastionac.core.ClientVersion.versionLabel(d.clientProtocol);
@@ -554,7 +567,10 @@ public final class BastionAC implements DedicatedServerModInitializer {
             dev.bastionac.core.NetworkRegistry.noteJoin(player);
             // Staff signal (never an action): the joiner's subnet matches a
             // recent ban's subnet. Checked after the join completes.
-            srv.execute(() -> dev.bastionac.core.NetworkRegistry.checkJoinOnBannedIp(player));
+            srv.execute(() -> {
+                dev.bastionac.core.NetworkRegistry.checkJoinOnBannedIp(player);
+                dev.bastionac.core.AntiEvasion.onJoin(player);
+            });
         }));
 
         ServerPlayConnectionEvents.DISCONNECT.register((handler, srv) -> dev.bastionac.core.Guard.run("disconnect", () -> {
@@ -595,6 +611,7 @@ public final class BastionAC implements DedicatedServerModInitializer {
             d.respawnGraceUntil = tick + config.general.joinGraceTicks;
             d.lastWorld = newPlayer.getEntityWorld();
             d.teleportPending = false;
+            dev.bastionac.core.FreezeManager.clearSetbackFreeze(newPlayer, d);
             if (d.tickEndKind == 2) d.timer.requestReset();
             dev.bastionac.telemetry.Telemetry.life(newPlayer, dev.bastionac.telemetry.TelemetryFormat.LIFE_RESPAWN);
             d.clearMining(); // a break armed before dying can never be closed
@@ -618,6 +635,7 @@ public final class BastionAC implements DedicatedServerModInitializer {
             String ns = destination.getRegistryKey().getValue().getNamespace();
             d.respawnGraceUntil = tick + (ns.equals("hideseek") || ns.equals("hungergames") || ns.equals("ksk") ? 600 : 100);
             d.lastWorld = destination;
+            dev.bastionac.core.FreezeManager.clearSetbackFreeze(player, d);
             boolean awaitsConfirm = player.networkHandler != null
                     && ((dev.bastionac.mixin.PlayNetworkHandlerAccessor) player.networkHandler)
                             .bastionac$requestedTeleportPos() != null;
@@ -680,7 +698,18 @@ public final class BastionAC implements DedicatedServerModInitializer {
             // AutoTotem is judged by how soon after one the off hand refills.
             for (ServerPlayerEntity p : srv.getPlayerManager().getPlayerList()) {
                 PlayerData pd = DATA.get(p.getUuid());
-                if (pd != null) dev.bastionac.checks.ClientChecks.tickTotem(p, pd);
+                if (pd == null) continue;
+                boolean frozen = isAuthFrozen(p);
+                if (frozen) {
+                    pd.authFrozen = true;
+                    pd.timer.requestReset();
+                } else if (pd.authFrozen) {
+                    pd.authFrozen = false;
+                    pd.joinGraceUntil = Math.max(pd.joinGraceUntil, tick + Math.max(200, config.general.joinGraceTicks));
+                    pd.timer.requestReset();
+                    pd.timerBuffer = 0;
+                }
+                dev.bastionac.checks.ClientChecks.tickTotem(p, pd);
             }
 
             // Brand/channel consistency: one verdict per session, a few
@@ -695,9 +724,11 @@ public final class BastionAC implements DedicatedServerModInitializer {
                     dev.bastionac.checks.ClientChecks.checkBrand(p, pd);
                     if (pd.brandChecked) {
                         dev.bastionac.telemetry.Telemetry.clientInfo(p, pd.brand);
+                        int pingMs = dev.bastionac.telemetry.Telemetry.measuredPing(p);
+                        if (pingMs == 0) dev.bastionac.telemetry.Telemetry.probePing(p);
                         LOGGER.info("[BAC] Клиент {}: версия {}, бренд «{}», пинг {} мс",
                                 p.getGameProfile().name(), pd.clientVersionLabel,
-                                pd.brand != null ? pd.brand : "?", p.networkHandler.getLatency());
+                                pd.brand != null ? pd.brand : "?", pingMs);
                     }
                 }
             }

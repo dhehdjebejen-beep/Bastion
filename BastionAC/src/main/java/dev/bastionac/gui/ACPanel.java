@@ -22,6 +22,10 @@ public final class ACPanel {
                 Lang.t("&7Алертов в истории: &f") + HistoryManager.recentAlerts(99999).size(),
                 Lang.t("&7Наказаний в истории: &f") + HistoryManager.recentPunishments(99999).size()), () -> {});
 
+        gui.button(9, GuiItems.item(Items.KNOWLEDGE_BOOK, Lang.t("&6📂 Все досье / Офлайн"),
+                Lang.t("&7Все игроки из истории и поиск по нику"),
+                Lang.t("&7без использования консоли"), Lang.t("&8➜ открыть")), () -> ACPlayerMenu.openOffline(admin, 0));
+
         gui.button(10, GuiItems.item(Items.PLAYER_HEAD, Lang.t("&aОнлайн-игроки"),
                 Lang.t("&7VL, история и модерация"), Lang.t("&8➜ открыть")), () -> ACPlayerMenu.openOnline(admin));
 
@@ -75,6 +79,10 @@ public final class ACPanel {
         gui.set(16, GuiItems.item(myAlerts ? Items.LIME_DYE : Items.GRAY_DYE,
                         Lang.t("&fМои алерты: ") + (myAlerts ? Lang.t("&aВКЛ") : Lang.t("&cВЫКЛ")), Lang.t("&8➜ клик — переключить")),
                 (p, t) -> { Alerts.toggle(p); open(p); });
+
+        gui.button(17, GuiItems.item(Items.NAME_TAG, Lang.t("&b🔍 Поиск игрока по нику"),
+                Lang.t("&7Открыть карточку или офлайн-досье"),
+                Lang.t("&8➜ ввести ник")), () -> ACPlayerMenu.promptSearch(admin, () -> open(admin)));
 
         gui.button(18, GuiItems.item(Items.SUNFLOWER, Lang.t("&aПерезагрузить конфиг из файла"),
                 "&8/bac reload"), () -> BastionAC.reloadConfig(m -> admin.sendMessage(TextFmt.literal(m), false)));

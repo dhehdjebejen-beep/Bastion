@@ -15,10 +15,14 @@ public record Signal(long at, UUID uuid, String name, Kind kind, String detail) 
     public enum Kind {
         /** A check reached its staff-alert threshold. */
         ALERT(Lang.k("алерт проверки"), 0.25),
+        /** Multiple distinct sub-alert PROBE checks tripped inside a short burst window. */
+        PROBE_BURST(Lang.k("серия проб EDR"), 0.20),
         /** EDR: two different checks at alert level — the chain is watching. */
         CHAIN_WATCH(Lang.k("цепочка EDR: наблюдение"), 0.7),
         /** EDR: the chain burned (and banned through the normal ladder). */
         CHAIN_BURNED(Lang.k("цепочка EDR: сгорела"), 1.5),
+        /** A real-time check reached kick threshold and disconnected the player. */
+        AC_KICK(Lang.k("авто-кик проверки"), 1.6),
         /** An X-ray probe (hidden ore, ratio, purity drop). */
         XRAY_PROBE(Lang.k("проба X-ray"), 0.15),
         /** The server kept refusing the player's moves (Phase/NoClip or a stuck client). */
@@ -44,8 +48,8 @@ public record Signal(long at, UUID uuid, String name, Kind kind, String detail) 
 
         /** Raised by the checks themselves: what proactive mode reads within seconds. */
         public boolean fromChecks() {
-            return this == ALERT || this == CHAIN_WATCH || this == CHAIN_BURNED
-                    || this == XRAY_PROBE || this == CORRECTION_LOOP;
+            return this == ALERT || this == PROBE_BURST || this == CHAIN_WATCH || this == CHAIN_BURNED
+                    || this == AC_KICK || this == XRAY_PROBE || this == CORRECTION_LOOP;
         }
     }
 }

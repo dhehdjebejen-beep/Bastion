@@ -1,14 +1,20 @@
 package dev.bastionclaims.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.bastionclaims.core.ProtectionService;
 import net.minecraft.block.BlockState;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.mob.EndermanEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Mobs that change blocks without exploding. Each of them consults the
@@ -20,25 +26,44 @@ public final class MobGriefMixins {
 
     private MobGriefMixins() {}
 
-    /** An enderman lifting a block out of a claim. */
+    /** An enderman lifting a block out of a claim (blocks removal and prevents carried-block dupe). */
     @Mixin(targets = "net.minecraft.entity.mob.EndermanEntity$PickUpBlockGoal")
     public abstract static class EndermanPickUp {
-        @Redirect(method = "tick", at = @At(value = "INVOKE",
+        @Unique
+        private boolean bastionclaims$pickupBlocked;
+
+        @WrapOperation(method = "tick", at = @At(value = "INVOKE",
                 target = "Lnet/minecraft/world/World;removeBlock(Lnet/minecraft/util/math/BlockPos;Z)Z"))
-        private boolean bastionclaims$guard(World world, BlockPos pos, boolean move) {
-            if (ProtectionService.mobGriefBlockedAt(world, pos)) return false;
-            return world.removeBlock(pos, move);
+        private boolean bastionclaims$guardRemove(World world, BlockPos pos, boolean move, Operation<Boolean> original) {
+            if (ProtectionService.endermanGriefBlockedAt(world, pos)) {
+                bastionclaims$pickupBlocked = true;
+                return false;
+            }
+            bastionclaims$pickupBlocked = false;
+            return original.call(world, pos, move);
+        }
+
+        @WrapOperation(method = "tick", at = @At(value = "INVOKE",
+                target = "Lnet/minecraft/entity/mob/EndermanEntity;setCarriedBlock(Lnet/minecraft/block/BlockState;)V"))
+        private void bastionclaims$guardCarry(EndermanEntity enderman, BlockState state, Operation<Void> original) {
+            if (bastionclaims$pickupBlocked) {
+                bastionclaims$pickupBlocked = false;
+                return;
+            }
+            original.call(enderman, state);
         }
     }
 
     /** An enderman dropping its block into a claim. */
     @Mixin(targets = "net.minecraft.entity.mob.EndermanEntity$PlaceBlockGoal")
     public abstract static class EndermanPlace {
-        @Redirect(method = "tick", at = @At(value = "INVOKE",
-                target = "Lnet/minecraft/world/World;setBlockState(Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/block/BlockState;I)Z"))
-        private boolean bastionclaims$guard(World world, BlockPos pos, BlockState state, int flags) {
-            if (ProtectionService.mobGriefBlockedAt(world, pos)) return false;
-            return world.setBlockState(pos, state, flags);
+        @Inject(method = "canPlaceOn", at = @At("HEAD"), cancellable = true)
+        private void bastionclaims$guardPlace(World world, BlockPos posAbove, BlockState carriedState,
+                                              BlockState stateAbove, BlockState state, BlockPos pos,
+                                              CallbackInfoReturnable<Boolean> cir) {
+            if (ProtectionService.endermanGriefBlockedAt(world, posAbove)) {
+                cir.setReturnValue(false);
+            }
         }
     }
 

@@ -91,4 +91,17 @@ class XrayTrackerTest {
             assertFalse(XrayTracker.labelOf(k).equals(k), k + " must read as Russian for staff");
         }
     }
+
+    @Test
+    void openMountainVeinsAboveSeaLevelDoNotFeedRatioOrDropWhileUndergroundAndBuriedDo() {
+        // Open iron/gold/emerald veins on high custom-gen slopes (Y >= 64, exposed to air)
+        assertFalse(XrayTracker.countsForRatioAndDrop(false, 92, true));
+        assertFalse(XrayTracker.countsForRatioAndDrop(false, 210, true));
+        // Buried ore even at Y >= 64 still counts
+        assertTrue(XrayTracker.countsForRatioAndDrop(false, 92, false));
+        // Underground mining (Y < 64) still counts unless coal/copper
+        assertTrue(XrayTracker.countsForRatioAndDrop(false, 32, true));
+        assertTrue(XrayTracker.countsForRatioAndDrop(false, -20, false));
+        assertFalse(XrayTracker.countsForRatioAndDrop(true, 32, true));
+    }
 }

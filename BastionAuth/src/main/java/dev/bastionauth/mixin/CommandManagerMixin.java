@@ -52,8 +52,11 @@ public abstract class CommandManagerMixin {
         ServerCommandSource source = parseResults.getContext().getSource();
         if (!(source.getEntity() instanceof ServerPlayerEntity player)) return;
         if (!m.isBlocked(player)) return;
+        String root = command.startsWith("/") ? command.substring(1) : command;
+        int sp = root.indexOf(' ');
+        root = (sp >= 0 ? root.substring(0, sp) : root).toLowerCase(java.util.Locale.ROOT);
         if (!m.isCommandWhitelisted(command)) {
-            m.warnCommandBlocked(player);
+            m.warnSyntaxOrBlocked(player, root);
             ci.cancel();
             return;
         }
@@ -63,16 +66,13 @@ public abstract class CommandManagerMixin {
         // "Unknown or incomplete command" line in latest.log. Cancel before that
         // happens; the player simply retries with correct syntax.
         if (parseResults.getContext().getCommand() == null || parseResults.getReader().canRead()) {
-            // A mistyped agreement command deserves the exact syntax, not the
-            // generic "log in first" — that is the line that sends a player
-            // in circles between /login and /agreement.
-            String root = command.startsWith("/") ? command.substring(1) : command;
-            int sp = root.indexOf(' ');
-            root = (sp >= 0 ? root.substring(0, sp) : root).toLowerCase(java.util.Locale.ROOT);
+            // A mistyped agreement or register command deserves the exact syntax,
+            // not the generic "log in first" — that sent newcomers in circles
+            // between /reg and /login.
             if (root.equals("agreement") || root.equals("соглашение")) {
                 dev.bastionauth.core.ChatGate.say(player, m.text("agreement.syntax"), false);
             } else {
-                m.warnCommandBlocked(player);
+                m.warnSyntaxOrBlocked(player, root);
             }
             ci.cancel();
         }

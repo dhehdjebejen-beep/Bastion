@@ -208,6 +208,15 @@ public final class Database implements AutoCloseable {
                       expires_at INTEGER NOT NULL DEFAULT 0,
                       lifted_at INTEGER NOT NULL DEFAULT 0
                     )""");
+            st.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS bot_signatures (
+                      kind TEXT NOT NULL,
+                      sig TEXT NOT NULL,
+                      reason TEXT,
+                      added_at INTEGER NOT NULL,
+                      added_by TEXT,
+                      PRIMARY KEY (kind, sig)
+                    )""");
         }
     }
 
@@ -895,6 +904,129 @@ public final class Database implements AutoCloseable {
         }
     }
 
+    /**
+     * Archives and removes one pair from {@code account_links} regardless of its verdict
+     * (including {@code TRUSTED} and {@code ALT}). If the same client rejoins later, the pair
+     * may be detected again.
+     */
+    public synchronized boolean deleteLink(String uuidA, String uuidB, String reason, long now) {
+        String key = pairKey(uuidA, uuidB);
+        boolean auto = true;
+        try {
+            auto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            int moved;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO account_links_archive(pair_key, " + LINK_COLUMNS + ", archived_at, archived_reason) "
+                            + "SELECT pair_key, " + LINK_COLUMNS + ", ?, ? FROM account_links WHERE pair_key = ?")) {
+                ps.setLong(1, now);
+                ps.setString(2, reason);
+                ps.setString(3, key);
+                moved = ps.executeUpdate();
+            }
+            if (moved > 0) {
+                try (PreparedStatement ps = conn.prepareStatement("DELETE FROM account_links WHERE pair_key = ?")) {
+                    ps.setString(1, key);
+                    ps.executeUpdate();
+                }
+            }
+            conn.commit();
+            return moved > 0;
+        } catch (SQLException e) {
+            try {
+                conn.rollback();
+            } catch (SQLException ignored) {
+            }
+            return false;
+        } finally {
+            try {
+                conn.setAutoCommit(auto);
+            } catch (SQLException ignored) {
+            }
+        }
+    }
+
+    /** Archives and removes every link involving {@code uuid}. Returns rows removed. */
+    public synchronized int deleteAllLinksOf(String uuid, String reason, long now) {
+        if (uuid == null || uuid.isBlank()) return 0;
+        boolean auto = true;
+        try {
+            auto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            int moved;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO account_links_archive(pair_key, " + LINK_COLUMNS + ", archived_at, archived_reason) "
+                            + "SELECT pair_key, " + LINK_COLUMNS + ", ?, ? FROM account_links "
+                            + "WHERE uuid_a = ? OR uuid_b = ?")) {
+                ps.setLong(1, now);
+                ps.setString(2, reason);
+                ps.setString(3, uuid);
+                ps.setString(4, uuid);
+                moved = ps.executeUpdate();
+            }
+            if (moved > 0) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE FROM account_links WHERE uuid_a = ? OR uuid_b = ?")) {
+                    ps.setString(1, uuid);
+                    ps.setString(2, uuid);
+                    ps.executeUpdate();
+                }
+            }
+            conn.commit();
+            return moved;
+        } catch (SQLException e) {
+            try {
+                conn.rollback();
+            } catch (SQLException ignored) {
+            }
+            return 0;
+        } finally {
+            try {
+                conn.setAutoCommit(auto);
+            } catch (SQLException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Archives all links of {@code uuid} and wipes its stored device/IP/password-fp footprints so
+     * daily {@link dev.bastionauth.core.LinkRescan} does not re-link a banned or retired alt.
+     */
+    public synchronized int purgeAccountFootprints(String uuid, String reason, long now) {
+        int removed = deleteAllLinksOf(uuid, reason, now);
+        if (uuid == null || uuid.isBlank()) return removed;
+        for (String sql : new String[]{
+                "DELETE FROM device_fingerprints WHERE uuid = ?",
+                "DELETE FROM ip_history WHERE uuid = ?",
+                "DELETE FROM sessions WHERE uuid = ?",
+                "UPDATE users SET pw_fp = NULL, reg_ip_hmac = NULL, last_ip_hmac = NULL WHERE uuid = ?"
+        }) {
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, uuid);
+                ps.executeUpdate();
+            } catch (SQLException ignored) {
+            }
+        }
+        return removed;
+    }
+
+    /** Finds a UUID by username directly in {@code account_links} (handles unregistered ghost entries). */
+    public synchronized String findUuidInLinksByName(String username) {
+        if (username == null || username.isBlank()) return null;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT CASE WHEN lower(name_a) = lower(?) THEN uuid_a ELSE uuid_b END "
+                        + "FROM account_links WHERE lower(name_a) = lower(?) OR lower(name_b) = lower(?) LIMIT 1")) {
+            ps.setString(1, username);
+            ps.setString(2, username);
+            ps.setString(3, username);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        } catch (SQLException e) {
+            return null;
+        }
+    }
+
     /** All accounts sharing the given password fingerprint (twin signal). */
     public synchronized java.util.List<LinkRow> rowsWithPwFp(String pwFp, String excludeUuid) {
         java.util.List<LinkRow> out = new java.util.ArrayList<>();
@@ -1396,6 +1528,60 @@ public final class Database implements AutoCloseable {
                 rs.getString("last_ip_masked"),
                 rs.getInt("failed_attempts"),
                 rs.getLong("locked_until"));
+    }
+
+    public synchronized void addBotSignature(String kind, String sig, String reason, String by, long now) {
+        if (kind == null || sig == null || sig.isBlank()) return;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "INSERT OR REPLACE INTO bot_signatures (kind, sig, reason, added_at, added_by) VALUES (?, ?, ?, ?, ?)")) {
+            ps.setString(1, kind);
+            ps.setString(2, sig);
+            ps.setString(3, reason);
+            ps.setLong(4, now);
+            ps.setString(5, by);
+            ps.executeUpdate();
+        } catch (SQLException ignored) {
+        }
+    }
+
+    public synchronized boolean hasBotSignature(String kind, String sig) {
+        if (kind == null || sig == null || sig.isBlank()) return false;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT 1 FROM bot_signatures WHERE kind = ? AND sig = ? LIMIT 1")) {
+            ps.setString(1, kind);
+            ps.setString(2, sig);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException ignored) {
+            return false;
+        }
+    }
+
+    public synchronized Map<String, java.util.Set<String>> loadBotSignatures() {
+        Map<String, java.util.Set<String>> out = new java.util.HashMap<>();
+        try (PreparedStatement ps = conn.prepareStatement("SELECT kind, sig FROM bot_signatures");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                out.computeIfAbsent(rs.getString(1), k -> java.util.concurrent.ConcurrentHashMap.newKeySet()).add(rs.getString(2));
+            }
+        } catch (SQLException ignored) {
+        }
+        return out;
+    }
+
+    public synchronized java.util.List<String> deviceHashesOf(String uuid) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (uuid == null || uuid.isBlank()) return out;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT DISTINCT device_hash FROM device_fingerprints WHERE uuid = ? AND device_hash IS NOT NULL")) {
+            ps.setString(1, uuid);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(rs.getString(1));
+            }
+        } catch (SQLException ignored) {
+        }
+        return out;
     }
 
     @Override

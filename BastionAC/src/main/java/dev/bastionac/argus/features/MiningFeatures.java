@@ -47,7 +47,7 @@ public final class MiningFeatures {
         if (cls == null) return;
         Map<Long, Long> dugAt = new HashMap<>();
         Map<Long, Integer> dugCat = new HashMap<>();
-        int stoneDug = 0, deepStoneDug = 0;
+        int stoneDug = 0, undergroundStoneDug = 0, deepStoneDug = 0;
         for (int i = 0; i < s.brokenT.n; i++) {
             if (s.brokenWorld.a[i] != 0) continue;   // ore statistics are about the overworld
             long pos = s.brokenPos.a[i];
@@ -56,10 +56,12 @@ public final class MiningFeatures {
             dugCat.putIfAbsent(pos, cat);
             if (cat == CTX_STONE) {
                 stoneDug++;
-                if (unpackY(pos) < 16) deepStoneDug++;
+                int y = unpackY(pos);
+                if (y < 64) undergroundStoneDug++;
+                if (y < 16) deepStoneDug++;
             }
         }
-        discoveries(s, out, dugAt, dugCat, stoneDug, deepStoneDug);
+        discoveries(s, out, dugAt, dugCat, undergroundStoneDug, deepStoneDug);
         if (sample != null) revealed(s, out, dugAt, dugCat, sample);
     }
 
@@ -151,6 +153,7 @@ public final class MiningFeatures {
         for (SessionData.OreContext oc : s.oreContexts) {
             if (!seen.add(oc.pos())) continue;
             int ox = unpackX(oc.pos()), oy = unpackY(oc.pos()), oz = unpackZ(oc.pos());
+            if (oy >= 64) continue;   // open surface/mountain veins are not underground X-ray
             boolean natural = false, byStone = false, any = false;
             for (int[] f : FACES) {
                 int c = oc.at(f[0], f[1], f[2]);

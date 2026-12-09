@@ -127,15 +127,11 @@ public final class StateMask {
                     dev.bastionauth.mixin.PlayerEntityAccessor.bastionauth$absorption(), 0.0F))));
             send(player, new ExperienceBarUpdateS2CPacket(0.0F, 0, 0));
             // A spectator (SpectatorGate) hovers in place: flying, at zero speed.
-            boolean spectator = SpectatorGate.active(player);
+            GameMode mode = SpectatorGate.maskedMode(player);
             send(player, new GameStateChangeS2CPacket(GameStateChangeS2CPacket.GAME_MODE_CHANGED,
-                    (spectator ? GameMode.SPECTATOR : GameMode.SURVIVAL).getIndex()));
+                    mode.getIndex()));
             PlayerAbilities plain = new PlayerAbilities();
-            if (spectator) {
-                plain.allowFlying = true;
-                plain.flying = true;
-                plain.invulnerable = true;
-            }
+            mode.setAbilities(plain);
             plain.setFlySpeed(0.0F);
             send(player, new PlayerAbilitiesS2CPacket(plain));
             // 22: reduced debug info — F3 shows no coordinates.

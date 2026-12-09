@@ -72,7 +72,7 @@ public final class MovementFeatures {
         double[] x, y, z;
         boolean[] ground, hcoll, valid;
         int[] env, input, groundBlock;
-        float[] speed, yaw;
+        float[] speed, yaw, pitch;
         long[] t;
 
         Ticks(int cap) {
@@ -87,6 +87,7 @@ public final class MovementFeatures {
             groundBlock = new int[cap];
             speed = new float[cap];
             yaw = new float[cap];
+            pitch = new float[cap];
             t = new long[cap];
         }
     }
@@ -97,6 +98,7 @@ public final class MovementFeatures {
         boolean[] bad = excluded(s);
         boolean tickMode = s.tickEndT.n > 20 && (s.protocol < 0 || s.protocol >= 768);
         Ticks tk = tickMode ? byClientTick(s, bad) : byPacket(s, bad);
+        excludeElytraHopDesync(s, tk);
         judge(s, tk, out, blocks);
         MovementPredictionEngine.analyze(s, tk, out, blocks);
         // Water in a 1 Hz STATE must not mask the dry part of a wall ascent.
@@ -104,6 +106,76 @@ public final class MovementFeatures {
         boolean[] wallBad = excluded(s, false);
         wallClimbs(s, tickMode ? byClientTick(s, wallBad) : byPacket(s, wallBad), out);
         teleports(s, out);
+        groundSpoofs(s, tk, tickMode, bad, out);
+    }
+
+    /**
+     * 1.21.2+/26.2 clients wearing an elytra can run exact vanilla elytra physics
+     * while server-side {@code ENV_GLIDING}/{@code ST_GLIDING} flickers off after takeoff.
+     * Excludes contiguous airborne runs ({@code len >= 2}) whose moves match 1:1
+     * {@link dev.bastionac.checks.ElytraChecks#glideResidual} within {@code <= 0.004},
+     * along with the single-tick takeoff jump impulse and glide-end repeat transitions.
+     */
+    static void excludeElytraHopDesync(SessionData s, Ticks tk) {
+        boolean hasGlide = false;
+        for (int i = 0; i < s.states.size(); i++) {
+            if (s.states.get(i).has(ST_GLIDING)) {
+                hasGlide = true;
+                break;
+            }
+        }
+        if (!hasGlide) {
+            for (int i = 0; i < tk.n; i++) {
+                if ((tk.env[i] & ENV_GLIDING) != 0) {
+                    hasGlide = true;
+                    break;
+                }
+            }
+        }
+        if (!hasGlide || tk.n < 4) return;
+
+        boolean[] matched = new boolean[tk.n];
+        for (int i = 2; i < tk.n; i++) {
+            if (tk.ground[i] || !tk.valid[i]) continue;
+            double dx = tk.x[i] - tk.x[i - 1], dy = tk.y[i] - tk.y[i - 1], dz = tk.z[i] - tk.z[i - 1];
+            if (Math.hypot(dx, dz) <= 0.08) continue;
+            double vx = tk.x[i - 1] - tk.x[i - 2], vy = tk.y[i - 1] - tk.y[i - 2], vz = tk.z[i - 1] - tk.z[i - 2];
+            double res = dev.bastionac.checks.ElytraChecks.glideResidual(
+                    vx, vy, vz, dx, dy, dz, tk.yaw[i], tk.pitch[i], tk.yaw[i - 1], tk.pitch[i - 1], GRAVITY);
+            if (res <= 0.004) {
+                matched[i] = true;
+            }
+        }
+
+        int i = 2;
+        while (i < tk.n) {
+            if (!matched[i]) {
+                i++;
+                continue;
+            }
+            int start = i;
+            while (i + 1 < tk.n && matched[i + 1]) i++;
+            int end = i;
+            if (end - start + 1 >= 2) {
+                for (int k = start; k <= end; k++) {
+                    tk.valid[k] = false;
+                }
+                if (start - 1 >= 1) {
+                    double takeDy = tk.y[start - 1] - tk.y[start - 2];
+                    if (takeDy >= 0.30 && takeDy <= 0.43) {
+                        tk.valid[start - 1] = false;
+                    }
+                }
+                if (end + 1 < tk.n) {
+                    double endDy = tk.y[end] - tk.y[end - 1];
+                    double nextDy = tk.y[end + 1] - tk.y[end];
+                    if (Math.abs(nextDy - endDy) < 0.02) {
+                        tk.valid[end + 1] = false;
+                    }
+                }
+            }
+            i++;
+        }
     }
 
     /** One position packet carrying a player on foot farther sideways than this (× speed attribute / sprint) is a teleport. */
@@ -138,7 +210,8 @@ public final class MovementFeatures {
                 while (si + 1 < s.states.size() && s.states.get(si + 1).t <= t[i]) si++;
                 SessionData.State st = s.states.get(si);
                 if (st.gameMode == 1 || st.gameMode == 3 || st.has(ST_FLYING) || st.has(ST_VEHICLE)
-                        || st.has(ST_GLIDING) || st.has(ST_SLEEPING)) {
+                        || st.has(ST_GLIDING) || st.has(ST_SLEEPING)
+                        || st.has(ST_AUTH_FROZEN) || st.has(ST_STAFF_FROZEN)) {
                     skip[i] = true;
                 }
                 // Lying down moves the player onto the bed in one packet, between two 1 Hz states:
@@ -151,24 +224,64 @@ public final class MovementFeatures {
             // Elytra and riptide carry on for a while after the flag drops.
             if ((env & (ENV_GLIDING | ENV_RIPTIDE)) != 0) markRange(skip, t, n, t[i], t[i] + 1500);
         }
-        int count = 0;
+        // Vertical teleports additionally exempt slime/bed bounces, levitation, fluids, bubbles and slow falling.
+        boolean[] vertSkip = skip.clone();
+        for (int i = 0; i < n; i++) {
+            if ((s.moveEnv.a[i] & (ENV_SLIME | ENV_BED | ENV_LEVITATION | ENV_LIQUID | ENV_BUBBLE | ENV_SLOW_FALLING)) != 0) {
+                markRange(vertSkip, t, n, t[i], t[i] + 1500);
+            }
+        }
+        int count = 0, vertCount = 0;
         boolean have = false;
-        double px = 0, pz = 0;
+        double px = 0, py = 0, pz = 0;
+        long prevPosT = Long.MIN_VALUE;
+        int li = 0, siState = 0;
         for (int i = 0; i < n; i++) {
             if ((s.moveFlags.a[i] & MV_POS) == 0) continue;
-            double x = s.moveX.a[i], z = s.moveZ.a[i];
-            if (have && !skip[i]) {
-                double limit = TELEPORT_H * Math.max(1.0, s.moveSpeed.a[i] / 0.13);
-                if (Math.hypot(x - px, z - pz) > limit) {
-                    count++;
-                    out.moment("move.teleport", t[i]);
+            // Reset position anchor after death/respawn/world changes even if a slow load screen exceeds 5 s.
+            while (li < s.lifeT.n && s.lifeT.a[li] <= t[i]) {
+                int kind = s.lifeKind.n > li ? s.lifeKind.a[li] : 0;
+                if (have && s.lifeT.a[li] > prevPosT
+                        && (kind == LIFE_DEATH || kind == LIFE_RESPAWN || kind == LIFE_WORLD || kind == 0)) {
+                    have = false;
+                }
+                li++;
+            }
+            while (!s.states.isEmpty() && siState + 1 < s.states.size() && s.states.get(siState + 1).t <= t[i]) siState++;
+            double x = s.moveX.a[i], y = s.moveY.a[i], z = s.moveZ.a[i];
+            if (have) {
+                if (!skip[i]) {
+                    double limit = TELEPORT_H * Math.max(1.0, s.moveSpeed.a[i] / 0.13);
+                    if (Math.hypot(x - px, z - pz) > limit) {
+                        count++;
+                        out.moment("move.teleport", t[i]);
+                    }
+                }
+                if (!vertSkip[i]) {
+                    double gravity = !s.states.isEmpty() && s.states.get(siState).gravity > 0
+                            ? s.states.get(siState).gravity : GRAVITY;
+                    double jumpStr = !s.states.isEmpty() && s.states.get(siState).jumpStrength > 0
+                            ? s.states.get(siState).jumpStrength : 0.42;
+                    double maxDown = Math.max(6.0, 49.0 * gravity * 1.5);
+                    double maxUp = Math.max(2.0, jumpStr * 3.0 + 0.8);
+                    double dy = y - py;
+                    if (dy < -maxDown || dy > maxUp) {
+                        vertCount++;
+                        out.moment("move.vert_teleport", t[i]);
+                    }
                 }
             }
             px = x;
+            py = y;
             pz = z;
+            prevPosT = t[i];
             have = true;
         }
-        out.perHour("move.teleport", count, Math.max(1e-6, s.durationMs() / 3_600_000.0));
+        double hours = Math.max(1e-6, s.durationMs() / 3_600_000.0);
+        out.perHour("move.teleport", count, hours);
+        if (vertCount > 0 || hours >= 0.01) {
+            out.perHour("move.vert_teleport", vertCount, hours);
+        }
     }
 
     /** A delayed handshake excuses its exact destination once, regardless of a server pause. */
@@ -230,9 +343,10 @@ public final class MovementFeatures {
         markAround(bad, t, n, s.corrT, excludeWetState ? 100 : 0, 700);
         markAround(bad, t, n, s.lifeT, 200, 5000);
         markAround(bad, t, n, s.vehicleT, 200, 1500);
-        // Slime / bed bounces: the flight right after the contact.
+        // Slime / bed bounces & levitation tails: the residual flight / lag-flushed tail after contact/effect ends.
         for (int i = 0; i < n; i++) {
             if ((s.moveEnv.a[i] & (ENV_SLIME | ENV_BED)) != 0) markRange(bad, t, n, t[i], t[i] + 1200);
+            if ((s.moveEnv.a[i] & ENV_LEVITATION) != 0) markRange(bad, t, n, t[i], t[i] + 3000);
         }
         // Creative / spectator / flying / sleeping / riding per the 1 Hz state.
         int si = 0;
@@ -293,6 +407,7 @@ public final class MovementFeatures {
         int env = s.moveEnv.a[0], input = s.moveInput.a[0], gb = s.moveGround.a[0];
         float speed = s.moveSpeed.a[0];
         float yaw = firstYaw(s);
+        float pitch = firstPitch(s);
         int mi = 0;
         boolean lastBad = false;
         for (int k = 0; k < len; k++) {
@@ -313,7 +428,10 @@ public final class MovementFeatures {
                 input = s.moveInput.a[mi];
                 gb = s.moveGround.a[mi];
                 speed = s.moveSpeed.a[mi];
-                if ((f & MV_LOOK) != 0) yaw = s.moveYaw.a[mi];
+                if ((f & MV_LOOK) != 0) {
+                    yaw = s.moveYaw.a[mi];
+                    pitch = s.movePitch.a[mi];
+                }
                 tt = s.moveT.a[mi];
                 if (bad[mi]) tickBad[k] = true;
                 lastBad = bad[mi];
@@ -334,6 +452,7 @@ public final class MovementFeatures {
             tk.groundBlock[k] = gb;
             tk.speed[k] = speed;
             tk.yaw[k] = yaw;
+            tk.pitch[k] = pitch;
             tk.t[k] = tt;
             tk.valid[k] = posCount[k] <= 1 && !tickBad[k];
         }
@@ -351,10 +470,15 @@ public final class MovementFeatures {
         int k = 0;
         long prevT = Long.MIN_VALUE;
         float yaw = firstYaw(s);
+        float pitch = firstPitch(s);
         for (int i = 0; i < n; i++) {
-            if ((s.moveFlags.a[i] & MV_LOOK) != 0) yaw = s.moveYaw.a[i];
+            if ((s.moveFlags.a[i] & MV_LOOK) != 0) {
+                yaw = s.moveYaw.a[i];
+                pitch = s.movePitch.a[i];
+            }
             if ((s.moveFlags.a[i] & MV_POS) == 0) continue;
             tk.yaw[k] = yaw;
+            tk.pitch[k] = pitch;
             tk.x[k] = s.moveX.a[i];
             tk.y[k] = s.moveY.a[i];
             tk.z[k] = s.moveZ.a[i];
@@ -380,6 +504,7 @@ public final class MovementFeatures {
         long judged=0,hits=0;
         int run=0,start=0,si=0;
         double height=0;
+        BurstWindow burst=new BurstWindow(30,4,10);
         int mask=EXCLUDE_VERTICAL | ENV_GROUND_BELOW | ENV_FLOOR_FACE;
         for(int c=1;c<=tk.n;c++) {
             boolean eligible=false;
@@ -393,20 +518,26 @@ public final class MovementFeatures {
                 dy=tk.y[c]-tk.y[c-1];
                 if(eligible)judged++;
             }
-            if(eligible&&dy>.16&&dy<.43) {
+            if(eligible&&dy>.16&&dy<1.5) {
                 if(run==0)start=c;
                 run++;height+=dy;
             } else {
                 // A vanilla jump or a one-block shore/step cannot sustain this
-                // ascent for six ticks and gain more than 1.5 blocks without support.
-                if(run>=6&&height>1.5) {
+                // ascent without support, whether slow (6+ ticks) or fast (3+ ticks > 1.8m).
+                if((run>=6&&height>1.5)||(run>=3&&height>1.8)) {
                     hits+=run;
-                    for(int k=start;k<start+run;k++)out.moment("move.wall_climb",tk.t[k]);
+                    for(int k=start;k<start+run;k++) {
+                        out.moment("move.wall_climb",tk.t[k]);
+                        burst.record(true);
+                    }
+                } else {
+                    for(int k=0;k<run;k++) burst.record(false);
                 }
+                if(eligible) burst.record(false);
                 run=0;height=0;
             }
         }
-        out.rate("move.wall_climb",hits,judged);
+        out.rate("move.wall_climb",burst.effectiveHits(hits,judged),judged);
     }
 
     /** How far ahead the first sprinting step may be from the server's word that it sprints. */
@@ -433,6 +564,10 @@ public final class MovementFeatures {
         long jumps = 0, jumpNoKey = 0, noKeyJudged = 0, noKeyGain = 0, sprintJudged = 0, sprintNoFwd = 0;
         long dirJudged = 0, dirOff = 0;
         java.util.List<Long> airJumps = new java.util.ArrayList<>();
+        java.util.List<Long> highJumps = new java.util.ArrayList<>();
+        BurstWindow airGainBurst = new BurstWindow(120, 10, 40);
+        BurstWindow airTurnBurst = new BurstWindow(120, 10, 40);
+        BurstWindow riseBurst = new BurstWindow(120, 24, 60);
         int stateIndex=0;
 
         for (int c = 2; c < tk.n; c++) {
@@ -475,6 +610,16 @@ public final class MovementFeatures {
             double d2h = Math.hypot(d2x, d2z);
 
             boolean jumpTick = gb && !gc && isJumpVelocity(d2y);
+            boolean groundTakeoff = gb || ((tk.env[b] & (ENV_SUPPORT | ENV_GROUND_BELOW)) != 0 && Math.abs(d1y) < 1e-6);
+            if (groundTakeoff && !gc && d1y <= 0.15
+                    && ((tk.env[a] | tk.env[b] | tk.env[c]) & EXCLUDE_VERTICAL) == 0) {
+                double jumpStr = !s.states.isEmpty() && s.states.get(stateIndex).jumpStrength > 0
+                        ? s.states.get(stateIndex).jumpStrength : 0.42;
+                if (d2y > Math.max(0.65, jumpStr * 1.55) && d2y <= 2.5) {
+                    highJumps.add(tk.t[c]);
+                    out.moment("move.high_jump", tk.t[c]);
+                }
+            }
             double slipB = gb ? slip(blocks, tk.groundBlock[b]) : 1.0;
             // The speed attribute is the server's idea of the player's sprint. When the client
             // holds the sprint key but its START_SPRINTING has not reached the server (Via, a
@@ -499,7 +644,9 @@ public final class MovementFeatures {
             } else if (!gc || !gb) {
                 if (d2h > 0.01 || vh > 0.01) {
                     airJudged++;
-                    if (gain > TOL_GAIN) {
+                    boolean hit = gain > TOL_GAIN;
+                    airGainBurst.record(hit);
+                    if (hit) {
                         airGain++;
                         out.moment("move.air_gain", tk.t[c]);
                         dbg(tk, c, "air_gain", gain);
@@ -509,7 +656,9 @@ public final class MovementFeatures {
                 if (!gb && !gc && d2h > 0.08) {
                     turnJudged++;
                     double turn = Math.hypot(d2x - vx, d2z - vz) - accel;
-                    if (turn > TOL_TURN) {
+                    boolean hit = turn > TOL_TURN;
+                    airTurnBurst.record(hit);
+                    if (hit) {
                         airTurn++;
                         out.moment("move.air_turn", tk.t[c]);
                     }
@@ -528,7 +677,9 @@ public final class MovementFeatures {
                     double pred = zero((d1y - GRAVITY) * 0.98);
                     double r = d2y - pred;
                     vertJudged++;
-                    if (r > TOL_VERT) {
+                    boolean hit = r > TOL_VERT;
+                    riseBurst.record(hit);
+                    if (hit) {
                         rise++;
                         out.moment("move.rise", tk.t[c]);
                         dbg(tk, c, "rise", r);
@@ -560,9 +711,10 @@ public final class MovementFeatures {
                         out.moment("move.move_nokey", tk.t[c]);
                     }
                 }
-                if (gb && (in & IN_SPRINT) != 0) {
+                if (gb && (tk.env[c] & ENV_SPRINTING) != 0) {
                     sprintJudged++;
-                    if ((in & IN_FORWARD) == 0 && d2h > 0.2 && d2h > vh + TOL_GAIN) {
+                    double baseWalk = Math.max(0.1, tk.speed[c] / 1.3);
+                    if ((in & IN_FORWARD) == 0 && d2h > Math.max(0.24, baseWalk * 2.25) && d2h > vh + TOL_GAIN) {
                         sprintNoFwd++;
                         out.moment("move.sprint_noforward", tk.t[c]);
                     }
@@ -584,14 +736,17 @@ public final class MovementFeatures {
             }
         }
 
-        out.rate("move.air_gain", airGain, airJudged);
-        out.rate("move.air_turn", airTurn, turnJudged);
+        out.rate("move.air_gain", airGainBurst.effectiveHits(airGain, airJudged), airJudged);
+        out.rate("move.air_turn", airTurnBurst.effectiveHits(airTurn, turnJudged), turnJudged);
         out.rate("move.ground_gain", groundGain, groundJudged);
-        out.rate("move.rise", rise, vertJudged);
+        out.rate("move.rise", riseBurst.effectiveHits(rise, vertJudged), vertJudged);
         out.rate("move.fall_fast", fallFast, fallJudged);
+        double hours = Math.max(1e-6, s.durationMs() / 3_600_000.0);
         if (airJumps.size() >= 2) for (long t : airJumps) out.moment("move.air_jump", t);
-        out.perHour("move.air_jump", airJumps.size() >= 2 ? airJumps.size() : 0,
-                Math.max(1e-6, s.durationMs() / 3_600_000.0));
+        out.perHour("move.air_jump", airJumps.size() >= 2 ? airJumps.size() : 0, hours);
+        if (!highJumps.isEmpty() || hours >= 0.01) {
+            out.perHour("move.high_jump", highJumps.size(), hours);
+        }
         if (keys) {
             out.rate("move.jump_nokey", jumpNoKey, jumps);
             out.rate("move.move_nokey", noKeyGain, noKeyJudged);
@@ -624,6 +779,13 @@ public final class MovementFeatures {
         return 0f;
     }
 
+    private static float firstPitch(SessionData s) {
+        for (int i = 0; i < s.moveT.n; i++) {
+            if ((s.moveFlags.a[i] & MV_LOOK) != 0) return s.movePitch.a[i];
+        }
+        return 0f;
+    }
+
     /** A take-off of vanilla's jump velocity: 0.42, plus 0.1 per Jump Boost level. */
     static boolean isJumpVelocity(double dy) {
         for (int k = 0; k <= 5; k++) {
@@ -641,5 +803,212 @@ public final class MovementFeatures {
         if (raw < 0 || blocks == null) return 0.6;
         float s = blocks.slipperiness(raw);
         return s <= 0 ? 0.6 : s;
+    }
+
+    private static final int GS_EXCLUDE = EXCLUDE_VERTICAL | ENV_ENTITY_SUPPORT | ENV_CUSHION;
+    private static final int GS_FLOOR_BITS = ENV_SUPPORT | ENV_GROUND_BELOW | ENV_FLOOR_FACE;
+    private static final int GS_ANY_SUPPORT = ENV_SUPPORT | ENV_GROUND_BELOW | ENV_FLOOR_FACE | ENV_ENTITY_SUPPORT | ENV_CUSHION;
+
+    /**
+     * Sustained client {@code onGround} contradictions at low ping:
+     * 1) AntiHunger: {@code onGround=false} while resting flat on a verified solid floor.
+     * 2) Air GroundSpoof/NoFall: {@code onGround=true} while falling with zero support (only when env ground tracking exists).
+     */
+    static void groundSpoofs(SessionData s, Ticks tk, boolean tickMode, boolean[] bad, FeatureSet out) {
+        int m = s.moveT.n;
+        if (m < 10) return;
+        boolean hasEnvTracking = false;
+        for (int i = 0; i < m; i++) {
+            if ((s.moveEnv.a[i] & GS_FLOOR_BITS) != 0) {
+                hasEnvTracking = true;
+                break;
+            }
+        }
+        boolean hasChunkFlag = false;
+        for (SessionData.State st : s.states) {
+            if (st.has(ST_CHUNK_LOADED)) {
+                hasChunkFlag = true;
+                break;
+            }
+        }
+        GroundSpoofAcc acc = new GroundSpoofAcc(out, hasEnvTracking);
+        int si = 0, pi = 0, rawGlideIdx = 0;
+        long glideUntil = Long.MIN_VALUE;
+
+        if (tickMode) {
+            if (tk.n < 2) return;
+            for (int c = 1; c < tk.n; c++) {
+                long t = tk.t[c];
+                while (rawGlideIdx < m && s.moveT.a[rawGlideIdx] <= t) {
+                    if ((s.moveEnv.a[rawGlideIdx] & (ENV_GLIDING | ENV_RIPTIDE)) != 0) {
+                        glideUntil = Math.max(glideUntil, s.moveT.a[rawGlideIdx] + 1500);
+                    }
+                    rawGlideIdx++;
+                }
+                while (si + 1 < s.states.size() && s.states.get(si + 1).t <= t) si++;
+                while (pi + 1 < s.pongT.n && s.pongT.a[pi + 1] <= t) pi++;
+
+                double dx = tk.x[c] - tk.x[c - 1];
+                double dy = tk.y[c] - tk.y[c - 1];
+                double dz = tk.z[c] - tk.z[c - 1];
+                long dt = tk.t[c] - tk.t[c - 1];
+                boolean stationary = Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6 && Math.abs(dz) < 1e-6;
+                if (!stationary && dt > 180) acc.stallCooldown = 10;
+                else if (acc.stallCooldown > 0) acc.stallCooldown--;
+
+                boolean exempt = !tk.valid[c - 1] || !tk.valid[c] || !isHealthyLowPing(s, si, pi, t, hasChunkFlag)
+                        || t <= glideUntil || ((tk.env[c] | tk.env[c - 1]) & GS_EXCLUDE) != 0;
+                acc.step(t, exempt, tk.ground[c], tk.env[c], tk.env[c - 1], dy, true, 20);
+            }
+        } else {
+            double px = s.moveX.a[0], py = s.moveY.a[0], pz = s.moveZ.a[0];
+            for (int i = 1; i < m; i++) {
+                long t = s.moveT.a[i];
+                if ((s.moveEnv.a[i] & (ENV_GLIDING | ENV_RIPTIDE)) != 0) {
+                    glideUntil = Math.max(glideUntil, t + 1500);
+                }
+                while (si + 1 < s.states.size() && s.states.get(si + 1).t <= t) si++;
+                while (pi + 1 < s.pongT.n && s.pongT.a[pi + 1] <= t) pi++;
+
+                boolean hasPos = (s.moveFlags.a[i] & MV_POS) != 0;
+                double x = hasPos ? s.moveX.a[i] : px;
+                double y = hasPos ? s.moveY.a[i] : py;
+                double z = hasPos ? s.moveZ.a[i] : pz;
+                double dx = x - px, dy = y - py, dz = z - pz;
+                px = x;
+                py = y;
+                pz = z;
+                long dt = t - s.moveT.a[i - 1];
+                boolean stationary = Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6 && Math.abs(dz) < 1e-6;
+                boolean contiguous = stationary ? dt <= 1250 : dt <= 250;
+                if (!contiguous) {
+                    acc.stallCooldown = 8;
+                    acc.resetStreaks();
+                    continue;
+                }
+                if (acc.stallCooldown > 0) acc.stallCooldown--;
+
+                boolean exempt = bad[i - 1] || bad[i] || !isHealthyLowPing(s, si, pi, t, hasChunkFlag)
+                        || t <= glideUntil || ((s.moveEnv.a[i] | s.moveEnv.a[i - 1]) & GS_EXCLUDE) != 0;
+                int need = stationary && dt >= 400 ? 10 : 20;
+                acc.step(t, exempt, (s.moveFlags.a[i] & MV_GROUND) != 0, s.moveEnv.a[i], s.moveEnv.a[i - 1],
+                        dy, hasPos, need);
+            }
+        }
+        if (acc.hits > 0 || acc.judged >= 25) {
+            out.rate("move.ground_spoof", acc.burst.effectiveHits(acc.hits, acc.judged), acc.judged);
+        }
+    }
+
+    private static final class GroundSpoofAcc {
+        final FeatureSet out;
+        final boolean hasEnvTracking;
+        final BurstWindow burst = new BurstWindow(100, 20, 25);
+        long judged, hits;
+        int antiStreak, airStreak, stallCooldown;
+
+        GroundSpoofAcc(FeatureSet out, boolean hasEnvTracking) {
+            this.out = out;
+            this.hasEnvTracking = hasEnvTracking;
+        }
+
+        void resetStreaks() {
+            antiStreak = 0;
+            airStreak = 0;
+        }
+
+        void step(long t, boolean exempt, boolean ground, int env, int prevEnv,
+                  double dy, boolean hasPosForAir, int antiThreshold) {
+            if (exempt) {
+                resetStreaks();
+                return;
+            }
+            judged++;
+            long prevHits = hits;
+            if (!ground && Math.abs(dy) < 1e-6
+                    && (env & GS_FLOOR_BITS) == GS_FLOOR_BITS
+                    && (prevEnv & (ENV_SUPPORT | ENV_GROUND_BELOW)) != 0) {
+                antiStreak++;
+                if (antiStreak == antiThreshold) {
+                    hits += antiThreshold;
+                    out.moment("move.ground_spoof", t);
+                } else if (antiStreak > antiThreshold) {
+                    hits++;
+                    out.moment("move.ground_spoof", t);
+                }
+            } else {
+                antiStreak = 0;
+            }
+            if (hasEnvTracking && stallCooldown == 0 && hasPosForAir && ground
+                    && (env & GS_ANY_SUPPORT) == 0 && dy < -0.08) {
+                airStreak++;
+                if (airStreak == 4) {
+                    hits += 4;
+                    out.moment("move.ground_spoof", t);
+                } else if (airStreak > 4) {
+                    hits++;
+                    out.moment("move.ground_spoof", t);
+                }
+            } else {
+                airStreak = 0;
+            }
+            burst.record((int) (hits - prevHits));
+        }
+    }
+
+    /**
+     * Tracks the densest burst of violations over a sliding window of judged ticks so a
+     * brief cheat toggle inside a longer honest session is not diluted below detection.
+     */
+    private static final class BurstWindow {
+        private final int[] ring;
+        private final int minHits;
+        private final int minDen;
+        private int head, count, sum;
+        private double bestRate;
+
+        BurstWindow(int size, int minHits, int minDen) {
+            this.ring = new int[size];
+            this.minHits = minHits;
+            this.minDen = minDen;
+        }
+
+        void record(boolean hit) {
+            record(hit ? 1 : 0);
+        }
+
+        void record(int hitWeight) {
+            if (count == ring.length) {
+                sum -= ring[head];
+            } else {
+                count++;
+            }
+            ring[head] = hitWeight;
+            sum += hitWeight;
+            head = (head + 1) % ring.length;
+            if (count >= minDen && sum >= minHits) {
+                double rate = Math.min(1.0, (double) sum / count);
+                if (rate > bestRate) bestRate = rate;
+            }
+        }
+
+        double effectiveHits(long totalHits, long totalJudged) {
+            return totalJudged > 0 ? Math.max(totalHits, bestRate * totalJudged) : totalHits;
+        }
+    }
+
+    private static boolean isHealthyLowPing(SessionData s, int si, int pi, long t, boolean hasChunkFlag) {
+        if (!s.states.isEmpty()) {
+            SessionData.State st = s.states.get(si);
+            if (st.ping > 180 || st.mspt > 55 || st.lastTickMs > 120 || st.has(ST_TELEPORT_PENDING)) {
+                return false;
+            }
+            if (hasChunkFlag && !st.has(ST_CHUNK_LOADED)) return false;
+            if (si + 1 < s.states.size() && exemptMode(s.states.get(si + 1))) return false;
+        }
+        if (s.pongT.n > 0 && s.pongT.a[pi] <= t && t - s.pongT.a[pi] <= 10_000 && s.pongRtt.a[pi] > 220) {
+            return false;
+        }
+        return true;
     }
 }

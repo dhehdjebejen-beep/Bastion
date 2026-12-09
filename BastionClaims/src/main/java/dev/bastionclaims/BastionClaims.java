@@ -79,6 +79,7 @@ public final class BastionClaims implements DedicatedServerModInitializer {
                 config = ClaimConfig.loadOrCreate(configFile, w -> LOGGER.warn("{}", w));
                 applyLanguage();
                 ClaimManager.init(dir);
+                dev.bastionclaims.core.PlayerExpansions.init(dir);
                 LOGGER.info("BastionClaims ready ({} claim(s), {} tier(s))",
                         ClaimManager.all().size(), config.progression.tiers.size());
             } catch (Exception e) {
@@ -139,7 +140,10 @@ public final class BastionClaims implements DedicatedServerModInitializer {
             ClaimManager.attach(server);
             ClaimManager.repairOrphanMembers();
         });
-        ServerLifecycleEvents.SERVER_STOPPING.register(server -> ClaimManager.saveNow());
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            ClaimManager.saveNow();
+            dev.bastionclaims.core.PlayerExpansions.saveNow();
+        });
 
         LOGGER.info("BastionClaims loaded");
     }

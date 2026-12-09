@@ -111,11 +111,19 @@ public final class Telemetry {
         TelemetryIO.drain(5_000);
     }
 
-    /** Join: a new session file. */
+    /** Join: record initial ping immediately, then open session telemetry if enabled. */
     public static void attach(ServerPlayerEntity p) {
-        if (!enabled() || p == null) return;
+        if (p == null) return;
+        UUID id = p.getUuid();
+        Track tr = new Track();
+        TRACK.put(id, tr);
         try {
-            UUID id = p.getUuid();
+            ping(p, tr, System.currentTimeMillis());
+        } catch (Throwable t) {
+            error("attach-ping", t);
+        }
+        if (!enabled()) return;
+        try {
             closeWriter(id);   // a stale writer from a half-finished disconnect
             String name = p.getGameProfile().name();
             long now = System.currentTimeMillis();
@@ -133,7 +141,6 @@ public final class Telemetry {
             w.header(h.toString());
             w.life(now, LIFE_WORLD, worldOf(p), p.getX(), p.getY(), p.getZ());
             OPEN.put(id, w);
-            TRACK.put(id, new Track());
             TelemetryIO.open(w, w.drain());
         } catch (Throwable t) {
             error("attach", t);
@@ -379,6 +386,11 @@ public final class Telemetry {
         if (w != null) w.velocity(System.currentTimeMillis(), v.x, v.y, v.z, explosion);
     }
 
+    public static void firework(ServerPlayerEntity p, int lifeTimeTicks) {
+        SessionWriter w = w(p);
+        if (w != null) w.firework(System.currentTimeMillis(), lifeTimeTicks);
+    }
+
     // ---------------------------------------------------------------- world hooks
 
     public static void action(ServerPlayerEntity p, PlayerActionC2SPacket packet, long arrivalMs) {
@@ -564,15 +576,49 @@ public final class Telemetry {
         if (w != null) w.damage(System.currentTimeMillis(), amount, type, attackerId);
     }
 
+    /** Latest transaction RTT in ms when measured recently, else vanilla KeepAlive latency. */
+    public static int measuredPing(ServerPlayerEntity p) {
+        if (p == null) return 0;
+        int fallback = p.networkHandler == null ? 0 : Math.max(0, p.networkHandler.getLatency());
+        Track tr = TRACK.get(p.getUuid());
+        if (tr == null) return fallback;
+        int latest;
+        synchronized (tr.rtt) {
+            latest = tr.rtt[0];
+        }
+        return measuredPing(latest, tr.rttAtMs, fallback, System.currentTimeMillis());
+    }
+
+    static int measuredPing(int latestRtt, long rttAtMs, int fallbackLatency, long nowMs) {
+        if (latestRtt >= 0 && nowMs - rttAtMs <= 60_000L) {
+            return latestRtt;
+        }
+        return Math.max(0, fallbackLatency);
+    }
+
+    /** Sends an on-demand ping probe when no transaction RTT sample has arrived yet. */
+    public static void probePing(ServerPlayerEntity p) {
+        if (p == null || p.networkHandler == null) return;
+        Track tr = TRACK.computeIfAbsent(p.getUuid(), k -> new Track());
+        synchronized (tr.rtt) {
+            if (tr.rtt[0] >= 0) return;
+        }
+        long now = System.currentTimeMillis();
+        if (tr.pingSentMs <= 0L || now - tr.pingSentMs > 2_000L) {
+            ping(p, tr, now);
+        }
+    }
+
     // ---------------------------------------------------------------- network hooks (netty thread)
 
     public static void pong(ServerPlayerEntity p, int id) {
         Track tr = p == null ? null : TRACK.get(p.getUuid());
-        SessionWriter w = w(p);
-        if (tr == null || w == null || id != tr.pingId) return;
+        if (tr == null || id != tr.pingId || tr.pingSentMs <= 0L) return;
         long now = System.currentTimeMillis();
-        int rtt = (int) Math.min(60_000, now - tr.pingSentMs);
-        w.pong(now, rtt);
+        int rtt = (int) Math.min(60_000, Math.max(0, now - tr.pingSentMs));
+        tr.pingSentMs = 0L;
+        SessionWriter w = w(p);
+        if (w != null) w.pong(now, rtt);
         synchronized (tr.rtt) {
             tr.rtt[2] = tr.rtt[1];
             tr.rtt[1] = tr.rtt[0];

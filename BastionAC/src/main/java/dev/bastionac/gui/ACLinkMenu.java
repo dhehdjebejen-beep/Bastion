@@ -140,6 +140,10 @@ final class ACLinkMenu {
 
     /** The pair's card: who, on what evidence, and the four rulings. */
     static void card(ServerPlayerEntity admin, AuthLinks.Link l, int backPage) {
+        card(admin, l, backPage, () -> open(admin, backPage));
+    }
+
+    static void card(ServerPlayerEntity admin, AuthLinks.Link l, int backPage, Runnable customBack) {
         String colour = AuthLinks.verdictColour(l.verdict());
         ChestGui gui = new ChestGui(TextFmt.literal(Lang.t("&8[&cBAC&8] &7Связь &f")
                 + l.nameA() + " &7↔ &f" + l.nameB()), 5);
@@ -215,7 +219,15 @@ final class ACLinkMenu {
                 Lang.t("&7иначе решений нужно столько же, сколько пар."),
                 Lang.t("&8➜ клик — подтверждение")), () -> confirmBulk(admin, l, backPage));
 
-        gui.button(40, GuiItems.back(Lang.t("в реестр")), () -> open(admin, backPage));
+        if (AuthLinks.canDelete()) {
+            gui.button(43, GuiItems.item(Items.BARRIER, Lang.t("&cУдалить связь"),
+                    Lang.t("&7Переносит пару из реестра в архив."),
+                    Lang.t("&7Если игрок снова зайдёт с того же"),
+                    Lang.t("&7клиента или IP — связь появится заново."),
+                    Lang.t("&8➜ клик — подтверждение")), () -> confirmDelete(admin, l, backPage));
+        }
+
+        gui.button(40, GuiItems.back(Lang.t("назад")), customBack != null ? customBack : () -> open(admin, backPage));
         gui.fill(GuiItems.filler());
         gui.open(admin);
     }
@@ -262,6 +274,21 @@ final class ACLinkMenu {
                     int n = AuthLinks.setVerdictForAll(l.uuidA(), "TRUSTED",
                             admin.getGameProfile().name(), l.note());
                     admin.sendMessage(TextFmt.literal(Lang.t("&a[BAC] Доверенными помечено связей: &f") + n), false);
+                    open(admin, backPage);
+                },
+                () -> reopen(admin, l, backPage));
+    }
+
+    private static void confirmDelete(ServerPlayerEntity admin, AuthLinks.Link l, int backPage) {
+        Confirm.open(admin, Lang.t("&8[&cBAC&8] &7Удалить связь"),
+                Lang.t("Удалить связь ") + l.nameA() + " ↔ " + l.nameB() + "?",
+                Lang.t("Да, удалить в архив"),
+                () -> {
+                    boolean ok = AuthLinks.deleteLink(l.uuidA(), l.uuidB(),
+                            admin.getGameProfile().name(), Lang.t("удалена из панели"));
+                    admin.sendMessage(TextFmt.literal(ok
+                            ? Lang.t("&a[BAC] Связь &f") + l.nameA() + " &a↔ &f" + l.nameB() + Lang.t(" &aудалена.")
+                            : Lang.t("&c[BAC] Не удалось удалить связь.")), false);
                     open(admin, backPage);
                 },
                 () -> reopen(admin, l, backPage));

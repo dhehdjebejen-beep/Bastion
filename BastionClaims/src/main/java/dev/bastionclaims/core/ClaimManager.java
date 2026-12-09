@@ -529,6 +529,29 @@ public final class ClaimManager {
         return true;
     }
 
+    /**
+     * Replaces the bounds of an existing zone ({@code zoneIndex == 0} is primary,
+     * {@code >= 1} is an entry in {@code extraZones}) and refreshes the chunk index.
+     */
+    public static synchronized boolean resizeZone(Claim c, int zoneIndex, Claim.Box newBox) {
+        if (c == null || newBox == null) return false;
+        if (zoneIndex == 0) {
+            indexRemove(c);
+            c.minX = newBox.minX; c.minY = newBox.minY; c.minZ = newBox.minZ;
+            c.maxX = newBox.maxX; c.maxY = newBox.maxY; c.maxZ = newBox.maxZ;
+            indexAdd(c);
+            save();
+            return true;
+        }
+        int extraIdx = zoneIndex - 1;
+        if (c.extraZones == null || extraIdx < 0 || extraIdx >= c.extraZones.size()) return false;
+        indexRemove(c);
+        c.extraZones.set(extraIdx, newBox);
+        indexAdd(c);
+        save();
+        return true;
+    }
+
     public static synchronized boolean remove(Claim c) {
         if (c == null) return false;
         boolean removed = CLAIMS.remove(c);
@@ -850,6 +873,12 @@ public final class ClaimManager {
     public static synchronized void setGuestDoors(Claim c, boolean allow) {
         if (c == null) return;
         c.guestDoors = allow;
+        save();
+    }
+
+    public static synchronized void setDenyHostileSpawns(Claim c, boolean deny) {
+        if (c == null) return;
+        c.denyHostileSpawns = deny;
         save();
     }
 
