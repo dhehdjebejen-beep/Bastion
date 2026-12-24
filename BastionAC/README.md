@@ -24,6 +24,38 @@ Starting **January 1**, public releases of Bastion on GitHub will gradually be t
   - universal phase-coherent periodic clicker detection in `RhythmTracker` (remains observe-only by default);
   - live `detect_matrix` benchmark (16 bots, 2 cores): **`12/12` live detection, `0/4` FP, `P99 57.47 ms`** vs `7/12` and `149.71 ms` for Grim 2.3.74 ([report](BENCHMARK.md)).
 
+## Benchmarks & comparison (4.4)
+
+All live runs were executed on a server pinned to **2 CPU cores**, 2 GB heap, flat world, clean config, and reset world/bans before each run. Full methodology and tables: [`BENCHMARK.md`](BENCHMARK.md) and [`ARGUS-LAB.ru.md`](ARGUS-LAB.ru.md).
+
+### Live detection matrix (16 isolated bots: 4 honest + 12 cheat types, 120 s)
+
+| Build | MSPT avg | P95 | P99 | CPU (1 core) | False pos. | Live caught | Argus (S/G) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BastionAC `4.4` (build.1) | 23.20 ms | 26.57 ms | 115.40 ms | 70.5% | 0/4 (0%) | 8/12 (66.7%) | — |
+| Grim `2.3.74` | 24.07 ms | 28.84 ms | 149.71 ms | 71.7% | 0/4 (0%) | 7/12 (58.3%) | — |
+| **BastionAC `4.4` (build.4)** | **27.60 ms** | **37.52 ms** | **57.47 ms** | **102.1%** | **0/4 (0%)** | **12/12 (100%)** | **10/12** |
+
+- **`P99`** tail latency is **50.2% lower** than build.1 (`115.40 → 57.47 ms`) and **61.6% lower** than Grim (`149.71 → 57.47 ms`).
+- Soft reach (`~3.25` blocks on a stationary mob) stays inside the lag buffer without firing live `reach`; in the matrix that bot was flagged by the updated periodic `RhythmTracker` (`autoclick`), while clear reach (`~3.85` blocks) fired both live `reach` and Argus `GUILTY (1.0000)`.
+
+### Offline Argus model (`4.2 → 4.4`, two independent synthetic worlds)
+
+| Metric | `4.2` | `4.4` (`lab-4.4`) | Change |
+|---|---:|---:|---:|
+| `ordinary` alerts (`n = 1,536`) | 1,358 | **1,463** | +105 |
+| `TOGGLER` alerts (`n = 192`) | 65 | **156** | +91 |
+| `AIM_ASSIST` (`n = 48`) | 6 | **35** | ×5.8 |
+| `AUTOCLICKER` (`n = 48`, alert-only) | 16 | **46** | ×2.9 |
+| `REACH` (`n = 48`) | 28 | **43** | +15 |
+| Negative control (`n = 1,192`) | 0 FP | **0 FP** | max score `0.226` |
+| Mean `Analysis.run` (`50` sessions, `4.73M` records) | 123.37 ms | **47.87 ms** | **−61.2%** |
+
+### CPU load (honest bots, 2 cores)
+
+- **50 honest players, `vd=4`, 3 rotations (`4.0` baseline):** plain server `41.6 ms` (`101.9%` of one core), BastionAC `40.1 ms` (`+5.8%`), Grim `40.2 ms` (`+6.3%`). Clustered in 32 blocks: BastionAC `17.6 ms` vs `24.5 ms` for Grim.
+- **40 honest players, `vd=8`, `sd=6` (`4.4` build.4 with adaptive `CommonPing`):** `54.01 ms` (`0/40` FP) vs `43.28 ms` plain and `45.97 ms` Grim. Higher combat-rate pings add ~8–10 ms under dense 2-core load in exchange for faster short PingSpoof and Blink detection.
+
 ## New in 4.2
 
 - **Private packet-only 3D replay (`/bac replay`):**
@@ -233,6 +265,7 @@ All `/bac` commands need operator level 3 or higher.
 | `/bac status <name>` | A player's client version, brand, ping and current VLs |
 | `/bac freeze <name> [reason]` · `unfreeze <name>` · `frozen` | Freeze a player for a check, release them, list frozen players |
 | `/bac argus` · `argus case <id>` · `argus explain <id>` | Argus case list, one case card, its report in chat |
+| `/bac replay <caseId \| file> [sec]` | Open a private packet-only 3D replay of a recorded session |
 | `/bac argus analyze <name>` · `argus status` | Open a case on a player (offline too), Argus queue state |
 | `/bac argus mode shadow\|assist\|auto` | Argus mode |
 | `/bac proactive [on\|off]` | Show or toggle proactive mode |
@@ -333,7 +366,7 @@ Selected `general` keys: `maxCps` 14 (hits above it are dropped), `joinGraceTick
 | `caseRetentionDays` | 60 | closed cases are kept this long |
 | `worldSampleBlocksPerTick` | 6000 | how fast the X-ray test may read the world |
 
-Features (64, `Features.ALL`; 49 feature weights + `sig` shipped in `bastionac/argus-prior.json`) by group:
+Features (**98** + `sig` in `bastionac/argus-prior.json`, `lab-4.4`). Versions `4.2–4.4` expanded the `4.0/4.1` baseline (`64` features below) with interaction/context features (`pkt.order_dups`, `world.place_bridge`, `world.place_center_hit`, `world.fast_place`, `world.auto_action`, `move.step_up`, `move.water_walk`, `inv.auto_totem`, `cmb.no_swing`, `cmb.use_attack`, `cmb.multi_target`, `cmb.walls`, `world.interact_walls`, `world.air_place`, `cmb.entity_predict`, `cmb.criticals_fake`) and the shared `AimKinematics`, `ClickDynamics`, `CombatBursts`, and `Physical` analyzers. Core `4.0/4.1` groups:
 - **Movement** (24) — `move.pred_offset`, `pred.input_offset`, `pred.noslow`,
   `pred.kb_ignore`, `move.air_gain`, `air_turn`, `ground_gain`, `rise`,
   `fall_fast`, `jump_nokey`, `move_nokey`, `sprint_noforward`, `input_dir`,
@@ -357,7 +390,8 @@ on their own: `move.jump_nokey`, `move.teleport`, `move.vert_teleport`,
 
 Each feature is scored against the server's own median/MAD of honest players and
 the player's history, then combined by a logistic model whose prior ships in
-`bastionac/argus-prior.json` (`lab-4.0.0` base + 4.1 weights) and is refined by staff labels.
+`bastionac/argus-prior.json` (`lab-4.4`, 98 features + `sig`) and is refined by staff labels.
+See [`ARGUS-LAB.ru.md`](ARGUS-LAB.ru.md) for the full feature breakdown.
 
 ### Telemetry
 
@@ -391,7 +425,7 @@ and sets verdicts in BastionAuth's link ledger.
 
 ```bash
 ./gradlew build      # JDK 21 → build/libs/bastionac-<version>+build.<N>.jar
-./gradlew test       # 401 unit tests (runtests.ps1 on Windows non-ASCII paths)
+./gradlew test       # 730 unit tests (runtests.ps1 on Windows non-ASCII paths)
 ./gradlew argusLab   # Argus Lab bench; --args="500 12 --write" retrains the prior
 ```
 

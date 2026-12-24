@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 310" width="1200" height="310" role="img" aria-label="Модули Bastion: BastionAuth 2.0, BastionClaims 1.21, BastionAC 4.4">
+  <defs>
+    <clipPath id="c1"><rect x="26" y="24" width="368" height="262" rx="12"/></clipPath>
+    <clipPath id="c2"><rect x="416" y="24" width="368" height="262" rx="12"/></clipPath>
+    <clipPath id="c3"><rect x="806" y="24" width="368" height="262" rx="12"/></clipPath>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="309" rx="14" fill="#0d131a" stroke="#202b3a" stroke-width="1"/>
+
+  <!-- Card 1: BastionAuth -->
+  <g clip-path="url(#c1)">
+    <rect x="26" y="24" width="368" height="262" rx="12" fill="#131b26"/>
+    <rect x="26" y="24" width="368" height="4" fill="#f59e0b"/>
+  </g>
+  <rect x="26.5" y="24.5" width="367" height="261" rx="12" fill="none" stroke="#243041" stroke-width="1"/>
+
+  <g transform="translate(52, 52)">
+    <rect x="0" y="0" width="44" height="44" rx="10" fill="#1f1c16" stroke="#78350f" stroke-width="1"/>
+    <circle cx="17" cy="22" r="6" fill="none" stroke="#fbbf24" stroke-width="2.2"/>
+    <path d="M 23 22 H 35 M 31 22 V 27 M 35 22 V 26" fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-linecap="round"/>
+  </g>
+  <text x="110" y="72" fill="#f1f5f9"
+        font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
+        font-size="22" font-weight="700">BastionAuth</text>
+  <rect x="294" y="54" width="74" height="22" rx="5" fill="#1f1c16" stroke="#92400e" stroke-width="1"/>
+  <text x="331" y="69" text-anchor="middle" fill="#fbbf24"
+        font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace"
+        font-size="12" font-weight="600">2.0.0</text>
+  <text x="110" y="92" fill="#94a3b8"
+        font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
+        font-size="13.5">Аккаунты и Zero Trust</text>
+
+  <line x1="52" y1="114" x2="368" y2="114" stroke="#222e3e" stroke-width="1"/>
+
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif" font-size="14.5" fill="#cbd5e1">
+    <circle cx="58" cy="144" r="3" fill="#f59e0b"/>
+    <text x="72" y="149">Argon2id + серверный «перец» HMAC</text>
+
+    <circle cx="58" cy="178" r="3" fill="#f59e0b"/>
+    <text x="72" y="183">Файрвол до входа и спектатор-лимбо</text>
+
+    <circle cx="58" cy="212" r="3" fill="#f59e0b"/>
+    <text x="72" y="217">4-уровневый AntiBot, капча, 2FA</text>
+
+    <circle cx="58" cy="246" r="3" fill="#f59e0b"/>
+    <text x="72" y="251">Реестр твинков v2 и история IP</text>
+  </g>
+
+  <!-- Card 2: BastionClaims -->
+  <g clip-path="url(#c2)">
+    <rect x="416" y="24" width="368" height="262" rx="12" fill="#131b26"/>
+    <rect x="416" y="24" width="368" height="4" fill="#06b6d4"/>
+  </g>
+  <rect x="416.5" y="24.5" width="367" height="261" rx="12" fill="none" stroke="#243041" stroke-width="1"/>
+
+  <g transform="translate(442, 52)">
+    <rect x="0" y="0" width="44" height="44" rx="10" fill="#112028" stroke="#155e75" stroke-width="1"/>
+    <path d="M 22 10 L 33 14.5 V 23 C 33 29 28 33 22 35 C 16 33 11 29 11 23 V 14.5 Z"
+          fill="none" stroke="#22d3ee" stroke-width="2" stroke-linejoin="round"/>
+    <line x1="22" y1="12" x2="22" y2="33" stroke="#22d3ee" stroke-width="1.3" opacity="0.7"/>
+    <line x1="12" y1="22" x2="32" y2="22" stroke="#22d3ee" stroke-width="1.3" opacity="0.7"/>
+  </g>
+  <text x="500" y="72" fill="#f1f5f9"
+        font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
+        font-size="22" font-weight="700">BastionClaims</text>
+  <rect x="684" y="54" width="74" height="22" rx="5" fill="#112028" stroke="#155e75" stroke-width="1"/>
+  <text x="721" y="69" text-anchor="middle" fill="#22d3ee"
+        font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace"
+        font-size="12" font-weight="600">1.21.0</text>
+  <text x="500" y="92" fill="#94a3b8"
+        font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
+        font-size="13.5">Серверная защита приватов</text>
+
+  <line x1="442" y1="114" x2="758" y2="114" stroke="#222e3e" stroke-width="1"/>
+
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif" font-size="14.5" fill="#cbd5e1">
+    <circle cx="448" cy="144" r="3" fill="#06b6d4"/>
+    <text x="462" y="149">Миксины: поршни, жидкости, мобы</text>
+
+    <circle cx="448" cy="178" r="3" fill="#06b6d4"/>
+    <text x="462" y="183">2D во всю высоту и 3D-режим</text>
+
+    <circle cx="448" cy="212" r="3" fill="#06b6d4"/>
+    <text x="462" y="217">Resize, роли, mobspawn, зона спавна</text>
+
+    <circle cx="448" cy="246" r="3" fill="#06b6d4"/>
+    <text x="462" y="251">RU/EN команды и админ-WorldEdit</text>
+  </g>
+
+  <!-- Card 3: BastionAC -->
+  <g clip-path="url(#c3)">
+    <rect x="806" y="24" width="368" height="262" rx="12" fill="#131b26"/>
+    <rect x="806" y="24" width="368" height="4" fill="#10b981"/>
+  </g>
+  <rect x="806.5" y="24.5" width="367" height="261" rx="12" fill="none" stroke="#243041" stroke-width="1"/>
+
+  <g transform="translate(832, 52)">
+    <rect x="0" y="0" width="44" height="44" rx="10" fill="#10211c" stroke="#065f46" stroke-width="1"/>
+    <circle cx="22" cy="22" r="10" fill="none" stroke="#34d399" stroke-width="2"/>
+    <circle cx="22" cy="22" r="2.5" fill="#34d399"/>
+    <path d="M 22 8 V 14 M 22 30 V 36 M 8 22 H 14 M 30 22 H 36" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round"/>
+  </g>
+  <text x="890" y="72" fill="#f1f5f9"
+        font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
+        font-size="22" font-weight="700">BastionAC</text>
+  <rect x="1084" y="54" width="64" height="22" rx="5" fill="#10211c" stroke="#065f46" stroke-width="1"/>
+  <text x="1116" y="69" text-anchor="middle" fill="#34d399"
+        font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace"
+        font-size="12" font-weight="600">4.4</text>
+  <text x="890" y="92" fill="#94a3b8"
+        font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
+        font-size="13.5">Античит и движок Аргус</text>
+
+  <line x1="832" y1="114" x2="1148" y2="114" stroke="#222e3e" stroke-width="1"/>
+
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif" font-size="14.5" fill="#cbd5e1">
+    <circle cx="838" cy="144" r="3" fill="#10b981"/>
+    <text x="852" y="149">42 живые проверки + InfoShield</text>
+
+    <circle cx="838" cy="178" r="3" fill="#10b981"/>
+    <text x="852" y="183">Argus lab-4.4: 98 признаков в фоне</text>
+
+    <circle cx="838" cy="212" r="3" fill="#10b981"/>
+    <text x="852" y="217">Адаптивный CommonPing и PvE-трекинг</text>
+
+    <circle cx="838" cy="246" r="3" fill="#10b981"/>
+    <text x="852" y="251">Приватный 3D-повтор (/bac replay)</text>
+  </g>
+</svg>

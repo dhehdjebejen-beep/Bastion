@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Bastion — серверный комплекс защиты для Minecraft Fabric 1.21.11">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d131a"/>
+      <stop offset="100%" stop-color="#111822"/>
+    </linearGradient>
+    <linearGradient id="shieldOuter" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2c3a4d"/>
+      <stop offset="50%" stop-color="#1a2432"/>
+      <stop offset="100%" stop-color="#111822"/>
+    </linearGradient>
+    <linearGradient id="shieldEdge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#cbd5e1"/>
+      <stop offset="60%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#334155"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="accentRule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="22%" stop-color="#06b6d4"/>
+      <stop offset="22.1%" stop-color="#243041"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1b2635" stroke-width="1"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="0.5" y="0.5" width="1199" height="319" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <rect x="0" y="0" width="1200" height="320" fill="url(#bg)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#grid)" opacity="0.55"/>
+
+    <g fill="none" stroke-width="1.2" opacity="0.22">
+      <path d="M 930 0 L 1090 160 L 930 320" stroke="#06b6d4"/>
+      <path d="M 990 0 L 1150 160 L 990 320" stroke="#10b981"/>
+      <path d="M 1050 0 L 1200 150 L 1200 170 L 1050 320" stroke="#334155"/>
+    </g>
+
+    <rect x="0" y="0" width="1200" height="3" fill="#1e293b"/>
+    <rect x="0" y="0" width="220" height="3" fill="#f59e0b"/>
+    <rect x="220" y="0" width="220" height="3" fill="#06b6d4"/>
+    <rect x="440" y="0" width="220" height="3" fill="#10b981"/>
+
+    <g transform="translate(86, 56)">
+      <path d="M 0 18 L 0 0 L 18 0" fill="none" stroke="#334155" stroke-width="1.5"/>
+      <path d="M 156 0 L 174 0 L 174 18" fill="none" stroke="#334155" stroke-width="1.5"/>
+      <path d="M 0 190 L 0 208 L 18 208" fill="none" stroke="#334155" stroke-width="1.5"/>
+      <path d="M 156 208 L 174 208 L 174 190" fill="none" stroke="#334155" stroke-width="1.5"/>
+
+      <path d="M 87 12 L 154 38 L 148 118 C 144 156 120 184 87 198 C 54 184 30 156 26 118 L 20 38 Z"
+            fill="url(#shieldOuter)" stroke="url(#shieldEdge)" stroke-width="2.5" stroke-linejoin="round"/>
+      <path d="M 87 26 L 141 47 L 136 115 C 132 146 113 169 87 181 C 61 169 42 146 38 115 L 33 47 Z"
+            fill="#0e141c" stroke="#334155" stroke-width="1.5" stroke-linejoin="round"/>
+
+      <path d="M 55 58 H 69 V 70 H 80 V 58 H 94 V 70 H 105 V 58 H 119 V 84 H 55 Z"
+            fill="#cbd5e1" opacity="0.92"/>
+      <path d="M 61 84 H 113 V 126 C 113 142 102 156 87 164 C 72 156 61 142 61 126 Z"
+            fill="#1e293b" stroke="#64748b" stroke-width="1.5"/>
+
+      <path d="M 87 84 V 164" stroke="#10b981" stroke-width="2" opacity="0.5"/>
+      <polygon points="87,96 101,114 87,138 73,114" fill="url(#emeraldGrad)"/>
+      <polygon points="87,104 94,114 87,128 80,114" fill="#0d131a" opacity="0.35"/>
+      <circle cx="87" cy="114" r="3" fill="#ecfdf5"/>
+
+      <rect x="44" y="54" width="6" height="6" rx="1" fill="#f59e0b"/>
+      <rect x="124" y="54" width="6" height="6" rx="1" fill="#06b6d4"/>
+    </g>
+
+    <text x="312" y="132" fill="#f1f5f9"
+          font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
+          font-size="70" font-weight="800" letter-spacing="-1.5">Bastion</text>
+
+    <rect x="572" y="96" width="118" height="28" rx="6" fill="#16202d" stroke="#2c3d52" stroke-width="1"/>
+    <text x="631" y="115" text-anchor="middle" fill="#34d399"
+          font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace"
+          font-size="13" font-weight="600">FABRIC 1.21.11</text>
+
+    <text x="314" y="172" fill="#94a3b8"
+          font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
+          font-size="22" font-weight="400">Серверный комплекс защиты для Minecraft Fabric 1.21.11</text>
+
+    <rect x="314" y="198" width="806" height="2" rx="1" fill="url(#accentRule)"/>
+
+    <g transform="translate(314, 224)" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600">
+      <rect x="0" y="0" width="176" height="36" rx="8" fill="#141c27" stroke="#2a3646" stroke-width="1"/>
+      <circle cx="18" cy="18" r="4.5" fill="#f59e0b"/>
+      <text x="32" y="23" fill="#e2e8f0">BastionAuth <tspan fill="#94a3b8">2.0</tspan></text>
+
+      <rect x="190" y="0" width="194" height="36" rx="8" fill="#141c27" stroke="#2a3646" stroke-width="1"/>
+      <circle cx="208" cy="18" r="4.5" fill="#06b6d4"/>
+      <text x="222" y="23" fill="#e2e8f0">BastionClaims <tspan fill="#94a3b8">1.21</tspan></text>
+
+      <rect x="398" y="0" width="160" height="36" rx="8" fill="#141c27" stroke="#2a3646" stroke-width="1"/>
+      <circle cx="416" cy="18" r="4.5" fill="#10b981"/>
+      <text x="430" y="23" fill="#e2e8f0">BastionAC <tspan fill="#94a3b8">4.4</tspan></text>
+    </g>
+
+    <text x="1120" y="247" text-anchor="end" fill="#64748b"
+          font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace"
+          font-size="12" font-weight="600" letter-spacing="0.6">БЕЗ МОДА НА КЛИЕНТЕ · JAVA 21</text>
+  </g>
+
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="16" fill="none" stroke="#243041" stroke-width="1"/>
+</svg>
