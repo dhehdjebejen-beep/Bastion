@@ -166,6 +166,9 @@ The Argus model is trained and measured on the Argus Lab bench
   how the Argus model is trained and how well it detects each cheat.
 - [`BastionAC/BENCHMARK.md`](BastionAC/BENCHMARK.md) measures the anti-cheat's
   load and live detection matrix on two cores, compared with Grim.
+- [`docs/RESEARCH-4.4.md`](docs/RESEARCH-4.4.md) ([Русский](docs/RESEARCH-4.4.ru.md))
+  — engineering notes on the `BastionAC 4.2 → 4.4` overhaul, per-bot `Grim 2.3.74`
+  comparison, harness bugs, and the `BastionAuth` fingerprint pipeline audit.
 
 ## License
 

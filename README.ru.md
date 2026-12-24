@@ -167,6 +167,9 @@ BastionAC. Запуск — `./gradlew test` в папке мода. Модел�
   обучается модель Аргуса и насколько хорошо она ловит каждый чит.
 - [`BastionAC/BENCHMARK.ru.md`](BastionAC/BENCHMARK.ru.md) — замер нагрузки и
   матрицы детектов античита на двух ядрах, в сравнении с Grim.
+- [`docs/RESEARCH-4.4.ru.md`](docs/RESEARCH-4.4.ru.md) ([English](docs/RESEARCH-4.4.md))
+  — инженерный разбор переработки `BastionAC 4.2 → 4.4`, сравнение с `Grim 2.3.74`
+  по каждому боту, разбор ошибок стенда и аудит отпечатков в `BastionAuth`.
 
 ## Лицензия
 

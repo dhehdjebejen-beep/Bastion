@@ -437,3 +437,4 @@ BastionAuth в фазе конфигурации, идёт в BrandSpoof; свя
 
 Полная документация и история версий: [`DETAILS.ru.md`](DETAILS.ru.md).
 Отчёт стенда Argus Lab: [`ARGUS-LAB.ru.md`](ARGUS-LAB.ru.md).
+Инженерный разбор (`4.2 → 4.4`, сравнение с Grim, аудит `BastionAuth`): [`../docs/RESEARCH-4.4.ru.md`](../docs/RESEARCH-4.4.ru.md).

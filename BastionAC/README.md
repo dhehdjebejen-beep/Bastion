@@ -432,3 +432,4 @@ and sets verdicts in BastionAuth's link ledger.
 
 Full Russian documentation and version history: [`DETAILS.ru.md`](DETAILS.ru.md).
 Argus Lab report (Russian): [`ARGUS-LAB.ru.md`](ARGUS-LAB.ru.md).
+Engineering notes (`4.2 → 4.4`, Grim comparison, `BastionAuth` audit): [`../docs/RESEARCH-4.4.md`](../docs/RESEARCH-4.4.md).
