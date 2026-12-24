@@ -98,7 +98,6 @@ sequenceDiagram
     C->>F: join (offline-mode name)
     F->>A: name checks, IP limits, link fingerprinting
     A-->>C: frozen in limbo: no movement, chat held, no permissions
-    A-->>C: agreement books + accept button
     C->>A: /register or /login <password>
     A->>A: Argon2id(HMAC(pepper, password)) on a bounded pool
     alt 2FA enabled
@@ -114,7 +113,6 @@ sequenceDiagram
 | `/register <pw>` (`/reg <pw>`), `/login <pw> [code]` (`/l`) | Register (1 argument; optional `<pw> <pw>` also accepted) / log in |
 | `/captcha [code]` (`/капча [код]`) | Reopen/redraw AntiBot captcha or submit the 4-char Map captcha code |
 | `/logout`, `/changepassword <old> <new> <new>` (`/changepw`) | Session and password |
-| `/agreement [read\|accept\|books]` (`/соглашение`) | Server rules |
 | `/2fa` · `включить` · `подтвердить <code>` · `выключить <code>` · `коды <code>` · `<code>` | Two-factor authentication; a bare code is the second login step |
 | `/слово` (`/codeword`) · `установить <word>` · `снять <word>` · `<word>` | Code word |
 | `/auth история`, `/auth lock` | Account history, panic lock |
@@ -140,7 +138,6 @@ sequenceDiagram
 | Key | Default | Meaning |
 |---|---|---|
 | `general.loginTimeoutSeconds` | 180 | time to log in before a kick |
-| `general.agreementTimeoutSeconds` | 600 | separate time to read and accept the rules; the login clock starts after |
 | `general.maxLoginTriesPerConnection` | 3 | wrong passwords per connection before a kick |
 | `general.usernameRegex` | `^[A-Za-z0-9_]{3,16}$` | allowed names |
 | `general.enforceExactNameCase` | true | `steve` cannot join while `Steve` is registered |
@@ -189,13 +186,13 @@ replaced with the secure defaults; the server keeps running with authentication.
 
 | Layer | Where | What it does |
 |---|---|---|
-| Packet firewall | `ClientConnection.handlePacket` (netty thread) | allow-list: keep-alive, teleport confirm, chunk acks, tick end, chat/command packets, client options and brand, agreement buttons, UI state, the respawn button. Anything else, including any packet a future version adds, is dropped before its handler |
+| Packet firewall | `ClientConnection.handlePacket` (netty thread) | allow-list: keep-alive, teleport confirm, chunk acks, tick end, chat/command packets, client options and brand, UI state, the respawn button. Anything else, including any packet a future version adds, is dropped before its handler |
 | Permission freeze | `ServerPlayerEntity.getPermissions` | returns no permissions; the command tree is re-sent after login |
-| Command gate | `CommandManager` | only `/login`, `/register`, the agreement and the whitelist; a mistyped password command is not echoed to the log |
+| Command gate | `CommandManager` | only `/login`, `/register`, and the whitelist; a mistyped password command is not echoed to the log |
 | Chat gate | outbound | system and player chat to a frozen player is held and delivered after login; titles and the action bar are dropped |
 | Inventory and state mask | outbound | empty inventory view; no effects, armour, absorption, XP, game mode, flight or F3 coordinates; movement, jump and gravity zeroed |
 | Limbo | join | the player waits above their world's spawn (0, 0 outside the overworld); the real position is written back for every save |
-| Spectator gate | join | spectator once the agreement is on file; the real mode is written back for every save, unknown or spectator comes back as survival |
+| Spectator gate | join | spectator while waiting for login; the real mode is written back for every save, unknown or spectator comes back as survival |
 
 ### Multi-account scoring
 
@@ -226,7 +223,7 @@ decision.
 SQLite (`auth.db`) in WAL mode with `synchronous=FULL`, every query parameterised.
 Tables: `users`, `sessions`, `audit_log` (kept 90 days), `device_fingerprints`,
 `device_links`, `account_links`, `account_links_archive`, `ip_history`, `ip_bans`,
-`agreement_acceptance`, `totp`, `op_prefs`. If authentication cannot start, the
+`totp`, `op_prefs`. If authentication cannot start, the
 server does not start either.
 
 ### What's new in 2.0.0
@@ -267,7 +264,7 @@ off for loopback addresses. Put an IP-forwarding mod on the backend, for example
 
 Static methods on `dev.bastionauth.BastionAuth`, meant to be called through
 reflection: `isBlocked(player)`, `clientBrand(player)`,
-`accountsLinked(a, b)`, `accountsLinkedForStateBenefits(a, b)`,
+`accountsLinked(a, b)`,
 `linkLedger(uuid, limit)`, `linkVerdict(a, b)`, `setLinkVerdict(…)`,
 `setVerdictForAllLinksOf(…)`, `unreviewedLinks()`, `uuidOfName(name)`,
 `codewordProtects(uuid)`, `codewordSet(uuid)`, `twoFactorEnabled(uuid)`,
@@ -278,7 +275,7 @@ warns it before moving a player out of limbo.
 
 ```bash
 ./gradlew build   # JDK 21 → build/libs/bastionauth-<version>+build.<N>.jar
-./gradlew test    # 130 unit tests
+./gradlew test    # 166 unit tests
 ```
 
 The jar bundles BouncyCastle 1.79, sqlite-jdbc 3.47.1.0 and ZXing 3.5.3. Fabric

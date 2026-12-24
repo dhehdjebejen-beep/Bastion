@@ -32,11 +32,12 @@ All live runs were executed on a server pinned to **2 CPU cores**, 2 GB heap, fl
 
 | Build | MSPT avg | P95 | P99 | CPU (1 core) | False pos. | Live caught | Argus (S/G) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| BastionAC `4.4` (build.1) | 23.20 ms | 26.57 ms | 115.40 ms | 70.5% | 0/4 (0%) | 8/12 (66.7%) | — |
+| BastionAC `4.4` (pre-fix) | 23.20 ms | 26.57 ms | 115.40 ms | 70.5% | 0/4 (0%) | 8/12 (66.7%) | — |
 | Grim `2.3.74` | 24.07 ms | 28.84 ms | 149.71 ms | 71.7% | 0/4 (0%) | 7/12 (58.3%) | — |
-| **BastionAC `4.4` (build.4)** | **27.60 ms** | **37.52 ms** | **57.47 ms** | **102.1%** | **0/4 (0%)** | **12/12 (100%)** | **10/12** |
+| **BastionAC `4.4`** | **27.60 ms** | **37.52 ms** | **57.47 ms** | **102.1%** | **0/4 (0%)** | **12/12 (100%)** | **10/12** |
 
-- **`P99`** tail latency is **50.2% lower** than build.1 (`115.40 → 57.47 ms`) and **61.6% lower** than Grim (`149.71 → 57.47 ms`).
+- **`P99`** tail latency is **50.2% lower** than `4.4 (pre-fix)` (`115.40 → 57.47 ms`) and **61.6% lower** than Grim (`149.71 → 57.47 ms`).
+- *Note:* `4.4 (pre-fix)` lacked the 8-slot in-flight ping ring buffer and PvE `HitboxHistory.trackMob` added in the final `4.4` build.
 - Soft reach (`~3.25` blocks on a stationary mob) stays inside the lag buffer without firing live `reach`; in the matrix that bot was flagged by the updated periodic `RhythmTracker` (`autoclick`), while clear reach (`~3.85` blocks) fired both live `reach` and Argus `GUILTY (1.0000)`.
 
 ### Offline Argus model (`4.2 → 4.4`, two independent synthetic worlds)
@@ -54,7 +55,7 @@ All live runs were executed on a server pinned to **2 CPU cores**, 2 GB heap, fl
 ### CPU load (honest bots, 2 cores)
 
 - **50 honest players, `vd=4`, 3 rotations (`4.0` baseline):** plain server `41.6 ms` (`101.9%` of one core), BastionAC `40.1 ms` (`+5.8%`), Grim `40.2 ms` (`+6.3%`). Clustered in 32 blocks: BastionAC `17.6 ms` vs `24.5 ms` for Grim.
-- **40 honest players, `vd=8`, `sd=6` (`4.4` build.4 with adaptive `CommonPing`):** `54.01 ms` (`0/40` FP) vs `43.28 ms` plain and `45.97 ms` Grim. Higher combat-rate pings add ~8–10 ms under dense 2-core load in exchange for faster short PingSpoof and Blink detection.
+- **40 honest players, `vd=8`, `sd=6` (`4.4` with adaptive `CommonPing`):** `54.01 ms` (`0/40` FP) vs `43.28 ms` plain and `45.97 ms` Grim. Higher combat-rate pings add ~8–10 ms under dense 2-core load in exchange for faster short PingSpoof and Blink detection.
 
 ## New in 4.2
 

@@ -84,8 +84,7 @@ Large jobs are **spread over ticks** (20 000 blocks a tick; 100 000 per
 operation by default), so they do not freeze the server. Undo restores **block-entity contents** — chest items, sign text,
 spawners — and replaced containers never spill items. `move` carries contents
 along; its undo carries back whatever is inside the moved chests *now*, so nothing
-can be duplicated. Builders in another mod's build mode may use it only inside
-their own claim.
+can be duplicated.
 
 ## Robustness and API
 
@@ -179,13 +178,12 @@ the mod refuses to start, and it never overwrites a file it could not read.
 `dev.bastionclaims.api.ClaimApi`, made to be called through reflection:
 `claimAt(player)`, `isInClaim(player)`, `statusLine(player)` (the sidebar line),
 `claimIdAt(dim, x, y, z)`, `claimNameAt(…)`, `guestContainersAt(…)`,
-`countOf(player)`, `openMenu(player)`, `taxRoll()` (each claim as
+`countOf(player)`, `bonusBlocksOf(uuid)`, `maxBlocksOf(player)`, `openMenu(player)`, `taxRoll()` (each claim as
 `{id, ownerUuid, ownerName, name, cost, dim, arrested}`), `setArrested(id, on,
 reason)`, `isArrested(id)`.
 
-Bridges, all optional: BastionAuth's code word must be spoken before a claim is
-transferred or deleted (a broken bridge fails closed and logs it); an external
-mod's build mode can let builders use WorldEdit under its creative block rules.
+Optional bridge: BastionAuth's code word must be spoken before a claim is
+transferred or deleted (a broken bridge fails closed and logs it).
 
 ## Commands
 
@@ -204,10 +202,10 @@ For operators, `/claim bypass` works the same as `/claims bypass`.
 
 ```bash
 ./gradlew build   # JDK 21 → build/libs/bastionclaims-<version>+build.<N>.jar
-./gradlew test    # 83 unit tests
+./gradlew test    # 86 unit tests
 ```
 
 The config lives in `config/bastionclaims/config.json` (hot-reload) and the claims
 in `config/bastionclaims/claims.json`.
 
-Full Russian documentation and version history: [`DETAILS.ru.md`](DETAILS.ru.md).
+Full Russian documentation, version history, and changelog: [`DETAILS.ru.md`](DETAILS.ru.md) · [`CHANGELOG.md`](CHANGELOG.md).

@@ -77,8 +77,7 @@
 Команда `/редактор отменить` восстанавливает вещи в сундуках, текст табличек и данные спавнеров.
 Заменённые контейнеры не высыпают вещи. Команда `переместить` переносит постройку вместе с вещами,
 а его отмена возвращает то, что лежит в перенесённых сундуках *сейчас*, поэтому
-продублировать вещи нельзя. Строители в режиме стройки другого мода могут
-пользоваться им только в своём привате.
+продублировать вещи нельзя.
 
 ## Надёжность и API
 
@@ -174,14 +173,13 @@
 `dev.bastionclaims.api.ClaimApi`, рассчитан на вызов через рефлексию:
 `claimAt(player)`, `isInClaim(player)`, `statusLine(player)` (строка сайдбара),
 `claimIdAt(dim, x, y, z)`, `claimNameAt(…)`, `guestContainersAt(…)`,
-`countOf(player)`, `openMenu(player)`, `taxRoll()` (каждый приват строкой
+`countOf(player)`, `bonusBlocksOf(uuid)`, `maxBlocksOf(player)`, `openMenu(player)`, `taxRoll()` (каждый приват строкой
 `{id, ownerUuid, ownerName, name, cost, dim, arrested}`), `setArrested(id, on,
 reason)`, `isArrested(id)`.
 
-Мосты, все необязательные: перед передачей или удалением привата нужно
+Необязательный мост: перед передачей или удалением привата нужно
 произнести кодовое слово BastionAuth (сломанный мост закрывается и пишет об этом
-в лог); режим стройки внешнего мода может пускать строителей в WorldEdit по его
-правилам творческих блоков.
+в лог).
 
 ## Команды
 
@@ -198,11 +196,9 @@ reason)`, `isArrested(id)`.
 
 ## Сборка
 
-Для проверки в Windows нужны JDK 21 и локальный кэш зависимостей Gradle.
-
-```powershell
-.\runtests.ps1
-.\gradlew.bat --offline build -x test
+```bash
+./gradlew build   # JDK 21 → build/libs/bastionclaims-<версия>+build.<N>.jar
+./gradlew test    # 86 юнит-тестов (runtests.ps1 на не-ASCII путях Windows)
 ```
 
 Конфиг — `config/bastionclaims/config.json` (перечитывается на лету), приваты —

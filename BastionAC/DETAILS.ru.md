@@ -464,7 +464,7 @@ Argus Lab ([ARGUS-LAB.ru.md](ARGUS-LAB.ru.md)).
 
 ```bash
 ./gradlew build                # JDK 21 → build/libs/bastionac-<версия>+build.<N>.jar
-./gradlew test                 # 401 юнит-тест (runtests.ps1 на не-ASCII путях Windows)
+./gradlew test                 # 730 юнит-тестов (runtests.ps1 на не-ASCII путях Windows)
 ./gradlew argusLab             # отчёт стенда Argus Lab
 ```
 

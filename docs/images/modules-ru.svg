@@ -28,7 +28,7 @@
         font-size="12" font-weight="600">2.0.0</text>
   <text x="110" y="92" fill="#94a3b8"
         font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Arial, sans-serif"
-        font-size="13.5">Аккаунты и Zero Trust</text>
+        font-size="13.5">Изоляция до входа и 2FA</text>
 
   <line x1="52" y1="114" x2="368" y2="114" stroke="#222e3e" stroke-width="1"/>
 

@@ -249,7 +249,7 @@ NPC сторонних модов не ломаются защитой прив�
 
 ```bash
 ./gradlew build   # JDK 21 → build/libs/bastionclaims-<версия>+build.<N>.jar
-./gradlew test    # 83 юнит-теста
+./gradlew test    # 86 юнит-тестов
 ```
 
 ---

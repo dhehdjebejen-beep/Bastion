@@ -27,18 +27,17 @@ server — players join with an unmodified client and install nothing.
   cluster in 32 blocks while BastionAC stays at 17.6 ms. Detailed benchmarks,
   repeats, and the `4.4` live detection matrix vs Grim are in the
   [BastionAC README](BastionAC/README.md) and [benchmark report](BastionAC/BENCHMARK.md).
-- **Zero trust towards every player.** Before login a player gets nothing: no
-  world (empty chunks instead), no chat, no inventory, no commands, no packets
-  for their own mods. Trust is never granted for a name, an IP or a "premium"
-  account — it is proven with the password, 2FA or a recognised device.
-- **No premium auto-login — by personal choice.** Automatic login by a Mojang
-  license is not implemented on purpose: in the author's view, refusing premium
-  auto-login in favor of strict Zero Trust is simply a personal decision, not a
-  claim about what is right or wrong for every server. Optional Mojang auto-login
-  may be added in a future version, but Bastion is built primarily for
-  offline-mode servers or servers that require strict Zero Trust regardless of
-  license. Instead it relies on sessions bound to IP, client profile and launcher
-  installation, plus 2FA and a code word.
+- **Pre-login isolation — nothing before login.** Before confirming identity
+  with a password, 2FA, or a recognised session, a connection gets nothing: no
+  world (empty chunks instead), no chat, no inventory, no commands, no
+  permissions, and a packet firewall drops everything outside the login
+  allow-list.
+- **No premium auto-login — on purpose.** Automatic login by a Mojang license is
+  skipped by personal choice: on an offline-mode server, a stolen or third-party
+  licensed client should not automatically open an account without a password.
+  Optional Mojang auto-login may be added in a future version, while the base
+  model treats every player uniformly via password, 2FA, and sessions bound to
+  IP, client profile, and launcher installation.
 - **An anti-cheat that is precise rather than heavy.** The checks rest on vanilla
   physics and protocol, and the disputed cases are investigated by Argus over the
   whole session — instead of simulating every player on every tick.
