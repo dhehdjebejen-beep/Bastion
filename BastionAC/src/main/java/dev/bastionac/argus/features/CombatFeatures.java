@@ -23,17 +23,53 @@ public final class CombatFeatures {
 
     private CombatFeatures() {}
 
+    private static final float CENTER_ANGLE = 1.2f;
+    private static final double CENTER_COS = Math.cos(Math.toRadians(CENTER_ANGLE));
+
+    // A stationary view may repeatedly intersect newly arriving targets. Even a
+    // new entity id is not evidence of a new aim adjustment. Keep every trial in
+    // the denominator: removing stationary misses could raise a mixed score.
+    private static boolean turned(SessionData.Attack previous, SessionData.Attack a) {
+        return previous == null || previous.pitch != a.pitch || wrap(previous.yaw - a.yaw) != 0;
+    }
+
+    private static boolean acquired(SessionData s, SessionData.Attack previous, SessionData.Attack a) {
+        if (!turned(previous, a)) return false;
+        if (previous == null) return true;
+        // Reproject the previous view from the current eye. Translation alone is
+        // not a turn, and the entity type alone does not establish motion.
+        double x = a.cx - a.eyeX, y = a.cy - a.eyeY, z = a.cz - a.eyeZ;
+        double yaw = Math.toRadians(previous.yaw), pitch = Math.toRadians(previous.pitch);
+        double dot = Math.cos(pitch) * (z * Math.cos(yaw) - x * Math.sin(yaw)) - y * Math.sin(pitch);
+        if (dot < CENTER_COS * Math.sqrt(x*x + y*y + z*z)) return true;
+        // The server's current centre is not a proxy for a moving player's
+        // rendered centre. Leave that comparison to the historical track.
+        return a.has(dev.bastionac.telemetry.SessionWriter.Attack.F_PLAYER) && movingTarget(s, a);
+    }
+
     public static void analyze(SessionData s, FeatureSet out) {
+        analyze(s, out, AttackSequences::continuousUse);
+    }
+
+    public static void analyze(SessionData s, FeatureSet out, java.util.function.IntPredicate continuousUse) {
+        InteractionFeatures.combat(s, out);
         double hours = Math.max(1e-6, s.durationMs() / 3_600_000.0);
         Prim.Longs tpTimes = teleportTimes(s);
-        rotationShape(s, out, tpTimes, hours);
+        Prim.Longs attackTimes = attackTimes(s);
+        rotationShape(s, out, tpTimes, hours, attackTimes);
         if (s.attacks.isEmpty()) return;
+        AttackSequences.analyze(s, out, continuousUse);
 
         long center = 0, centerJudged = 0, snaps = 0;
-        for (SessionData.Attack a : s.attacks) {
+        SessionData.Attack previous = null;
+        // Index by attack, not timestamp: a released queue can contain multiple targets.
+        double[] opening = new double[s.attacks.size()];
+        for (int i = 0; i < s.attacks.size(); i++) {
+            SessionData.Attack a = s.attacks.get(i);
             if (a.distance > 1.5f) {
                 centerJudged++;
-                if (a.aimError < 1.2f) center++;
+                if (a.aimError < CENTER_ANGLE && acquired(s, previous, a)) center++;
+                previous = a;
             }
             if (a.distance > 1.0f) out.sample("cmb.aim_error", a.aimError);
             // Reach is measured against the target's box as the server has it
@@ -41,10 +77,16 @@ public final class CombatFeatures {
             // few ticks ago. Those hits are set aside instead of excusing every
             // hit by a ping allowance (the realtime check does the lag
             // compensation with the hitbox history).
-            if (a.has(dev.bastionac.telemetry.SessionWriter.Attack.F_PLAYER) && a.ping <= REACH_MAX_PING) {
-                double opened = opened(s, a);
+            boolean player = a.has(dev.bastionac.telemetry.SessionWriter.Attack.F_PLAYER);
+            opening[i] = opened(s, a);
+            if (player && a.ping <= REACH_MAX_PING) {
+                double opened = opening[i];
                 double range=CombatPredictionEngine.range(s,a.t);
-                out.sample("cmb.reach", (Double.isNaN(opened) ? a.distance : a.distance - Math.max(0, opened))-(range-3));
+                double distance = a.distance - (Double.isNaN(opened) ? 0 : Math.max(0, opened)) - (range - 3);
+                out.sample("cmb.reach", distance);
+                var state = a.states > 0 ? s.states.get(a.states - 1) : null;
+                if (distance > REACH_LINE && (!Double.isFinite(opened) || a.world == 3
+                        || state != null && state.gameMode != 0)) out.acc("cmb.reach").unverified++;
             }
             if (flickBefore(s, a.t) > 25.0) snaps++;
         }
@@ -56,21 +98,20 @@ public final class CombatFeatures {
         // streak) and inside the rhythm itself. A pause of 0.8 s between two
         // flurries used to land in the sample too, and one such pause in thirty
         // clicks drowned the evenness of an autoclicker completely (3.3).
-        Prim.Longs attackTimes = new Prim.Longs();
-        for (var a : s.attacks) attackTimes.add(a.t);
         Prim.Longs clicks = new Prim.Longs();
         for (int i = 0; i < s.swingT.n; i++) if (PacketFeatures.anyIn(attackTimes,s.swingT.a[i]-1000,s.swingT.a[i]+1000))
             clicks.add(s.swingT.a[i]);
         // Existing swing packets preserve attempted clicks when the crosshair
         // misses a target. Sparse old recordings fall back to landed attacks.
         if (clicks.n < 30) clicks = attackTimes;
+        ClickDynamics.analyze(s, clicks, tpTimes, out);
         Prim.Doubles gaps = new Prim.Doubles();
         for (int i = 1; i < clicks.n; i++) {
             long dt = clicks.a[i] - clicks.a[i - 1];
             if (dt > 0 && dt < 1000) gaps.add(dt);
         }
         if (gaps.n >= 4) {
-            double cut = RHYTHM_CUT * Stats.median(gaps.toArray());
+            double cut = RHYTHM_CUT * Stats.percentile(gaps.a, gaps.n, .5);
             long quantized=0,covered=0;
             for (int i=0;i<gaps.n;i++) if(gaps.a[i]<=cut) {
                 covered++;
@@ -85,11 +126,17 @@ public final class CombatFeatures {
                 out.sample("cmb.rhythm_kurt", gaps.a[i]);
             }
         }
-        reachOver(s, out);
-        lagCompensatedAim(s, out);
+        double[] errors = lagCompensatedAim(s, out);
         trackLag(s, out);
-        encounters(s, out);
-        CombatPredictionEngine.analyze(s, out);
+        AimKinematics.analyze(s, out, tpTimes);
+        encounters(s, out, opening, errors);
+        CombatPredictionEngine.analyze(s, out, tpTimes, attackTimes, opening, errors);
+    }
+
+    static Prim.Longs attackTimes(SessionData s) {
+        Prim.Longs times = new Prim.Longs();
+        for (var a : s.attacks) times.add(a.t);
+        return times;
     }
 
     /** Hits on one target with no pause longer than this are one encounter. */
@@ -107,34 +154,37 @@ public final class CombatFeatures {
      * support), and the feature is the highest of those bounds: one fight
      * played by a module stands out however much honest play surrounds it.
      */
-    static void encounters(SessionData s, FeatureSet out) {
+    private static void encounters(SessionData s, FeatureSet out, double[] opening, double[] errors) {
         java.util.List<SessionData.Attack> a = s.attacks;
         int i = 0;
         while (i < a.size()) {
             int target = a.get(i).targetId;
             int j = i + 1;
             while (j < a.size() && a.get(j).targetId == target && a.get(j).t - a.get(j - 1).t <= ENCOUNTER_GAP_MS) j++;
-            if (j - i >= ENCOUNTER_MIN_HITS) encounter(s, a.subList(i, j), out);
+            if (j - i >= ENCOUNTER_MIN_HITS) encounter(s, i, j, out, opening, errors);
             i = j;
         }
     }
 
-    private static void encounter(SessionData s, java.util.List<SessionData.Attack> hits, FeatureSet out) {
+    private static void encounter(SessionData s, int start, int end, FeatureSet out, double[] opening, double[] errors) {
         int lcJudged = 0, lcCentre = 0, judged = 0, centre = 0, reachJudged = 0, over = 0;
         Prim.Doubles lcErrors = new Prim.Doubles();
-        for (SessionData.Attack a : hits) {
+        SessionData.Attack previous = null;
+        for (int i = start; i < end; i++) {
+            SessionData.Attack a = s.attacks.get(i);
             if (a.distance > 1.5f) {
                 judged++;
-                if (a.aimError < 1.2f) centre++;
-                double lc = lagCompensatedError(s, a);
+                if (a.aimError < CENTER_ANGLE && acquired(s, previous, a)) centre++;
+                double lc = errors[i];
                 if (!Double.isNaN(lc)) {
                     lcJudged++;
                     lcErrors.add(lc);
-                    if (lc < 1.0) lcCentre++;
+                    if (lc < 1.0 && turned(previous, a)) lcCentre++;
                 }
+                previous = a;
             }
             if (a.has(dev.bastionac.telemetry.SessionWriter.Attack.F_PLAYER)) {
-                double opened = opened(s, a);
+                double opened = opening[i];
                 if (!Double.isNaN(opened)) {
                     reachJudged++;
                     if (a.distance > REACH_LINE + (CombatPredictionEngine.range(s,a.t)-3) + Math.max(0, opened) + Math.max(0, a.ping) * 0.0005) over++;
@@ -143,7 +193,7 @@ public final class CombatFeatures {
         }
         if (lcJudged >= ENCOUNTER_MIN_HITS) {
             out.sample("enc.aim_lc_center", Stats.wilsonLower(lcCentre, lcJudged));
-            out.sample("enc.aim_lc_error", Stats.median(lcErrors.toArray()));
+            out.sample("enc.aim_lc_error", Stats.percentile(lcErrors.a, lcErrors.n, .5));
         }
         if (judged >= ENCOUNTER_MIN_HITS) out.sample("enc.aim_center", Stats.wilsonLower(centre, judged));
         if (reachJudged >= ENCOUNTER_MIN_HITS) out.sample("enc.reach_over", Stats.wilsonLower(over, reachJudged));
@@ -160,11 +210,17 @@ public final class CombatFeatures {
      * it in (a round trip plus the interpolation ago, give or take a tick): a
      * module that aims at the target it sees lands at ≈ 0°.
      */
-    static void lagCompensatedAim(SessionData s, FeatureSet out) {
+    private static double[] lagCompensatedAim(SessionData s, FeatureSet out) {
         long centre = 0, judged = 0, blind = 0, blindJudged = 0;
-        for (SessionData.Attack a : s.attacks) {
-            if (a.distance <= 1.5f) continue;
+        SessionData.Attack previous = null;
+        double[] errors = new double[s.attacks.size()];
+        for (int i = 0; i < s.attacks.size(); i++) {
+            SessionData.Attack a = s.attacks.get(i);
+            if (a.distance <= 1.5f) { errors[i] = Double.NaN; continue; }
+            boolean fresh = turned(previous, a);
+            previous = a;
             double lc = lagCompensatedError(s, a);
+            errors[i] = lc;
             // "Behind the back" against where the player saw the target. On a
             // high ping a target can run past the player's shoulder before
             // the hit reaches the server: without its track only a low-ping
@@ -175,11 +231,12 @@ public final class CombatFeatures {
             }
             if (Double.isNaN(lc)) continue;   // no track yet: the first hit of a fight
             judged++;
-            if (lc < 1.0) centre++;
+            if (fresh && lc < 1.0) centre++;
             out.sample("cmb.aim_lc_error", lc);
         }
         out.rate("cmb.aim_lc_center", centre, judged);
         out.rate("cmb.blind_hit", blind, blindJudged);
+        return errors;
     }
 
     /** The smallest aim error against where the player could have seen the target, or NaN without a track. */
@@ -196,7 +253,6 @@ public final class CombatFeatures {
         // taken from the position one move earlier (a step at 3 blocks is
         // several degrees of parallax).
         int before = lastPos(s, s.moveT.a[now] - 1);
-        int[] eyes = before < 0 ? new int[]{now} : new int[]{now, before};
         int ping = Math.max(0, a.ping);
         long seen = a.t - ping - (long) INTERP_MS;
         long from = seen - LC_SLACK_MS, to = Math.min(a.t, seen + LC_SLACK_MS);
@@ -212,7 +268,8 @@ public final class CombatFeatures {
             double wx = s.moveX.a[then] + ex + s.targetDX.a[i];
             double wy = s.moveY.a[then] + ey + s.targetDY.a[i];
             double wz = s.moveZ.a[then] + ez + s.targetDZ.a[i];
-            for (int e : eyes) {
+            for (int j = 0; j < (before < 0 ? 1 : 2); j++) {
+                int e = j == 0 ? now : before;
                 double dx = wx - (s.moveX.a[e] + ex), dy = wy - (s.moveY.a[e] + ey), dz = wz - (s.moveZ.a[e] + ez);
                 double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
                 if (len < 1e-6) continue;
@@ -469,25 +526,17 @@ public final class CombatFeatures {
      * let a lagging (or fake-lagging) client reach as far as it liked. The
      * first hit of a fight has no track yet and is left out.
      */
-    static void reachOver(SessionData s, FeatureSet out) {
-        long over = 0, judged = 0;
-        for (SessionData.Attack a : s.attacks) {
-            if (!a.has(dev.bastionac.telemetry.SessionWriter.Attack.F_PLAYER)) continue;
-            double opened = opened(s, a);
-            // No track of the target yet (the first hit of a fight): how far it
-            // was backing off is unknown, and a target running off can measure
-            // far past 3 blocks at any ping — that hit is not judged. In a
-            // fight that lasts, every later hit has its track.
-            if (Double.isNaN(opened)) continue;
-            judged++;
-            if (a.distance > REACH_LINE + (CombatPredictionEngine.range(s,a.t)-3) + Math.max(0, opened) + Math.max(0, a.ping) * 0.0005) over++;
-            // The distance the swing was made at, as well as the server can
-            // tell: now, less what the target backed off since it was seen.
-            var ray=CombatPredictionEngine.predict(s,a);
-            double reconstructed=ray.history()&&Double.isFinite(ray.distance())?ray.distance():a.distance-Math.max(0,opened);
-            out.sample("cmb.reach_lc", reconstructed-(ray.range()-3));
-        }
-        out.rate("cmb.reach_over", over, judged);
+    static void reachOver(FeatureSet out, SessionData.Attack a, CombatPredictionEngine.Result ray, double opened) {
+        boolean isPlayer = a.has(dev.bastionac.telemetry.SessionWriter.Attack.F_PLAYER);
+        if (!isPlayer && !(ray.history() && Double.isFinite(ray.distance()) && a.ping <= REACH_MAX_PING)) return;
+        // A runner can legitimately measure far past three blocks without a track.
+        if (Double.isNaN(opened)) return;
+        double mobSlack = isPlayer ? 0.0 : 0.15;
+        boolean over = a.distance > REACH_LINE + mobSlack + (ray.range()-3) + Math.max(0, opened) + Math.max(0, a.ping) * 0.0005;
+        out.rate("cmb.reach_over", over ? 1 : 0, 1);
+        double reconstructed = ray.history() && Double.isFinite(ray.distance())
+                ? ray.distance() : a.distance - Math.max(0, opened);
+        out.sample("cmb.reach_lc", reconstructed - mobSlack - (ray.range()-3));
     }
 
     /**
@@ -513,7 +562,7 @@ public final class CombatFeatures {
         long seen = a.t - Math.max(0, a.ping) - (long) INTERP_MS;
         // Where the target was then, from where the attacker is now. Each track sample is relative to
         // where the attacker stood at its own time; read against the attacker's later position, a
-        // player sprinting at its target was credited none of the ground it covered (05.11: from both
+        // player sprinting at its target was credited none of the ground it covered (prior incident: from both
         // players' own positions the "past reach" hits of a fight were 2,0-3,5 blocks).
         int now = MovementFeatures.lowerBound(s.moveT.a, s.moveT.n, a.t + 1) - 1;
         double nearest = Double.NaN;
@@ -567,9 +616,7 @@ public final class CombatFeatures {
     /** Most combat steps the aim-grid fit reads (an even sample of the rest). */
     static final int GRID_SAMPLE = 2000;
 
-    static void rotationShape(SessionData s, FeatureSet out, Prim.Longs tpTimes, double hours) {
-        Prim.Longs combat = new Prim.Longs();
-        for (SessionData.Attack a : s.attacks) combat.add(a.t);
+    private static void rotationShape(SessionData s, FeatureSet out, Prim.Longs tpTimes, double hours, Prim.Longs combat) {
         float prevYaw = Float.NaN, prevPitch = Float.NaN;
         double prevDy = Double.NaN, prevDp = Double.NaN;
         long pairs = 0, equal = 0, wraps = 0, looks = 0, grid = 0;
@@ -621,19 +668,14 @@ public final class CombatFeatures {
         out.rate("cmb.yaw_grid", grid, looks);
         out.rate("cmb.rot_const", equal, pairs);
         if (combatSteps.n >= 40) {
-            double[] steps = combatSteps.toArray();
-            double[] noise = combatNoise.toArray();
             // A long session holds tens of thousands of steps; an even sample
             // of 2000 reads the same grid at a fraction of the cost (3.5 beta).
-            if (steps.length > GRID_SAMPLE) {
-                double[] s2 = new double[GRID_SAMPLE], n2 = new double[GRID_SAMPLE];
-                for (int k = 0; k < GRID_SAMPLE; k++) {
-                    int j = (int) ((long) k * steps.length / GRID_SAMPLE);
-                    s2[k] = steps[j];
-                    n2[k] = noise[j];
-                }
-                steps = s2;
-                noise = n2;
+            int count = Math.min(combatSteps.n, GRID_SAMPLE);
+            double[] steps = new double[count], noise = new double[count];
+            for (int k = 0; k < count; k++) {
+                int j = (int) ((long) k * combatSteps.n / count);
+                steps[k] = combatSteps.a[j];
+                noise[k] = combatNoise.a[j];
             }
             // No common grid at all is the strongest form of the signal, not
             // a reason to skip it (bestGridFit, 3.1).

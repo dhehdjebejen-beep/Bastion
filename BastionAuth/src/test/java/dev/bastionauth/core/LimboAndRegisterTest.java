@@ -23,14 +23,14 @@ class LimboAndRegisterTest {
         assertFalse(Limbo.shouldRedirectToOverworldId(Identifier.of("minecraft:the_end")));
 
         for (String id : new String[]{
-                "gulagescape:arena_1",
-                "bedwars:arena_1",
-                "siege:arena_1",
-                "skywars:arena_2",
-                "hideseek:map_1",
-                "hungergames:arena_1",
-                "tntgames:arena_1",
-                "ksk:arena_1",
+                "minigame:lobby_1",
+                "minigame:arena_1",
+                "minigame:arena_2",
+                "minigame:arena_3",
+                "arena:map_1",
+                "arena:map_2",
+                "minigame:arena_4",
+                "arena:map_3",
                 "custom:lobby"
         }) {
             assertTrue(Limbo.shouldRedirectToOverworldId(Identifier.of(id)), "Expected redirect for " + id);

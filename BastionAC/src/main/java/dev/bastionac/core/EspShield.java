@@ -6,6 +6,9 @@ import dev.bastionac.mixin.ChunkLoadingManagerAccessor;
 import net.minecraft.block.BlockState;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.ItemEntity;
+import net.minecraft.entity.vehicle.AbstractChestBoatEntity;
+import net.minecraft.entity.vehicle.ChestMinecartEntity;
+import net.minecraft.entity.vehicle.HopperMinecartEntity;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
@@ -24,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiPredicate;
 
 /**
- * Anti-ESP (3.6): another player, or an item lying on the ground, is sent to
+ * Anti-ESP (3.6): another player, a dropped item or idle storage is sent to
  * a client only while that client could see it.
  *
  * <p>Vanilla tracking sends every player and every dropped item within range,
@@ -55,6 +58,7 @@ public final class EspShield {
     private static final Map<UUID, Map<Integer, Long>> SEEN = new ConcurrentHashMap<>();
     /** viewer → (target entity id → whether the shield currently lets it through). */
     private static final Map<UUID, Map<Integer, Boolean>> SHOWN = new ConcurrentHashMap<>();
+    private static int categories = 3;
 
     private EspShield() {}
 
@@ -79,13 +83,13 @@ public final class EspShield {
     }
 
     /**
-     * Minigame arenas show everyone, as vanilla does. On a big Hunger Games map
+     * Minigame arenas show everyone, as vanilla does. On a big minigame arena map
      * watching an opponent across a valley is half the game, and the shield
      * hid them; Прятки have their own rules about who sees whom.
      */
     static boolean minigameWorld(ServerPlayerEntity viewer) {
         String ns = viewer.getEntityWorld().getRegistryKey().getValue().getNamespace();
-        return ns.equals("hideseek") || ns.equals("hungergames");
+        return false;
     }
 
     /**
@@ -110,7 +114,26 @@ public final class EspShield {
 
     /** For the tracker hook: is this an entity the shield judges? */
     public static boolean judges(Entity entity) {
-        return entity instanceof ServerPlayerEntity ? playersOn() : entity instanceof ItemEntity && itemsOn();
+        return entity instanceof ServerPlayerEntity ? playersOn() : (entity instanceof ItemEntity || storage(entity)) && itemsOn();
+    }
+
+    static boolean storage(Entity entity) {
+        return entity instanceof AbstractChestBoatEntity || entity instanceof ChestMinecartEntity
+                || entity instanceof HopperMinecartEntity;
+    }
+
+    static boolean exposeStorage(double distanceSq, double speedSq, boolean attached, boolean glowing) {
+        return distanceSq <= 12 * 12 || speedSq > .0001 || attached || glowing;
+    }
+
+    private static boolean activeStorage(ServerPlayerEntity viewer, Entity target) {
+        return storage(target) && exposeStorage(viewer.squaredDistanceTo(target), target.getVelocity().lengthSquared(),
+                target.hasPassengers() || target.hasVehicle() || target instanceof net.minecraft.entity.Leashable l && l.isLeashed(),
+                target.isGlowing());
+    }
+
+    private static double itemRange(ServerWorld world) {
+        return Math.min(96, world.getServer().getPlayerManager().getViewDistance() * 16);
     }
 
     /**
@@ -120,11 +143,22 @@ public final class EspShield {
      */
     public static boolean allowed(ServerPlayerEntity viewer, Entity target) {
         if (viewer == target || exempt(viewer) || !judges(target)) return true;
-        Map<Integer, Boolean> shown = SHOWN.computeIfAbsent(viewer.getUuid(), k -> new HashMap<>());
+        // Never hide a collidable entity outside the periodic reveal pass.
+        if (storage(target)) {
+            if (viewer.getEntityWorld() != target.getEntityWorld()) return true;
+            double range = itemRange(viewer.getEntityWorld());
+            if (viewer.squaredDistanceTo(target) > range * range) return true;
+            if (activeStorage(viewer, target)) {
+                SHOWN.computeIfAbsent(viewer.getUuid(), k -> new ConcurrentHashMap<>()).put(target.getId(), true);
+                SEEN.computeIfAbsent(viewer.getUuid(), k -> new ConcurrentHashMap<>()).put(target.getId(), BastionAC.serverTick());
+                return true;
+            }
+        }
+        Map<Integer, Boolean> shown = SHOWN.computeIfAbsent(viewer.getUuid(), k -> new ConcurrentHashMap<>());
         Boolean s = shown.get(target.getId());
         if (s == null) {
             boolean vis = revealed(viewer, target) || inSight(viewer, target, general());
-            if (vis) SEEN.computeIfAbsent(viewer.getUuid(), k -> new HashMap<>()).put(target.getId(), BastionAC.serverTick());
+            if (vis) SEEN.computeIfAbsent(viewer.getUuid(), k -> new ConcurrentHashMap<>()).put(target.getId(), BastionAC.serverTick());
             shown.put(target.getId(), vis);
             return vis;
         }
@@ -135,10 +169,10 @@ public final class EspShield {
     public static void tick(MinecraftServer server, long tick) {
         ACConfig.General g = general();
         if (g == null) return;
-        if (!playersOn() && !itemsOn()) {
-            if (!SHOWN.isEmpty()) releaseAll(server);
-            return;
-        }
+        int enabled = (playersOn() ? 1 : 0) | (itemsOn() ? 2 : 0);
+        if ((categories & ~enabled) != 0 && !SHOWN.isEmpty()) releaseAll(server);
+        categories = enabled;
+        if (enabled == 0) return;
         boolean players = playersOn() && tick % Math.max(1, g.espCheckIntervalTicks) == 0;
         boolean items = itemsOn() && tick % Math.max(1, g.espItemCheckIntervalTicks) == 0;
         if (!players && !items) return;
@@ -154,15 +188,22 @@ public final class EspShield {
                     }
                 }
                 if (items) {
-                    double range = Math.min(96, world.getServer().getPlayerManager().getViewDistance() * 16);
+                    double range = itemRange(world);
                     Set<Integer> present = new HashSet<>();
-                    for (ItemEntity item : world.getEntitiesByClass(ItemEntity.class,
-                            viewer.getBoundingBox().expand(range, range, range), e -> true)) {
+                    for (Entity item : world.getOtherEntities(viewer, viewer.getBoundingBox().expand(range, range, range),
+                            e -> e instanceof ItemEntity || storage(e))) {
+                        if (storage(item) && viewer.squaredDistanceTo(item) > range * range) continue;
                         present.add(item.getId());
                         judge(world, viewer, item, free, seen, shown, tick, g);
                     }
                     // Items that despawned, were picked up or left range: forget them.
-                    shown.keySet().removeIf(id -> !present.contains(id) && !(world.getEntityById(id) instanceof ServerPlayerEntity));
+                    for (var pair : shown.entrySet()) {
+                        if (present.contains(pair.getKey())) continue;
+                        Entity target = world.getEntityById(pair.getKey());
+                        if (target instanceof ServerPlayerEntity) continue;
+                        shown.remove(pair.getKey());
+                        if (!pair.getValue() && storage(target)) recheck(world, viewer, target);
+                    }
                     seen.keySet().removeIf(id -> !shown.containsKey(id));
                 }
             }
@@ -171,7 +212,7 @@ public final class EspShield {
 
     private static void judge(ServerWorld world, ServerPlayerEntity viewer, Entity target, boolean free,
                               Map<Integer, Long> seen, Map<Integer, Boolean> shown, long tick, ACConfig.General g) {
-        boolean vis = free || revealed(viewer, target) || inSight(viewer, target, g);
+        boolean vis = free || activeStorage(viewer, target) || revealed(viewer, target) || inSight(viewer, target, g);
         if (vis) seen.put(target.getId(), tick);
         long last = seen.getOrDefault(target.getId(), Long.MIN_VALUE / 2);
         boolean show = vis || tick - last < g.espHideDelayTicks;
@@ -185,6 +226,13 @@ public final class EspShield {
         SHOWN.remove(player.getUuid());
         for (Map<Integer, Long> m : SEEN.values()) m.remove(player.getId());
         for (Map<Integer, Boolean> m : SHOWN.values()) m.remove(player.getId());
+    }
+
+    public static void shutdown() {
+        SEEN.clear();
+        SHOWN.clear();
+        categories = 3;
+        setReveal(null);
     }
 
     /** The shield was switched off: every hidden pair is handed back to vanilla. */
@@ -234,7 +282,8 @@ public final class EspShield {
         }
         double near = g.espAlwaysVisibleRadius;
         if (eye.squaredDistanceTo(center) <= near * near) return true;
-        if (!inCone(viewer.getRotationVec(1.0f), center.subtract(eye), g.espViewConeDegrees)) return false;
+        // Vehicles remain collidable behind the viewer. Only opaque walls hide idle storage.
+        if (!storage(target) && !inCone(viewer.getRotationVec(1.0f), center.subtract(eye), g.espViewConeDegrees)) return false;
         double half = (box.maxX - box.minX) / 2 + 0.3;   // a little wider than the hitbox: reveal early
         Vec3d to = center.subtract(eye);
         Vec3d side = new Vec3d(-to.z, 0, to.x);

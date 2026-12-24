@@ -186,6 +186,52 @@ public final class RhythmTracker {
         // periodic when the values actually vary, otherwise the label is noise.
         boolean periodic = !constant && bestScore >= PERIOD_SCORE;
 
+        // (2b) phase-coherent periodicity for tick-quantised / jittered clickers
+        //      at any CPS (e.g. 50/100 ms at 13.3 CPS or 100/150 ms at 8 CPS):
+        //      each residue class (i % p) stays tightly clustered around its own
+        //      mean while distinct phases stay separated by >= 25 ms.
+        if (!constant && !periodic && n >= 16 && sd >= 12.0) {
+            double phaseTol = Math.max(15.0, mean * 0.12);
+            int bestPhasePeriod = 0;
+            double bestPhaseHitRate = 0;
+            for (int p = 2; p <= MAX_PERIOD; p++) {
+                double[] pSum = new double[p];
+                int[] pCnt = new int[p];
+                for (int i = 0; i < n; i++) {
+                    int r = i % p;
+                    pSum[r] += gaps[i];
+                    pCnt[r]++;
+                }
+                double minMean = Double.MAX_VALUE;
+                double maxMean = -Double.MAX_VALUE;
+                double[] pMean = new double[p];
+                for (int r = 0; r < p; r++) {
+                    pMean[r] = pSum[r] / pCnt[r];
+                    if (pMean[r] < minMean) minMean = pMean[r];
+                    if (pMean[r] > maxMean) maxMean = pMean[r];
+                }
+                if (maxMean - minMean < 25.0) continue;
+                double sqErr = 0;
+                int hits = 0;
+                for (int i = 0; i < n; i++) {
+                    double err = Math.abs(gaps[i] - pMean[i % p]);
+                    sqErr += err * err;
+                    if (err <= phaseTol) hits++;
+                }
+                double phaseSd = Math.sqrt(sqErr / n);
+                double hitRate = (double) hits / n;
+                if (phaseSd <= Math.max(12.0, sd * 0.38) && hitRate >= 0.85 && hitRate > bestPhaseHitRate) {
+                    bestPhaseHitRate = hitRate;
+                    bestPhasePeriod = p;
+                }
+            }
+            if (bestPhasePeriod > 0) {
+                periodic = true;
+                bestPeriod = bestPhasePeriod;
+                bestScore = bestPhaseHitRate;
+            }
+        }
+
         // (3) jitter present, but tighter than one tick and without a single
         //     outlier — human input is quantised to ~50 ms steps and always
         //     eventually drops a click.

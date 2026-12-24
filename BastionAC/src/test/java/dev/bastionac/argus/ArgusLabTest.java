@@ -1,6 +1,7 @@
 package dev.bastionac.argus;
 
 import dev.bastionac.argus.LabSimulator.Cheat;
+import dev.bastionac.argus.features.Features;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -23,6 +24,15 @@ class ArgusLabTest {
     @AfterEach
     void shippedPrior() {
         Calibration.Prior.override(null);
+    }
+
+    @Test
+    void everyFeatureHasAnExplicitPriorWeight() {
+        var prior = Calibration.Prior.get().weights();
+        assertTrue(prior.keySet().containsAll(Features.ALL.keySet()),
+                () -> "Missing weights: " + Features.ALL.keySet().stream().filter(k -> !prior.containsKey(k)).toList());
+        assertTrue(prior.containsKey(Calibration.SIG));
+        assertEquals(Features.ALL.size() + 1, prior.size());
     }
 
     @Test

@@ -206,7 +206,7 @@ public final class BanManager {
             ServerPlayerEntity online = srv.getPlayerManager().getPlayer(uuid);
             if (online != null && online.networkHandler != null) {
                 online.networkHandler.disconnect(TextFmt.literal(
-                        Lang.t("&c&lВы заблокированы.\n&7Причина: подтверждённая цепочка нарушений.\n&7Обжалование: официальный канал MaxCora.")));
+                        Lang.t("&c&lВы заблокированы.\n&7Причина: подтверждённая цепочка нарушений.\n&7Обжалование: обратитесь к администрации сервера.")));
             }
             if (cfg.broadcastBan) {
                 srv.getPlayerManager().broadcast(TextFmt.literal(
@@ -216,7 +216,7 @@ public final class BanManager {
         });
         HistoryManager.recordBan(HistoryManager.Kind.EDR_CHAIN_BAN, uuid, name, kinds, minutes,
                 "burned chain #" + burnedCount + " [" + kinds + "]" + (maskedIp == null ? "" : " ip=" + maskedIp));
-        BastionAC.LOGGER.warn("[CHAINBAN] {} banned {}h for a burned attack chain (#{}, checks={}, prior bans={}, ip={})",
+        BastionAC.LOGGER.warn("[CHAINBAN] {} banned {}m for a burned attack chain (#{}, checks={}, prior bans={}, ip={})",
                 name, minutes, burnedCount, kinds, priorBans, maskedIp == null ? "?" : maskedIp);
     }
 
@@ -268,7 +268,7 @@ public final class BanManager {
             if (online != null && online.networkHandler != null) {
                 online.networkHandler.disconnect(TextFmt.literal(
                         Lang.t("&c&lВы заблокированы.\n&7Причина: решение аналитической системы защиты (дело #") + caseId + Lang.t(").\n"
-                                + "&7Срок: &f") + formatMinutes(minutes) + Lang.t("\n&7Обжалование: официальный канал MaxCore.")));
+                                + "&7Срок: &f") + formatMinutes(minutes) + Lang.t("\n&7Обжалование: обратитесь к администрации сервера.")));
             }
             if (cfg.broadcastBan) {
                 srv.getPlayerManager().broadcast(TextFmt.literal(
@@ -407,7 +407,7 @@ public final class BanManager {
             if (online != null && online.networkHandler != null) {
                 online.networkHandler.disconnect(TextFmt.literal(
                         Lang.t("&c&lВы заблокированы навсегда.\n&7Причина: попытка нарушить работу сервера.\n"
-                                + "&7Обжалование: официальный канал MaxCora.")));
+                                + "&7Обжалование: обратитесь к администрации сервера.")));
             }
             if (cfg.broadcastBan) {
                 srv.getPlayerManager().broadcast(TextFmt.literal(
@@ -524,7 +524,7 @@ public final class BanManager {
     }
 
     /**
-     * The owner confirmed it (08.11: "подтверждённые читы — бан на 3 недели"): a fixed term, offline
+     * The owner confirmed it (prior incident: "подтверждённые читы — бан на 3 недели"): a fixed term, offline
      * or online, on top of whatever the ladder gave. It also counts as a prior ban.
      */
     public static void confirmedCheatBan(UUID uuid, String name, String why) {
@@ -554,7 +554,7 @@ public final class BanManager {
             ServerPlayerEntity online = srv.getPlayerManager().getPlayer(uuid);
             if (online != null && online.networkHandler != null) {
                 online.networkHandler.disconnect(TextFmt.literal(Lang.t("&c&lВы заблокированы.\n&7Причина: читы (подтверждено администрацией)\n&7Срок: &f")
-                        + formatDuration(days * 24) + Lang.t("\n&7Обжалование: официальный канал MaxCore.")));
+                        + formatDuration(days * 24) + Lang.t("\n&7Обжалование: обратитесь к администрации сервера.")));
             }
         });
         HistoryManager.recordBan(HistoryManager.Kind.MANUAL_BAN, uuid, name, "cheat", days * 1440, Lang.t("читы подтверждены: ") + why);

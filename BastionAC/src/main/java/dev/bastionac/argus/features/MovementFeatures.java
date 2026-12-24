@@ -37,6 +37,48 @@ public final class MovementFeatures {
         default boolean spear(int itemRawId) { return false; }
     }
 
+    // Registry properties are functions of raw IDs. Keep only the last result of
+    // each lookup for this replay: even absence of a usable multiplier is stable.
+    static BlockInfo local(BlockInfo source) {
+        return source == null || source instanceof Materials ? source : new Materials(source);
+    }
+
+    private static final class Materials implements BlockInfo {
+        private final BlockInfo source;
+        private int block, item, weapon;
+        private boolean hasBlock, hasItem, hasWeapon, spear;
+        private float slip, use;
+
+        Materials(BlockInfo source) { this.source = source; }
+
+        public float slipperiness(int raw) {
+            if (!hasBlock || block != raw) {
+                slip = source.slipperiness(raw);
+                block = raw;
+                hasBlock = true;
+            }
+            return slip;
+        }
+
+        public float useMultiplier(int raw) {
+            if (!hasItem || item != raw) {
+                use = source.useMultiplier(raw);
+                item = raw;
+                hasItem = true;
+            }
+            return use;
+        }
+
+        public boolean spear(int raw) {
+            if (!hasWeapon || weapon != raw) {
+                spear = source.spear(raw);
+                weapon = raw;
+                hasWeapon = true;
+            }
+            return spear;
+        }
+    }
+
     /** Environment bits that make a tick unjudgeable. */
     static final int EXCLUDE = ENV_LIQUID | ENV_CLIMBABLE | ENV_WEB | ENV_POWDER | ENV_BUBBLE | ENV_SLIME | ENV_BED
             | ENV_HONEY_OR_SOUL | ENV_SCAFFOLDING | ENV_BERRY | ENV_GLIDING | ENV_VEHICLE | ENV_RIPTIDE | ENV_FLYING
@@ -70,7 +112,7 @@ public final class MovementFeatures {
     static final class Ticks {
         int n;
         double[] x, y, z;
-        boolean[] ground, hcoll, valid;
+        boolean[] ground, hcoll, valid, hasPos;
         int[] env, input, groundBlock;
         float[] speed, yaw, pitch;
         long[] t;
@@ -82,6 +124,7 @@ public final class MovementFeatures {
             ground = new boolean[cap];
             hcoll = new boolean[cap];
             valid = new boolean[cap];
+            hasPos = new boolean[cap];
             env = new int[cap];
             input = new int[cap];
             groundBlock = new int[cap];
@@ -90,23 +133,107 @@ public final class MovementFeatures {
             pitch = new float[cap];
             t = new long[cap];
         }
+
+        // Geometry is immutable after reconstruction. Only the ordinary stream
+        // receives the glide mask; wall and legacy queries own a separate mask.
+        private Ticks(Ticks source, boolean[] mask) {
+            n = source.n;
+            x = source.x; y = source.y; z = source.z; t = source.t;
+            ground = source.ground; hcoll = source.hcoll; hasPos = source.hasPos;
+            env = source.env; input = source.input; groundBlock = source.groundBlock;
+            speed = source.speed; yaw = source.yaw; pitch = source.pitch;
+            valid = mask;
+        }
+    }
+
+    record Streams(Ticks movement, Ticks wall, Ticks response) {}
+
+    static Streams reconstruct(SessionData s, boolean tickMode, boolean[] bad, boolean[] wallBad) {
+        boolean[] wallValid = new boolean[tickMode ? clientTickCount(s) : s.moveT.n];
+        // The response to velocity must see the very ticks the movement grace
+        // masks out. Only duplicate positions invalidate this structural view.
+        boolean[] response = tickMode && s.hasInput && s.velT.n > 0 ? new boolean[wallValid.length] : null;
+        Ticks tk = tickMode ? byClientTick(s, bad, wallBad, wallValid, response) : byPacket(s, bad, wallBad, wallValid);
+        return new Streams(tk, new Ticks(tk, wallValid), response == null ? null : new Ticks(tk, response));
     }
 
     public static void analyze(SessionData s, FeatureSet out, BlockInfo blocks) {
         int n = s.moveT.n;
         if (n < 10) return;
-        boolean[] bad = excluded(s);
-        boolean tickMode = s.tickEndT.n > 20 && (s.protocol < 0 || s.protocol >= 768);
-        Ticks tk = tickMode ? byClientTick(s, bad) : byPacket(s, bad);
-        excludeElytraHopDesync(s, tk);
-        judge(s, tk, out, blocks);
-        MovementPredictionEngine.analyze(s, tk, out, blocks);
+        boolean[] impulses = ServerImpulse.excluded(s);
+        boolean[] bad = excluded(s, true, impulses.clone());
         // Water in a 1 Hz STATE must not mask the dry part of a wall ascent.
-        // This separate stream still requires every packet to be outside liquids.
-        boolean[] wallBad = excluded(s, false);
-        wallClimbs(s, tickMode ? byClientTick(s, wallBad) : byPacket(s, wallBad), out);
-        teleports(s, out);
+        // Per-packet liquid checks and the shorter pre-setback grace still apply.
+        boolean[] wallBad = excluded(s, false, impulses.clone());
+        boolean tickMode = s.tickEndT.n > 20 && (s.protocol < 0 || s.protocol >= 768);
+        if (tickMode) waterWalk(s, out);
+        Streams streams = reconstruct(s, tickMode, bad, wallBad);
+        Ticks tk = streams.movement(), wallTicks = streams.wall();
+        excludeElytraHopDesync(s, tk);
+        if (tickMode) stepUps(s, tk, out);
+        blocks = local(blocks);
+        judge(s, tk, out, blocks);
+        MovementPredictionEngine.analyze(s, tk, out, blocks, streams.response());
+        wallClimbs(s, wallTicks, out);
+        if (dev.bastionac.core.ClientVersion.legacy(s.protocol)) LegacyMovement.analyze(s, tk, wallTicks, out);
+        teleports(s, out, impulses);
         groundSpoofs(s, tk, tickMode, bad, out);
+    }
+
+    /** A step arrives grounded in a single position update. A jump has intermediate
+     * airborne samples, and multiple position updates invalidate a tick. */
+    private static void stepUps(SessionData s, Ticks tk, FeatureSet out) {
+        int state = -1, events = 0;
+        for (int i = 1; i < tk.n; i++) {
+            if (!tk.valid[i] || !tk.valid[i - 1] || !tk.hasPos[i] || !tk.hasPos[i - 1]
+                    || !tk.ground[i] || !tk.ground[i - 1] || ((tk.env[i] | tk.env[i - 1]) & EXCLUDE_VERTICAL) != 0
+                    || ((tk.input[i] | tk.input[i - 1]) & IN_JUMP) != 0) continue;
+            double dy = tk.y[i] - tk.y[i - 1];
+            if (dy < .75 || dy > 2 || tk.t[i] - tk.t[i - 1] > 150) continue;
+            while (state + 1 < s.states.size() && s.states.get(state + 1).t <= tk.t[i]) state++;
+            var st = state < 0 ? null : s.states.get(state);
+            if (st != null && (st.world == 3 || st.ping > 250 || st.has(ST_TELEPORT_PENDING)
+                    || dy <= st.stepHeight + .02)) continue;
+            double walk = Math.hypot(tk.x[i] - tk.x[i - 1], tk.z[i] - tk.z[i - 1]);
+            if (walk < .02 || walk > .8 || PacketFeatures.delayed(s, tk.t[i])) continue;
+            events++;
+            out.moment("move.step_up", tk.t[i]);
+        }
+        if (events >= 3) out.perHour("move.step_up", events, Math.max(1, s.durationMs()) / 3_600_000.0);
+    }
+
+    /** Use actual position packets and require uninterrupted forward progress.
+     * A wet footprint on a bank is not evidence of unsupported movement. */
+    private static void waterWalk(SessionData s, FeatureSet out) {
+        int forbidden = (EXCLUDE_VERTICAL & ~ENV_LIQUID) | ENV_SUPPORT | ENV_GROUND_BELOW
+                | ENV_FLOOR_FACE | ENV_ICE | ENV_CUSHION;
+        int run = 0, state = -1;
+        for (int i = 0; i < s.moveT.n; i++) {
+            long t = s.moveT.a[i];
+            int env = s.moveEnv.a[i];
+            if ((env & (forbidden | ENV_LIQUID)) != ENV_LIQUID || (s.moveFlags.a[i] & MV_POS) == 0) {
+                run = 0;
+                continue;
+            }
+            while (state + 1 < s.states.size() && s.states.get(state + 1).t <= t) state++;
+            var st = state < 0 ? null : s.states.get(state);
+            if ((st != null && (exemptMode(st) || st.world == 3 || st.ping > 250
+                    || st.has(ST_TELEPORT_PENDING | ST_SWIMMING | ST_CLIMBING)))
+                    || PacketFeatures.anyIn(s.useT, t - 1000, t + 100)
+                    || PacketFeatures.anyIn(s.vehicleT, t - 1500, t + 100)
+                    || PacketFeatures.anyIn(s.tpSentT, t - 1000, t + 100)
+                    || PacketFeatures.anyIn(s.corrT, t - 1000, t + 100)
+                    || PacketFeatures.anyIn(s.velT, t - 1500, t)) {
+                run = 0;
+                continue;
+            }
+            boolean level = i > 0 && s.moveTick.a[i] == s.moveTick.a[i - 1] + 1 && t - s.moveT.a[i - 1] <= 150
+                    && Math.abs(s.moveY.a[i] - s.moveY.a[i - 1]) <= .01
+                    && Math.hypot(s.moveX.a[i] - s.moveX.a[i - 1], s.moveZ.a[i] - s.moveZ.a[i - 1]) > .05;
+            run = level && (s.moveFlags.a[i] & (MV_GROUND | MV_HCOLL)) == MV_GROUND ? run + 1 : 0;
+            out.rate("move.water_walk", run >= 8 ? 1 : 0, 1);
+            if (run >= 8) out.moment("move.water_walk", t);
+        }
     }
 
     /**
@@ -196,9 +323,12 @@ public final class MovementFeatures {
     }
 
     static void teleports(SessionData s, FeatureSet out) {
+        teleports(s, out, ServerImpulse.excluded(s));
+    }
+
+    private static void teleports(SessionData s, FeatureSet out, boolean[] skip) {
         int n = s.moveT.n;
         long[] t = s.moveT.a;
-        boolean[] skip = ServerImpulse.excluded(s);
         markAround(skip, t, n, s.tpSentT, 0, 1500);
         markAround(skip, t, n, s.tpConfT, 0, 500);
         markAround(skip, t, n, s.lifeT, 200, 5000);
@@ -215,7 +345,7 @@ public final class MovementFeatures {
                     skip[i] = true;
                 }
                 // Lying down moves the player onto the bed in one packet, between two 1 Hz states:
-                // the state after the move already says asleep (4,4 blocks in one move, 02.11).
+                // the state after the move already says asleep (4,4 blocks in one move, prior incident).
                 if (si + 1 < s.states.size() && s.states.get(si + 1).has(ST_SLEEPING)) skip[i] = true;
                 if (si + 1 < s.states.size() && exemptMode(s.states.get(si + 1))) skip[i] = true;
             }
@@ -250,14 +380,19 @@ public final class MovementFeatures {
             while (!s.states.isEmpty() && siState + 1 < s.states.size() && s.states.get(siState + 1).t <= t[i]) siState++;
             double x = s.moveX.a[i], y = s.moveY.a[i], z = s.moveZ.a[i];
             if (have) {
-                if (!skip[i]) {
+                // Environment is sampled before the server applies the launch. Require the
+                // very next sample to confirm it and keep larger displacements visible.
+                boolean launch = i + 1 < n && (s.moveEnv.a[i + 1] & ENV_RIPTIDE) != 0
+                        && t[i + 1] - t[i] <= 100 && (s.moveTick.n <= i + 1 || s.moveTick.a[i + 1] - s.moveTick.a[i] <= 1)
+                        && Math.hypot(Math.hypot(x - px, z - pz), y - py) <= 3.5;
+                if (!skip[i] && !launch) {
                     double limit = TELEPORT_H * Math.max(1.0, s.moveSpeed.a[i] / 0.13);
-                    if (Math.hypot(x - px, z - pz) > limit) {
+                    if (Math.hypot(x - px, z - pz) > limit && !bedEntry(s, i, px, py, pz)) {
                         count++;
                         out.moment("move.teleport", t[i]);
                     }
                 }
-                if (!vertSkip[i]) {
+                if (!vertSkip[i] && !launch) {
                     double gravity = !s.states.isEmpty() && s.states.get(siState).gravity > 0
                             ? s.states.get(siState).gravity : GRAVITY;
                     double jumpStr = !s.states.isEmpty() && s.states.get(siState).jumpStrength > 0
@@ -284,13 +419,37 @@ public final class MovementFeatures {
         }
     }
 
+    /** A short sleep can start and end between STATE snapshots. Match the click on
+     * the mattress to its head and confirm the bed under the arriving player. */
+    private static boolean bedEntry(SessionData s, int i, double px, double py, double pz) {
+        if (s.placeT.n == 0 || s.moveTick.n != s.moveT.n) return false;
+        long t = s.moveT.a[i];
+        int p = lowerBound(s.placeT.a, s.placeT.n, t + 1) - 1;
+        while (p >= 0 && s.placeMoves.a[p] > i) p--;
+        if (p < 0 || t - s.placeT.a[p] > 300 || s.placeFace.a[p] != 1
+                || Math.abs(s.placeHY.a[p] - .5625) > .001) return false;
+        long block = s.placePos.a[p];
+        int bx = MiningFeatures.unpackX(block), by = MiningFeatures.unpackY(block), bz = MiningFeatures.unpackZ(block);
+        double x = s.moveX.a[i], y = s.moveY.a[i], z = s.moveZ.a[i];
+        if (Math.abs(px - bx - .5) > 3 || Math.abs(pz - bz - .5) > 3 || Math.abs(py - by) > 2
+                || Math.abs(Math.floor(x) - bx) + Math.abs(Math.floor(z) - bz) > 1
+                || Math.abs(x - Math.floor(x) - .5) > .1 || Math.abs(z - Math.floor(z) - .5) > .1
+                || y < by + .55 || y > by + .70) return false;
+        for (int j = i + 1; j < s.moveT.n && j <= i + 2 && s.moveT.a[j] - t <= 150
+                && s.moveTick.a[j] - s.moveTick.a[i] <= 2; j++) {
+            if (Math.hypot(s.moveX.a[j] - x, s.moveZ.a[j] - z) > .15 || Math.abs(s.moveY.a[j] - y) > .15) break;
+            if ((s.moveEnv.a[j] & ENV_BED) != 0) return true;
+        }
+        return false;
+    }
+
     /** A delayed handshake excuses its exact destination once, regardless of a server pause. */
     private static void acknowledgedTeleportArrivals(SessionData s, boolean[] skip) {
         int sentCount = Math.min(s.tpSentT.n, Math.min(s.tpSentId.n,
                 Math.min(s.tpX.n, Math.min(s.tpY.n, s.tpZ.n))));
         int confirmedCount = Math.min(s.tpConfT.n, Math.min(s.tpConfId.n, s.tpConfValid.n));
         int sent = 0, confirmation = 0, pending = -1;
-        boolean confirmed = false;
+        boolean confirmed = false, arrived = false, seenConfirmation = false;
         for (int i = 0; i < s.moveT.n; i++) {
             if ((s.moveFlags.a[i] & MV_POS) == 0) continue;
             long time = s.moveT.a[i];
@@ -298,26 +457,43 @@ public final class MovementFeatures {
             while (sent < sentCount && s.tpSentT.a[sent] <= time) {
                 pending = sent++;
                 confirmed = false;
+                arrived = seenConfirmation = false;
             }
-            while (confirmation < confirmedCount && s.tpConfT.a[confirmation] <= time) {
-                if (pending >= 0 && s.tpConfT.a[confirmation] >= s.tpSentT.a[pending]
-                        && s.tpConfId.a[confirmation] == s.tpSentId.a[pending]) {
-                    confirmed = s.tpConfValid.a[confirmation] != 0;
+            while (confirmation < confirmedCount && s.tpConfT.a[confirmation] <= time
+                    && (s.tpConfMoves.n <= confirmation || s.tpConfMoves.a[confirmation] <= i)) {
+                // A stalled stream may contain old positions between the send and the
+                // confirmation. Only the exact, duplicated arrival in the same client
+                // tick immediately after the recorded confirmation identifies that case.
+                if (sent > 0 && s.tpConfId.a[confirmation] == s.tpSentId.a[sent - 1]
+                        && s.tpConfT.a[confirmation] >= s.tpSentT.a[sent - 1] && !seenConfirmation) {
+                    seenConfirmation = true;
+                    boolean valid = s.tpConfValid.a[confirmation] != 0;
+                    if (pending >= 0) confirmed = valid;
+                    else if (valid && !arrived && s.tpConfMoves.n > confirmation && s.tpConfMoves.a[confirmation] == i
+                            && time - s.tpConfT.a[confirmation] <= 1000 && s.tickEndT.n > 20
+                            && i + 1 < s.moveT.n && i + 1 < s.moveTick.n && s.moveTick.a[i] == s.moveTick.a[i + 1]
+                            && s.moveT.a[i + 1] == time && (s.moveFlags.a[i + 1] & MV_POS) != 0
+                            && atTarget(s, i, sent - 1) && atTarget(s, i + 1, sent - 1)) skip[i] = true;
                 }
                 confirmation++;
             }
+            if (!seenConfirmation && !arrived && sent > 0) arrived = atTarget(s, i, sent - 1);
             if (pending >= 0) {
                 // The writer records vanilla's resolved absolute target. Compare the
                 // same 1/4096 grid as the position stream, including the vertical axis.
-                if (confirmed && sameQuantizedPosition(s.moveX.a[i], s.tpX.a[pending])
-                        && sameQuantizedPosition(s.moveY.a[i], s.tpY.a[pending])
-                        && sameQuantizedPosition(s.moveZ.a[i], s.tpZ.a[pending])) skip[i] = true;
+                if (confirmed && atTarget(s, i, pending)) skip[i] = true;
                 // The first position consumes the handshake even before confirmation
                 // or on a mismatch; a later jump cannot reuse an old destination.
                 pending = -1;
                 confirmed = false;
             }
         }
+    }
+
+    private static boolean atTarget(SessionData s, int move, int id) {
+        return sameQuantizedPosition(s.moveX.a[move], s.tpX.a[id])
+                && sameQuantizedPosition(s.moveY.a[move], s.tpY.a[id])
+                && sameQuantizedPosition(s.moveZ.a[move], s.tpZ.a[id]);
     }
 
     private static boolean sameQuantizedPosition(double observed, double target) {
@@ -329,12 +505,11 @@ public final class MovementFeatures {
 
     /** Moves too close to anything that legitimately moves a player. */
     static boolean[] excluded(SessionData s) {
-        return excluded(s, true);
+        return excluded(s, true, ServerImpulse.excluded(s));
     }
 
-    private static boolean[] excluded(SessionData s, boolean excludeWetState) {
+    private static boolean[] excluded(SessionData s, boolean excludeWetState, boolean[] bad) {
         int n = s.moveT.n;
-        boolean[] bad = ServerImpulse.excluded(s);
         long[] t = s.moveT.a;
         // A setback must not erase the wall ascent which caused it. Keep the
         // existing post-setback grace; only ordinary replay excludes earlier ticks.
@@ -360,7 +535,7 @@ public final class MovementFeatures {
                 bad[i] = true;
             }
             // The state is sampled once a second: the moves of the second in which the game mode
-            // switched to creative or spectator belong to the new mode (3.7.0 b21, 09.11: an
+            // switched to creative or spectator belong to the new mode (3.7.0 b21, prior incident: an
             // operator's spectator flight read as "rise against gravity 4.5%").
             if (si + 1 < s.states.size() && exemptMode(s.states.get(si + 1))) bad[i] = true;
         }
@@ -395,13 +570,20 @@ public final class MovementFeatures {
      * teleport answer or a cheat; either way it is not judged.
      */
     static Ticks byClientTick(SessionData s, boolean[] bad) {
+        return byClientTick(s, bad, null, null, null);
+    }
+
+    private static int clientTickCount(SessionData s) {
+        int last = s.moveTick.a[s.moveT.n - 1];
+        return Math.max(1, Math.min(last - s.moveTick.a[0] + 1, 2_000_000));
+    }
+
+    private static Ticks byClientTick(SessionData s, boolean[] bad, boolean[] wallBad, boolean[] wallValid,
+                                      boolean[] response) {
         int n = s.moveT.n;
-        int first = s.moveTick.a[0], last = s.moveTick.a[n - 1];
-        int len = Math.max(1, Math.min(last - first + 1, 2_000_000));
+        int first = s.moveTick.a[0], len = clientTickCount(s);
         Ticks tk = new Ticks(len);
         tk.n = len;
-        int[] posCount = new int[len];
-        boolean[] tickBad = new boolean[len];
         double px = s.moveX.a[0], py = s.moveY.a[0], pz = s.moveZ.a[0];
         boolean g = (s.moveFlags.a[0] & MV_GROUND) != 0;
         int env = s.moveEnv.a[0], input = s.moveInput.a[0], gb = s.moveGround.a[0];
@@ -409,15 +591,16 @@ public final class MovementFeatures {
         float yaw = firstYaw(s);
         float pitch = firstPitch(s);
         int mi = 0;
-        boolean lastBad = false;
+        boolean lastBad = false, lastWallBad = false;
         for (int k = 0; k < len; k++) {
             int tick = first + k;
-            boolean hc = false;
+            int posCount = 0;
+            boolean hc = false, tickBad = false, wallTickBad = false;
             long tt = mi < n ? s.moveT.a[Math.min(mi, n - 1)] : s.moveT.a[n - 1];
             while (mi < n && s.moveTick.a[mi] == tick) {
                 int f = s.moveFlags.a[mi];
                 if ((f & MV_POS) != 0) {
-                    posCount[k]++;
+                    posCount++;
                     px = s.moveX.a[mi];
                     py = s.moveY.a[mi];
                     pz = s.moveZ.a[mi];
@@ -433,15 +616,23 @@ public final class MovementFeatures {
                     pitch = s.movePitch.a[mi];
                 }
                 tt = s.moveT.a[mi];
-                if (bad[mi]) tickBad[k] = true;
                 lastBad = bad[mi];
+                tickBad |= lastBad;
+                if (wallValid != null) {
+                    lastWallBad = wallBad[mi];
+                    wallTickBad |= lastWallBad;
+                }
                 mi++;
             }
             // A tick without a packet is the last packet's state carried on:
             // hovering in creative flight sends nothing, and those silent ticks
             // were judged as a survival player defying gravity (3.4 — an
             // operator flying in creative read as 65% "rise").
-            if (posCount[k] == 0 && lastBad) tickBad[k] = true;
+            if (posCount == 0) {
+                tickBad |= lastBad;
+                wallTickBad |= lastWallBad;
+            }
+            tk.hasPos[k] = posCount > 0;
             tk.x[k] = px;
             tk.y[k] = py;
             tk.z[k] = pz;
@@ -454,7 +645,9 @@ public final class MovementFeatures {
             tk.yaw[k] = yaw;
             tk.pitch[k] = pitch;
             tk.t[k] = tt;
-            tk.valid[k] = posCount[k] <= 1 && !tickBad[k];
+            tk.valid[k] = posCount <= 1 && !tickBad;
+            if (wallValid != null) wallValid[k] = posCount <= 1 && !wallTickBad;
+            if (response != null) response[k] = posCount <= 1;
         }
         return tk;
     }
@@ -465,6 +658,10 @@ public final class MovementFeatures {
      * tick it moves. A gap breaks the chain.
      */
     static Ticks byPacket(SessionData s, boolean[] bad) {
+        return byPacket(s, bad, null, null);
+    }
+
+    private static Ticks byPacket(SessionData s, boolean[] bad, boolean[] wallBad, boolean[] wallValid) {
         int n = s.moveT.n;
         Ticks tk = new Ticks(n);
         int k = 0;
@@ -477,6 +674,7 @@ public final class MovementFeatures {
                 pitch = s.movePitch.a[i];
             }
             if ((s.moveFlags.a[i] & MV_POS) == 0) continue;
+            tk.hasPos[k] = true;
             tk.yaw[k] = yaw;
             tk.pitch[k] = pitch;
             tk.x[k] = s.moveX.a[i];
@@ -489,8 +687,9 @@ public final class MovementFeatures {
             tk.groundBlock[k] = s.moveGround.a[i];
             tk.speed[k] = s.moveSpeed.a[i];
             tk.t[k] = s.moveT.a[i];
-            boolean contiguous = prevT == Long.MIN_VALUE || s.moveT.a[i] - prevT <= 250;
+            boolean contiguous = prevT == Long.MIN_VALUE || (s.moveT.a[i] >= prevT && s.moveT.a[i] - prevT <= 250);
             tk.valid[k] = !bad[i] && contiguous;
+            if (wallValid != null) wallValid[k] = !wallBad[i] && contiguous;
             prevT = s.moveT.a[i];
             k++;
         }
@@ -545,7 +744,7 @@ public final class MovementFeatures {
 
     /**
      * A run starts on the client before the server has read it. The first step is 0.027 faster
-     * than a walk, on a good connection and a bad one alike: 04.11 this alone read as "разгон по
+     * than a walk, on a good connection and a bad one alike: prior incident this alone read as "разгон по
      * земле" ten times the norm. A step taken just before the sprint shows up is that sprint.
      */
     private static boolean sprintFollows(Ticks tk, int c) {
@@ -567,6 +766,8 @@ public final class MovementFeatures {
         java.util.List<Long> highJumps = new java.util.ArrayList<>();
         BurstWindow airGainBurst = new BurstWindow(120, 10, 40);
         BurstWindow airTurnBurst = new BurstWindow(120, 10, 40);
+        int delayedTurns = 0;
+        long firstDelayed = Long.MAX_VALUE, lastDelayed = Long.MIN_VALUE;
         BurstWindow riseBurst = new BurstWindow(120, 24, 60);
         int stateIndex=0;
 
@@ -575,7 +776,8 @@ public final class MovementFeatures {
             // World index 3 groups mod-defined dimensions. The record cannot identify
             // their ability/input contract. Abstain from vanilla key assertions there;
             // packet timing, physical movement and the separate wall ascent stay active.
-            boolean vanillaKeys=keys&&(s.states.isEmpty()||s.states.get(stateIndex).world!=3);
+            boolean customWorld = !s.states.isEmpty() && s.states.get(stateIndex).world == 3;
+            boolean vanillaKeys = keys && !customWorld;
             int b = c - 1, a = c - 2;
             if (!tk.valid[a] || !tk.valid[b] || !tk.valid[c]) continue;
             if (((tk.env[a] | tk.env[b] | tk.env[c]) & EXCLUDE) != 0) continue;
@@ -600,7 +802,7 @@ public final class MovementFeatures {
             double slipA = ga ? slip(blocks, tk.groundBlock[a]) : 1.0;
             // The recorded ground block is the one under the centre of the feet. On an edge or
             // a step vanilla takes the friction from the block actually holding the player, and
-            // the recording reads air there (0.6): 02.11 a slide down an ice mountain with the
+            // the recording reads air there (0.6): prior incident a slide down an ice mountain with the
             // keys released was read as 26 "разгонов без клавиш". The ICE bit says ice is under
             // the footprint; with it, ice friction is allowed — the one that keeps more speed.
             if (ga && (tk.env[a] & ENV_ICE) != 0) slipA = Math.max(slipA, ICE_SLIP);
@@ -615,7 +817,9 @@ public final class MovementFeatures {
                     && ((tk.env[a] | tk.env[b] | tk.env[c]) & EXCLUDE_VERTICAL) == 0) {
                 double jumpStr = !s.states.isEmpty() && s.states.get(stateIndex).jumpStrength > 0
                         ? s.states.get(stateIndex).jumpStrength : 0.42;
-                if (d2y > Math.max(0.65, jumpStr * 1.55) && d2y <= 2.5) {
+                boolean launch = c + 1 < tk.n && (tk.env[c + 1] & ENV_RIPTIDE) != 0
+                        && tk.t[c + 1] - tk.t[c] <= 100 && Math.hypot(d2h, d2y) <= 3.5;
+                if (!launch && d2y > Math.max(0.65, jumpStr * 1.55) && d2y <= 2.5) {
                     highJumps.add(tk.t[c]);
                     out.moment("move.high_jump", tk.t[c]);
                 }
@@ -626,7 +830,13 @@ public final class MovementFeatures {
             // reordered packet, a test harness), the attribute lags by exactly the sprint bonus:
             // trust the key and allow it (×1.3) rather than read the client's sprint as a hack.
             double speed = Math.max(0.1, tk.speed[c]);
-            if ((tk.env[c] & ENV_SPRINTING) == 0 && ((tk.input[c] & IN_SPRINT) != 0 || sprintFollows(tk, c))) speed *= 1.3;
+            if ((tk.env[c] & ENV_SPRINTING) == 0) {
+                if ((tk.input[c] & IN_SPRINT) != 0 || sprintFollows(tk, c)) speed *= 1.3;
+            } else if (customWorld && tk.speed[c] == .1f) {
+                // A custom arena can report sprinting while still publishing the base
+                // walk attribute. Allow one vanilla sprint bonus, never stack it.
+                speed = .13;
+            }
             double accel = gb ? speed * 0.21600002 / (slipB * slipB * slipB) : AIR_ACCEL;
             if (jumpTick) accel += SPRINT_JUMP;
 
@@ -652,12 +862,23 @@ public final class MovementFeatures {
                         dbg(tk, c, "air_gain", gain);
                     }
                 }
-                // ---- direction change in the air (strafe): the whole correction vector
+                // Loss of forward velocity alone is braking. Measure the residual
+                // against the forward segment, preserving lateral changes and reversals.
                 if (!gb && !gc && d2h > 0.08) {
                     turnJudged++;
-                    double turn = Math.hypot(d2x - vx, d2z - vz) - accel;
+                    double along = vh > 0 ? Math.clamp((d2x * vx + d2z * vz) / (vh * vh), 0, 1) : 0;
+                    double turn = Math.hypot(d2x - along * vx, d2z - along * vz) - accel;
                     boolean hit = turn > TOL_TURN;
-                    airTurnBurst.record(hit);
+                    // Delivery time can collapse a whole stall into one short burst.
+                    // Retain each physical observation but only amplify timely turns.
+                    boolean delayed = hit && (PacketFeatures.delayed(s, tk.t[c]) || afterStall(s, tk.t[c]) || !s.states.isEmpty()
+                            && Math.abs(s.states.get(stateIndex).t - tk.t[c]) <= 1500 && s.states.get(stateIndex).ping > 300);
+                    airTurnBurst.record(hit && !delayed);
+                    if (delayed) {
+                        delayedTurns++;
+                        firstDelayed = Math.min(firstDelayed, tk.t[c]);
+                        lastDelayed = Math.max(lastDelayed, tk.t[c]);
+                    }
                     if (hit) {
                         airTurn++;
                         out.moment("move.air_turn", tk.t[c]);
@@ -738,6 +959,8 @@ public final class MovementFeatures {
 
         out.rate("move.air_gain", airGainBurst.effectiveHits(airGain, airJudged), airJudged);
         out.rate("move.air_turn", airTurnBurst.effectiveHits(airTurn, turnJudged), turnJudged);
+        if (delayedTurns > 0 && (lastDelayed - firstDelayed <= 6000 || delayedTurns < 20))
+            out.acc("move.air_turn").unverified += delayedTurns;
         out.rate("move.ground_gain", groundGain, groundJudged);
         out.rate("move.rise", riseBurst.effectiveHits(rise, vertJudged), vertJudged);
         out.rate("move.fall_fast", fallFast, fallJudged);
@@ -799,6 +1022,14 @@ public final class MovementFeatures {
         return Math.abs(v) < 0.003 ? 0 : v;
     }
 
+    private static boolean afterStall(SessionData s, long time) {
+        int i = Math.max(1, lowerBound(s.tickEndT.a, s.tickEndT.n, time - 250));
+        for (; i < s.tickEndT.n && s.tickEndT.a[i] <= time + 50; i++) {
+            if (s.tickEndT.a[i] - s.tickEndT.a[i - 1] >= 350) return true;
+        }
+        return false;
+    }
+
     private static double slip(BlockInfo blocks, int raw) {
         if (raw < 0 || blocks == null) return 0.6;
         float s = blocks.slipperiness(raw);
@@ -858,7 +1089,8 @@ public final class MovementFeatures {
 
                 boolean exempt = !tk.valid[c - 1] || !tk.valid[c] || !isHealthyLowPing(s, si, pi, t, hasChunkFlag)
                         || t <= glideUntil || ((tk.env[c] | tk.env[c - 1]) & GS_EXCLUDE) != 0;
-                acc.step(t, exempt, tk.ground[c], tk.env[c], tk.env[c - 1], dy, true, 20);
+                acc.step(t, exempt, tk.ground[c], tk.env[c], tk.env[c - 1], dy, tk.hasPos[c], 20,
+                        tk.hcoll[c] && dx * dx + dz * dz <= .0001);
             }
         } else {
             double px = s.moveX.a[0], py = s.moveY.a[0], pz = s.moveZ.a[0];
@@ -880,7 +1112,7 @@ public final class MovementFeatures {
                 pz = z;
                 long dt = t - s.moveT.a[i - 1];
                 boolean stationary = Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6 && Math.abs(dz) < 1e-6;
-                boolean contiguous = stationary ? dt <= 1250 : dt <= 250;
+                boolean contiguous = dt >= 0 && dt <= (stationary ? 1250 : 250);
                 if (!contiguous) {
                     acc.stallCooldown = 8;
                     acc.resetStreaks();
@@ -892,7 +1124,7 @@ public final class MovementFeatures {
                         || t <= glideUntil || ((s.moveEnv.a[i] | s.moveEnv.a[i - 1]) & GS_EXCLUDE) != 0;
                 int need = stationary && dt >= 400 ? 10 : 20;
                 acc.step(t, exempt, (s.moveFlags.a[i] & MV_GROUND) != 0, s.moveEnv.a[i], s.moveEnv.a[i - 1],
-                        dy, hasPos, need);
+                        dy, hasPos, need, (s.moveFlags.a[i] & MV_HCOLL) != 0 && dx * dx + dz * dz <= .0001);
             }
         }
         if (acc.hits > 0 || acc.judged >= 25) {
@@ -918,14 +1150,16 @@ public final class MovementFeatures {
         }
 
         void step(long t, boolean exempt, boolean ground, int env, int prevEnv,
-                  double dy, boolean hasPosForAir, int antiThreshold) {
+                  double dy, boolean hasPos, int antiThreshold, boolean pinned) {
             if (exempt) {
                 resetStreaks();
                 return;
             }
+            if (!hasPos) return;
             judged++;
             long prevHits = hits;
-            if (!ground && Math.abs(dy) < 1e-6
+            // Contact jitter at a wall interrupts only the flat-floor sequence.
+            if (!pinned && !ground && Math.abs(dy) < 1e-6
                     && (env & GS_FLOOR_BITS) == GS_FLOOR_BITS
                     && (prevEnv & (ENV_SUPPORT | ENV_GROUND_BELOW)) != 0) {
                 antiStreak++;
@@ -939,7 +1173,7 @@ public final class MovementFeatures {
             } else {
                 antiStreak = 0;
             }
-            if (hasEnvTracking && stallCooldown == 0 && hasPosForAir && ground
+            if (hasEnvTracking && stallCooldown == 0 && ground
                     && (env & GS_ANY_SUPPORT) == 0 && dy < -0.08) {
                 airStreak++;
                 if (airStreak == 4) {

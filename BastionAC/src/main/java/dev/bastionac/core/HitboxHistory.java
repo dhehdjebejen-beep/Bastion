@@ -1,10 +1,13 @@
 package dev.bastionac.core;
 
+import net.minecraft.entity.Entity;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.util.math.Box;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -21,9 +24,53 @@ public final class HitboxHistory {
     /** History depth in ticks — the deepest lag compensation a check may ask for. */
     public static final int DEPTH = TICKS;
 
+    private static final class TrackedMob {
+        final WeakReference<Entity> ref;
+        volatile long lastHitTick;
+        volatile int samples;
+
+        TrackedMob(Entity entity, long lastHitTick, int samples) {
+            this.ref = new WeakReference<>(entity);
+            this.lastHitTick = lastHitTick;
+            this.samples = samples;
+        }
+    }
+
+    private static final int MOB_IDLE_TICKS = 100;
+
     private static final Map<Integer, Box[]> BOXES = new ConcurrentHashMap<>();
+    private static final Map<Integer, TrackedMob> MOBS = new ConcurrentHashMap<>();
     private static int cursor;
     private static long tick;
+
+    /**
+     * Begins or refreshes lag-compensation tracking for a recently attacked
+     * non-player entity (PvE reach). Only entities actually struck in the last
+     * few seconds are snapshotted, so world-wide mob counts add zero cost.
+     */
+    public static void trackMob(Entity entity, long serverTick) {
+        if (entity == null || entity instanceof ServerPlayerEntity || entity.isRemoved()) return;
+        int id = entity.getId();
+        TrackedMob existing = MOBS.get(id);
+        if (existing != null && existing.ref.get() == entity) {
+            existing.lastHitTick = tick;
+            Box[] ring = BOXES.get(id);
+            if (ring != null && ring[cursor] == null) {
+                ring[cursor] = entity.getBoundingBox();
+            }
+            return;
+        }
+        Box[] ring = new Box[TICKS];
+        ring[cursor] = entity.getBoundingBox();
+        BOXES.put(id, ring);
+        MOBS.put(id, new TrackedMob(entity, tick, 1));
+    }
+
+    /** Number of recorded tick snapshots currently held for a tracked mob. */
+    public static int mobSamples(int entityId) {
+        TrackedMob m = MOBS.get(entityId);
+        return m == null ? 0 : m.samples;
+    }
 
     /** Server thread, once per tick. */
     public static void snapshot(MinecraftServer server) {
@@ -33,11 +80,28 @@ public final class HitboxHistory {
             Box[] ring = BOXES.computeIfAbsent(p.getId(), id -> new Box[TICKS]);
             ring[cursor] = p.getBoundingBox();
         }
+        if (!MOBS.isEmpty()) {
+            Iterator<Map.Entry<Integer, TrackedMob>> it = MOBS.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Integer, TrackedMob> entry = it.next();
+                TrackedMob m = entry.getValue();
+                Entity e = m.ref.get();
+                if (e == null || e.isRemoved() || tick - m.lastHitTick > MOB_IDLE_TICKS) {
+                    it.remove();
+                    BOXES.remove(entry.getKey());
+                    continue;
+                }
+                Box[] ring = BOXES.computeIfAbsent(entry.getKey(), id -> new Box[TICKS]);
+                ring[cursor] = e.getBoundingBox();
+                m.samples = Math.min(TICKS, m.samples + 1);
+            }
+        }
         if (tick % 200 == 0) {
             // Drop entries of entities that no longer exist.
-            List<Integer> online = new ArrayList<>();
-            for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) online.add(p.getId());
-            BOXES.keySet().retainAll(online);
+            List<Integer> keep = new ArrayList<>();
+            for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) keep.add(p.getId());
+            keep.addAll(MOBS.keySet());
+            BOXES.keySet().retainAll(keep);
         }
     }
 
@@ -117,6 +181,14 @@ public final class HitboxHistory {
 
     public static void remove(int entityId) {
         BOXES.remove(entityId);
+        MOBS.remove(entityId);
+    }
+
+    public static void clear() {
+        BOXES.clear();
+        MOBS.clear();
+        cursor = 0;
+        tick = 0;
     }
 
     private HitboxHistory() {}

@@ -27,7 +27,7 @@ package dev.bastionac.telemetry;
 public final class TelemetryFormat {
 
     public static final int MAGIC = 0x42544C32;   // "BTL2"
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
     /** Position grain: 1/4096 block. */
     public static final double Q = 4096.0;
 
@@ -99,6 +99,16 @@ public final class TelemetryFormat {
     public static final int R_CLOSE = 32;
     /** Elytra firework rocket boost started. varint lifeTime ticks. */
     public static final int R_FIREWORK = 33;
+    /** Sparse interaction context, u8 OR of CTX_* bits. Absent in version 1. */
+    public static final int R_INTERACT_CTX = 34;
+    public static final int CTX_WALLS = 1, CTX_INTERACT_WALLS = 2, CTX_AIR_PLACE = 4,
+            CTX_ENTITY_PREDICT = 8, CTX_CRIT_NO_FALL = 16;
+    /** i64 center, then (varint run length, varint state raw ID + 1) to 729 cells.
+     * X-major, Z fastest. Encoded zero means unknown (unloaded), distinct from air. */
+    public static final int R_TERRAIN_SNAP = 35;
+    public static final int TERRAIN_RADIUS = 4, TERRAIN_SIDE = 2 * TERRAIN_RADIUS + 1;
+    public static final int TERRAIN_CELLS = TERRAIN_SIDE * TERRAIN_SIDE * TERRAIN_SIDE;
+    public static final long TERRAIN_COOLDOWN_MS = 10_000;
 
     // ---------------------------------------------------------------- bits
 
@@ -114,7 +124,20 @@ public final class TelemetryFormat {
             ENV_PUSHABLE_NEAR = 1 << 15, ENV_GLIDING = 1 << 16, ENV_VEHICLE = 1 << 17,
             ENV_SPRINTING = 1 << 18, ENV_LEVITATION = 1 << 19, ENV_SLOW_FALLING = 1 << 20,
             ENV_HONEY_OR_SOUL = 1 << 21, ENV_SCAFFOLDING = 1 << 22, ENV_BERRY = 1 << 23,
-            ENV_RIPTIDE = 1 << 24, ENV_FLYING = 1 << 25, ENV_FIREWORK = 1 << 26;
+            ENV_RIPTIDE = 1 << 24, ENV_FLYING = 1 << 25, ENV_FIREWORK = 1 << 26,
+            ENV_WATER_SURFACE = 1 << 27;
+
+    /** High nibble of the existing ENV varint: fractional speed loss in 1/30 units.
+     * Zero in older files. ADD_VALUE precedes sprint and effect multipliers. */
+    public static int frostBits(float scale, double additiveSpeed) {
+        if (!(scale > 0) || !(additiveSpeed > 0)) return 0;
+        double loss = .05 * Math.min(1, scale) / additiveSpeed;
+        return (int) Math.min(15, Math.round(30 * loss)) << 28;
+    }
+
+    public static float frostFactor(int env) {
+        return 1 - (env >>> 28) / 30f;
+    }
 
     /** STATE flags. */
     public static final int ST_VEHICLE = 1, ST_GLIDING = 1 << 1, ST_SWIMMING = 1 << 2, ST_SLEEPING = 1 << 3,

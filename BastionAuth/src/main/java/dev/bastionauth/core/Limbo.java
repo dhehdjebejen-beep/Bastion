@@ -79,9 +79,7 @@ public final class Limbo {
 
     /**
      * Whether a world key belongs to a non-vanilla dimension (such as a minigame
-     * arena: {@code gulagescape:*}, {@code bedwars:*}, {@code siege:*},
-     * {@code skywars:*}, {@code hideseek:*}, {@code hungergames:*},
-     * {@code tntgames:*}, {@code ksk:*}, etc.). Auth limbo must never trap a
+     * arena: {@code minigame:*}, {@code arena:*}, etc.). Auth limbo must never trap a
      * player inside a minigame arena; such connections are redirected to
      * Overworld limbo.
      */

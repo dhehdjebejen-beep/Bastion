@@ -7,7 +7,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * Where the agreement volumes are drawn in the masked view. Strings stand in
+ * Where optional overlay items are drawn in the masked view. Strings stand in
  * for item stacks: the layout is pure, and the slot numbers are what matters.
  */
 class InventoryMaskTest {

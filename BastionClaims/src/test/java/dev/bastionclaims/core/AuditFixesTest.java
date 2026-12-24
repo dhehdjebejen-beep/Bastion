@@ -30,10 +30,10 @@ class AuditFixesTest {
 
     @Test
     void serviceNpcsAreKnownByATagNobodyCanWrite() {
-        List<String> markers = List.of("bastion_service", "maxcore_npc_*");
+        List<String> markers = List.of("bastion_service", "server_npc_*");
         assertTrue(ClaimEvents.hasServiceTag(Set.of("bastion_service"), markers));
-        assertTrue(ClaimEvents.hasServiceTag(Set.of("x", "maxcore_npc_bank"), markers), "a prefix entry");
-        assertFalse(ClaimEvents.hasServiceTag(Set.of("maxcore_seat"), markers));
+        assertTrue(ClaimEvents.hasServiceTag(Set.of("x", "server_npc_bank"), markers), "a prefix entry");
+        assertFalse(ClaimEvents.hasServiceTag(Set.of("server_seat"), markers));
         assertFalse(ClaimEvents.hasServiceTag(Set.of(), markers));
         assertFalse(ClaimEvents.hasServiceTag(Set.of("anything"), List.of("*")), "a bare star matches nothing");
     }

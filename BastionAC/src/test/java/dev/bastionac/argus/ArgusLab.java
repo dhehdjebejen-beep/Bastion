@@ -9,6 +9,8 @@ import dev.bastionac.argus.features.MiningFeatures;
 import dev.bastionac.argus.features.MovementFeatures;
 import dev.bastionac.argus.features.PacketFeatures;
 import dev.bastionac.argus.features.VehicleFeatures;
+import dev.bastionac.argus.features.WorldFeatures;
+import dev.bastionac.argus.features.ElytraFeatures;
 import dev.bastionac.config.ACConfig;
 import dev.bastionac.telemetry.SessionData;
 import dev.bastionac.telemetry.TelemetryReader;
@@ -159,6 +161,7 @@ final class ArgusLab {
             }
         } else {
             MovementFeatures.analyze(s, fs, blocks);
+            ElytraFeatures.analyze(s, fs);
             VehicleFeatures.analyze(s, fs, real ? Analysis.VEHICLES : LabSimulator.VEHICLE_CONTEXT);
         }
         if (legacy) {
@@ -183,8 +186,11 @@ final class ArgusLab {
                         .invoke(null,s,fs,classifier,rock);
             } catch (ReflectiveOperationException e) {throw new IllegalStateException("Compile frozen combat/mining via tools/argus4.ps1 prepare",e);}
         } else {
-            CombatFeatures.analyze(s, fs);
+            if (real) CombatFeatures.analyze(s, fs);
+            else CombatFeatures.analyze(s, fs, raw -> raw == 99998);
             MiningFeatures.analyze(s, fs, real ? Analysis.CLASSIFY : raw -> raw, rock);
+            if (real) WorldFeatures.analyze(s, fs, Analysis::blockItem);
+            else WorldFeatures.analyze(s, fs);
         }
         ClientFeatures.analyze(s, fs);
         return fs;
@@ -328,6 +334,8 @@ final class ArgusLab {
                 FeatureSet fs = new FeatureSet();
                 MovementFeatures.analyze(s, fs, raw -> 0.6f);
                 PacketFeatures.analyze(s, fs);
+                WorldFeatures.analyze(s, fs);
+                ElytraFeatures.analyze(s, fs);
                 CombatFeatures.analyze(s, fs);
                 ClientFeatures.analyze(s, fs);
                 String who = f.getParent() == null ? f.toString() : f.getParent().getFileName() + "/" + f.getFileName();

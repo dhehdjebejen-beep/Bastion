@@ -109,7 +109,7 @@ public final class Claim {
 
     /**
      * Under arrest: nobody, the owner included, may enter, build or open
-     * anything inside until the flag is lifted. Set by the state (MaxCore's
+     * anything inside until the flag is lifted. Set by an external authority
      * land tax through {@link dev.bastionclaims.api.ClaimApi}) — the claim is
      * neither deleted nor transferred, it is simply sealed, so an unpaid tax
      * costs access rather than the base itself. Protection against outsiders

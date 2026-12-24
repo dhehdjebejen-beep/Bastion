@@ -66,14 +66,9 @@ public abstract class CommandManagerMixin {
         // "Unknown or incomplete command" line in latest.log. Cancel before that
         // happens; the player simply retries with correct syntax.
         if (parseResults.getContext().getCommand() == null || parseResults.getReader().canRead()) {
-            // A mistyped agreement or register command deserves the exact syntax,
-            // not the generic "log in first" — that sent newcomers in circles
-            // between /reg and /login.
-            if (root.equals("agreement") || root.equals("соглашение")) {
-                dev.bastionauth.core.ChatGate.say(player, m.text("agreement.syntax"), false);
-            } else {
-                m.warnSyntaxOrBlocked(player, root);
-            }
+            // A mistyped register or login command deserves the exact syntax,
+            // not the generic "log in first".
+            m.warnSyntaxOrBlocked(player, root);
             ci.cancel();
         }
     }

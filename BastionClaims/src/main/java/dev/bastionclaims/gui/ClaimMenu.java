@@ -13,6 +13,7 @@ import dev.bastionclaims.util.AnvilGui;
 import dev.bastionclaims.util.ChestGui;
 import dev.bastionclaims.util.Fmt;
 import dev.bastionclaims.util.Lang;
+import dev.bastionclaims.util.Worlds;
 import dev.bastionclaims.util.Teleports;
 import dev.bastionclaims.wand.ClaimWand;
 import net.minecraft.component.DataComponentTypes;
@@ -54,26 +55,26 @@ public final class ClaimMenu {
         List<Claim> claims = ClaimManager.claimsOf(p.getUuid());
         boolean unlimited = ProtectionService.isOp(p) && cfg().opBypassLimits;
         int hours = ProtectionService.playHours(p);
-        int maxClaims = unlimited ? -1 : cfg().maxClaimsFor(hours);
+        int maxClaims = unlimited ? -1 : ClaimService.maxClaimsFor(hours, 0);
         long baseBlocks = cfg().maxBlocksFor(hours);
         long bonusBlocks = dev.bastionclaims.core.PlayerExpansions.bonusBlocks(p.getUuid());
-        long maxBlocks = unlimited ? -1 : ClaimService.maxBlocksFor(hours, bonusBlocks);
+        long maxBlocks = unlimited ? -1 : ClaimService.maxBlocksFor(hours, bonusBlocks, 0L);
 
-        ChestGui gui = new ChestGui(Fmt.text(Lang.t("&2🛡 Приваты &8» &7") + owner), 6);
+        ChestGui gui = new ChestGui(Fmt.text(Lang.t("&2🛡 Приваты &8» &7") + "&8" + owner), 6);
 
         List<String> lore = new ArrayList<>();
         lore.add(Lang.t("&7Наиграно: &f") + hours + Lang.t("ч"));
         lore.add(Lang.t("&7Приватов: &f") + claims.size() + (maxClaims < 0 ? Lang.t(" &8(без лимита)") : "&8/&f" + maxClaims));
         lore.add(maxBlocks < 0 ? Lang.t("&7Лимит блоков: &fбез лимита") : Lang.t("&7Лимит блоков: &f") + Fmt.num(maxBlocks));
         if (!unlimited && bonusBlocks > 0) {
-            lore.add(String.format(Lang.t("&8(тир %s + расширение %s)"), Fmt.num(baseBlocks), Fmt.num(bonusBlocks)));
+            lore.add(Lang.t("&8(тир ") + Fmt.num(baseBlocks) + Lang.t(" + расширение ") + Fmt.num(bonusBlocks) + ")");
         }
         gui.set(4, item(Items.WRITABLE_BOOK, Lang.t("&aТвои лимиты"), lore.toArray(new String[0])), null);
 
         ClaimConfig.Expansion ex = cfg().expansion;
         if (ex != null && ex.enabled) {
             int packs = dev.bastionclaims.core.PlayerExpansions.packsOf(p.getUuid());
-            String priceText = dev.bastionclaims.core.MaxCoreBridge.formatMoney(ex.priceKopecks);
+            String priceText = Fmt.num(ex.priceKopecks / 100L);
             if (unlimited) {
                 gui.set(5, item(Items.EMERALD, Lang.t("&a➕ Расширить лимит блоков"),
                                 String.format(Lang.t("&7Пакет: &f+%s &7блоков за &f%s"), Fmt.num(ex.blocksPerPack), priceText),
@@ -113,16 +114,16 @@ public final class ClaimMenu {
                     pl -> AnvilGui.open(pl, Lang.t("&2Название привата (во всю высоту)"), "",
                             name -> finishCreate(pl, name, true)));
             gui.set(8, item(Items.COMPARATOR,
-                            Lang.t("&7⚙ Дополнительно (3D-куб для этажей/комнат)"),
+                            Lang.t("&7⚙ Дополнительно (3Д-куб для этажей/комнат)"),
                             Lang.t("&7Нужен приват только на один этаж или комнату?"),
-                            Lang.t("&8Для обычного дома лучше кнопка слева (2D)."),
+                            Lang.t("&8Для обычного дома лучше кнопка слева (2Д)."),
                             Lang.t("&8➜ клик — открыть")),
                     ClaimMenu::openAdvancedCreate);
         } else {
             gui.set(7, item(Items.GRAY_DYE, Lang.t("&7Область не выделена"),
                     Lang.t("&8Возьми топор и отметь 2 угла")), null);
             gui.set(8, item(Items.COMPARATOR,
-                            Lang.t("&7⚙ Дополнительно (3D-куб для этажей/комнат)"),
+                            Lang.t("&7⚙ Дополнительно (3Д-куб для этажей/комнат)"),
                             Lang.t("&7Сначала выдели область топором (ЛКМ + ПКМ)"),
                             Lang.t("&8Или командой: &f/приват создать3д <название>")),
                     ClaimMenu::openAdvancedCreate);
@@ -154,11 +155,6 @@ public final class ClaimMenu {
         gui.set(49, item(Items.KNOWLEDGE_BOOK, Lang.t("&e❓ Как пользоваться приватами"),
                 Lang.t("&7Гайд: создание, флаги, лимиты, команды"), Lang.t("&8➜ открыть")), ClaimMenu::openHelp);
 
-        if (maxCoreLoaded()) {
-            gui.set(45, item(Items.COMPASS, Lang.t("&9◀ Приложение МАХ"),
-                    Lang.t("&7Вернуться в главное меню сервера"), Lang.t("&8▸ нажми")), ClaimMenu::backToApp);
-        }
-
         if (ProtectionService.isOp(p)) {
             gui.set(53, item(Items.ENDER_EYE, Lang.t("&c⚙ Все приваты сервера"),
                     Lang.t("&7Управление любым приватом (админ)"), Lang.t("&8➜ клик")), pl -> openAll(pl, 0));
@@ -168,7 +164,7 @@ public final class ClaimMenu {
                         try {
                             BastionClaims.setLanguage(Lang.next());
                         } catch (Exception e) {
-                            BastionClaims.LOGGER.warn("Could not save the language to config.json", e);
+                            BastionClaims.LOGGER.warn("Не удалось сохранить язык в config.json", e);
                         }
                         open(pl);
                     });
@@ -189,20 +185,20 @@ public final class ClaimMenu {
                 Lang.t("&7можешь только ты и доверенные.")), null);
 
         gui.set(19, item(Items.WOODEN_AXE, Lang.t("&b1. Как создать приват"),
-                Lang.t("&7• Возьми топор: &f/claim wand&7 (или кнопка)"),
+                Lang.t("&7• Возьми топор: &f/топор&7 или &f/приват топор&7 (или кнопка)"),
                 Lang.t("&7• &fЛКМ&7 по блоку — 1-й угол"),
                 Lang.t("&7• &fПКМ&7 по блоку — 2-й угол"),
-                Lang.t("&7• Нажми «Создать» в меню или &f/claim create <имя>")), null);
+                Lang.t("&7• Нажми «Создать» в меню или &f/приват создать <имя>")), null);
 
         gui.set(20, item(Items.GRASS_BLOCK, Lang.t("&b2. Форма привата"),
                 Lang.t("&aВо всю высоту&7 — от бедрока до неба,"),
                 Lang.t("&7лимит по площади. Это то, что нужно почти всегда:"),
                 Lang.t("&7погреб и крыша защищены тоже."),
-                Lang.t("&8   &f/claim create2d <имя>"),
-                Lang.t("&aКуб 3D&7 — ровно по двум точкам, лимит по объёму."),
-                Lang.t("&8   &f/claim create3d <имя>"),
-                Lang.t("&8Обычный &f/claim create&8 делает ")
-                        + (cfg().fullHeightByDefault ? Lang.t("во всю высоту.") : Lang.t("куб 3D."))), null);
+                Lang.t("&8   &f/приват создать2д <имя>"),
+                Lang.t("&aКуб 3Д&7 — ровно по двум точкам, лимит по объёму."),
+                Lang.t("&8   &f/приват создать3д <имя>"),
+                Lang.t("&8Обычный &f/приват создать&8 делает ")
+                        + (cfg().fullHeightByDefault ? Lang.t("во всю высоту.") : Lang.t("куб 3Д."))), null);
 
         List<String> limits = new ArrayList<>();
         limits.add(Lang.t("&7Лимиты растут с наигранным временем:"));
@@ -210,63 +206,63 @@ public final class ClaimMenu {
             limits.add("&f" + t.minHours + Lang.t("ч+ &7→ &f") + t.maxClaims + Lang.t(" прив. &7по &f") + t.maxBlocksPerClaim + Lang.t(" &7блоков"));
         }
         if (cfg().expansion != null && cfg().expansion.enabled) {
-            limits.add(String.format(Lang.t("&a+%s блоков &7можно докупить за &e%s &8(/claim expand)"),
-                    Fmt.num(cfg().expansion.blocksPerPack),
-                    dev.bastionclaims.core.MaxCoreBridge.formatMoney(cfg().expansion.priceKopecks)));
+            limits.add(String.format(Lang.t("&a+%s блоков &7можно докупить &8(/приват расширить)"),
+                    Fmt.num(cfg().expansion.blocksPerPack)));
         }
         limits.add(Lang.t("&8У операторов лимитов нет."));
         gui.set(21, item(Items.CLOCK, Lang.t("&b3. Лимиты и часы"), limits.toArray(new String[0])), null);
 
         gui.set(22, item(Items.REDSTONE, Lang.t("&b4. Флаги привата"),
-                Lang.t("&fpvp&7 — можно ли драться внутри"),
-                Lang.t("&fmobs&7 — грифинг мобами (криперы)"),
-                Lang.t("&fmobdmg&7 — урон игроку от мобов"),
-                Lang.t("&fexplosions&7 — взрывы ТНТ ломают блоки"),
-                Lang.t("&ffluids&7 — жидкости затекают извне"),
-                Lang.t("&fpistons&7 — поршни извне двигают блоки"),
-                Lang.t("&fhoppers&7 — воронки извне лезут в сундуки"),
-                Lang.t("&fcontainers&8/&fdoors&7 — доступ гостям"),
-                Lang.t("&8Всё ВЫКЛ = приват защищён. Меню или /claim flag")), null);
+                Lang.t("&fпвп&7 — можно ли драться внутри"),
+                Lang.t("&fмобы&7 — грифинг мобами (криперы)"),
+                Lang.t("&fуронмобов&7 — урон игроку от мобов"),
+                Lang.t("&fвзрывы&7 — взрывы ТНТ ломают блоки"),
+                Lang.t("&fжидкости&7 — жидкости затекают извне"),
+                Lang.t("&fпоршни&7 — поршни извне двигают блоки"),
+                Lang.t("&fворонки&7 — воронки извне лезут в сундуки"),
+                Lang.t("&fсундуки&8/&fдвери&7 — доступ гостям"),
+                Lang.t("&8Всё ВЫКЛ = приват защищён. Меню или /приват флаг")), null);
 
         gui.set(23, head(p.getGameProfile().name(), Lang.t("&b5. Пользователи привата"),
                 Lang.t("&7Дай друзьям строить в привате:"),
-                Lang.t("&f/claim add <ник>&7 (стоя внутри)"),
+                Lang.t("&f/приват добавить <ник>&7 (стоя внутри)"),
                 Lang.t("&7или кнопка-голова в меню привата."),
-                Lang.t("&7Убрать: &f/claim remove <ник>"),
+                Lang.t("&7Убрать: &f/приват убрать <ник>"),
                 Lang.t("&8Пользователь строит, но НЕ управляет приватом:"),
                 Lang.t("&8удалить, переименовать и передать может только владелец.")), null);
 
         gui.set(24, item(Items.ENDER_PEARL, Lang.t("&b6. Управление"),
-                Lang.t("&7Открой &f/claim&7 → выбери приват:"),
+                Lang.t("&7Открой &f/приват&7 → выбери приват:"),
                 Lang.t("&7телепорт, флаги, доверенные, удаление."),
-                Lang.t("&8Инфо о привате под ногами: &f/claim info")), null);
+                Lang.t("&8Инфо о привате под ногами: &f/приват инфо")), null);
 
         gui.set(31, item(Items.PAPER, Lang.t("&eВсе команды приватов"),
-                Lang.t("&f/claim &7— меню"),
-                Lang.t("&f/claim wand &7— топор для выделения"),
-                Lang.t("&f/claim create <имя> &8/ &fcreate2d <имя>"),
-                Lang.t("&f/claim create2d &8· &fcreate3d &8— форма привата"),
-                Lang.t("&f/claim list &8· &finfo &8· &frename <имя>"),
-                Lang.t("&f/claim add/remove <ник> &7— пользователи"),
-                "&f/claim addzone &8· &fzones &8· &fdelzone <n>",
-                Lang.t("&f/claim borders &7— показать границы частицами"),
-                Lang.t("&f/claim flag <флаг> on|off"),
-                Lang.t("&f/claim transfer <ник> &7— отдать приват насовсем"),
-                Lang.t("&f/claim delete &7(с подтверждением)")), null);
+                Lang.t("&f/приват &7— меню"),
+                Lang.t("&f/топор &8/ &f/приват топор &7— топор для выделения"),
+                Lang.t("&f/приват создать <имя> &8/ &fсоздать2д <имя>"),
+                Lang.t("&f/приват создать2д &8· &fсоздать3д &8— форма привата"),
+                Lang.t("&f/приват список &8· &fинфо &8· &fпереименовать <имя>"),
+                Lang.t("&f/приват добавить/убрать <ник> &7— пользователи"),
+                "&f/приват зона &8· &fзоны &8· &fубратьзону <номер>",
+                Lang.t("&f/приват границы &7— показать границы частицами"),
+                Lang.t("&f/приват флаг <флаг> вкл|выкл"),
+                Lang.t("&f/приват передать <ник> &7— отдать приват насовсем"),
+                Lang.t("&f/приват удалить &7(с подтверждением)")), null);
 
         if (ProtectionService.isOp(p)) {
-            gui.set(33, item(Items.DIAMOND_PICKAXE, Lang.t("&c⚙ WorldEdit &8(только операторы)"),
+            gui.set(33, item(Items.DIAMOND_PICKAXE, Lang.t("&c⚙ Редактор мира &8(только операторы)"),
                     Lang.t("&7Тот же топор, но для правки мира:"),
-                    Lang.t("&f/we set <блок> &8· &freplace <из> на <в>"),
-                    "&f/we copy &8· &fpaste &8· &frotate &8· &fflip",
-                    Lang.t("&f/we stack <раз> &8· &fmove <блоков>"),
-                    "&f/we undo &8· &fredo",
-                    Lang.t("&8Полный список: &f/we")), null);
+                    Lang.t("&f/редактор заполнить <блок> &8· &fзаменить <из> на <в>"),
+                    "&f/редактор копировать &8· &fвставить &8· &fповернуть &8· &fотразить",
+                    Lang.t("&f/редактор размножить <раз> &8· &fпереместить <блоков>"),
+                    "&f/редактор отменить &8· &fповторить",
+                    Lang.t("&8Полный список: &f/редактор")), null);
             gui.set(29, item(Items.COMMAND_BLOCK, Lang.t("&c⚙ Чужие приваты &8(только операторы)"),
-                    Lang.t("&f/claims here &7— управление приватом под ногами"),
-                    Lang.t("&f/claims manage <ник> <название>"),
-                    Lang.t("&f/claims flag <ник> <флаг> on|off <название>"),
-                    Lang.t("&f/claims delete <ник> <название>"),
+                    Lang.t("&f/приваты здесь &7— управление приватом под ногами"),
+                    Lang.t("&f/приваты управлять <ник> <название>"),
+                    Lang.t("&f/приваты флаг <ник> <флаг> вкл|выкл <название>"),
+                    Lang.t("&f/приваты удалить <ник> <название>"),
+                    "&f/приват изменения &7— история обновлений",
                     Lang.t("&7Или: меню → «Все приваты сервера» → клик")), null);
         }
 
@@ -276,9 +272,9 @@ public final class ClaimMenu {
     }
 
     private static void openAdvancedCreate(ServerPlayerEntity p) {
-        ChestGui gui = new ChestGui(Fmt.text(Lang.t("&2🛡 Приваты &8» &7Дополнительно (3D)")), 3);
-        gui.set(4, item(Items.WRITABLE_BOOK, Lang.t("&eКогда нужен 3D-куб?"),
-                Lang.t("&73D-приват защищает только между двумя точками."),
+        ChestGui gui = new ChestGui(Fmt.text(Lang.t("&2🛡 Приваты &8» &7Дополнительно (3Д)")), 3);
+        gui.set(4, item(Items.WRITABLE_BOOK, Lang.t("&eКогда нужен 3Д-куб?"),
+                Lang.t("&73Д-приват защищает только между двумя точками."),
                 Lang.t("&7Удобно для отдельных этажей, комнат или подвалов."),
                 Lang.t("&cВыше и ниже куба территория не защищена!"),
                 Lang.t("&8Команда: &f/приват создать3д <название>")), null);
@@ -288,12 +284,12 @@ public final class ClaimMenu {
             long area = (long) (Math.abs(sel.x2 - sel.x1) + 1) * (Math.abs(sel.z2 - sel.z1) + 1);
             long vol = area * (Math.abs(sel.y2 - sel.y1) + 1);
             gui.set(13, item(Items.EMERALD_BLOCK,
-                            Lang.t("&aСоздать приват &2(куб 3D)"),
+                            Lang.t("&aСоздать приват &2(куб 3Д)"),
                             Lang.t("&7Объём выделения: &f") + vol + Lang.t(" &7блоков"),
                             Lang.t("&7Ровно по двум точкам — выше и ниже"),
                             Lang.t("&cне защищено"),
                             Lang.t("&8➜ клик — ввести название")),
-                    pl -> AnvilGui.open(pl, Lang.t("&2Название привата (куб 3D)"), "",
+                    pl -> AnvilGui.open(pl, Lang.t("&2Название привата (куб 3Д)"), "",
                             name -> finishCreate(pl, name, false)));
         } else {
             gui.set(13, item(Items.GRAY_DYE, Lang.t("&7Область не выделена"),
@@ -335,21 +331,18 @@ public final class ClaimMenu {
                     pl.closeHandledScreen();
                     ServerWorld w = resolve(pl, c.dim);
                     if (w == null) return;
-                    // 08.11: the same warmup as /home on MaxCore — it used to be an instant way out of anything.
-                    dev.bastionclaims.core.MaxCoreBridge.afterWarmup(pl, who -> {
-                        if (Teleports.toClaimSafely(who, w, c)) {
-                            who.sendMessage(Fmt.text(Lang.t("&aТелепорт к привату &f") + c.name + " 🛡"), false);
-                        } else {
-                            who.sendMessage(Fmt.text(Lang.t("&cВнутри привата негде встать — всё заполнено. "
-                                    + "&7Освободи место и повтори.")), false);
-                        }
-                    });
+                    if (Teleports.toClaimSafely(pl, w, c)) {
+                        pl.sendMessage(Fmt.text(Lang.t("&aТелепорт к привату &f") + c.name + " 🛡"), false);
+                    } else {
+                        pl.sendMessage(Fmt.text(Lang.t("&cВнутри привата негде встать — всё заполнено. "
+                                + "&7Освободи место и повтори.")), false);
+                    }
                 });
 
         // Row 2 — behaviour flags (ВКЛ = разрешено). Default is "protected" (ВЫКЛ).
         gui.set(10, flagIcon(p, "fire", c.allowFireSpread ? Items.CAMPFIRE : Items.FLINT_AND_STEEL, Lang.t("Огонь"), c.allowFireSpread),
                 pl -> { if (flagLocked(pl, "fire")) return; ClaimManager.setFireSpread(c, !c.allowFireSpread); openClaim(pl, claimId); });
-        gui.set(11, flagIcon(p, "pvp", c.allowPvp ? Items.DIAMOND_SWORD : Items.SHIELD, "PvP", c.allowPvp),
+        gui.set(11, flagIcon(p, "pvp", c.allowPvp ? Items.DIAMOND_SWORD : Items.SHIELD, "Бои между игроками", c.allowPvp),
                 pl -> { if (flagLocked(pl, "pvp")) return; ClaimManager.setPvp(c, !c.allowPvp); openClaim(pl, claimId); });
         gui.set(12, flagIcon(p, "mobgrief", c.allowMobGriefing ? Items.TNT : Items.GRASS_BLOCK, Lang.t("Мобгриф"), c.allowMobGriefing),
                 pl -> { if (flagLocked(pl, "mobgrief")) return; ClaimManager.setMobGriefing(c, !c.allowMobGriefing); openClaim(pl, claimId); });
@@ -504,18 +497,13 @@ public final class ClaimMenu {
         if (ex == null || !ex.enabled) { open(p); return; }
         long currentLimit = ClaimService.maxBlocksFor(p);
         long afterLimit = currentLimit > Long.MAX_VALUE - ex.blocksPerPack ? Long.MAX_VALUE : currentLimit + ex.blocksPerPack;
-        String priceText = dev.bastionclaims.core.MaxCoreBridge.formatMoney(ex.priceKopecks);
-        long balance = dev.bastionclaims.core.MaxCoreBridge.reachable(p);
+        String priceText = Fmt.num(ex.priceKopecks / 100L);
 
         ChestGui gui = new ChestGui(Fmt.text(Lang.t("&aРасширение лимита блоков")), 3);
         List<String> infoLore = new ArrayList<>();
         infoLore.add(String.format(Lang.t("&7Добавит: &a+%s &7блоков к лимиту"), Fmt.num(ex.blocksPerPack)));
         infoLore.add(String.format(Lang.t("&7Цена: &e%s"), priceText));
         infoLore.add(String.format(Lang.t("&7Лимит: &f%s &7→ &a%s"), Fmt.num(currentLimit), Fmt.num(afterLimit)));
-        if (balance >= 0) {
-            infoLore.add(String.format(Lang.t("&7Доступный баланс: &f%s"),
-                    dev.bastionclaims.core.MaxCoreBridge.formatMoney(balance)));
-        }
         gui.set(4, item(Items.EMERALD, Lang.t("&a➕ Расширить лимит блоков"), infoLore.toArray(new String[0])), null);
         gui.set(11, item(Items.LIME_WOOL, Lang.t("&aДа, купить"),
                         String.format(Lang.t("&7Спишется &e%s"), priceText),
@@ -588,7 +576,7 @@ public final class ClaimMenu {
                     pl -> { ClaimManager.addMember(c, n, online.getUuid()); openTrust(pl, claimId); });
         }
         if (slot == 9 && c.members.isEmpty()) {
-            gui.set(22, item(Items.BOOK, Lang.t("&7Нет игроков онлайн"), Lang.t("&8Добавить оффлайн: &f/claim add <ник>")), null);
+            gui.set(22, item(Items.BOOK, Lang.t("&7Нет игроков онлайн"), Lang.t("&8Добавить оффлайн: &f/приват добавить <ник>")), null);
         }
 
         gui.set(49, item(Items.ARROW, Lang.t("&7← Назад")), pl -> openClaim(pl, claimId));
@@ -636,7 +624,7 @@ public final class ClaimMenu {
                 Lang.t("&7Пользователь с ролью может только то,"),
                 Lang.t("&7что она разрешает (и что гостям)."),
                 Lang.t("&7Без роли — полный пользователь."),
-                Lang.t("&8/claim add <ник> <роль>")), null);
+                Lang.t("&8/приват добавить <ник> <роль>")), null);
         int slot = 9;
         if (c.roles != null) {
             for (var e : c.roles.entrySet()) {
@@ -710,8 +698,8 @@ public final class ClaimMenu {
             // here. A click now opens the same management screen the owner
             // gets (flags, users, transfer, delete); teleport is its first button.
             gui.set(i, item(c.arrested ? Items.IRON_BARS : Items.GRASS_BLOCK, "&a" + c.name + " &8· &f" + c.owner,
-                            "&7" + (c.fullHeight ? Lang.t("площадь ") + c.area() + " (2D)" : Lang.t("объём ") + c.volume() + " (3D)"),
-                            "&7" + c.minX + " " + c.minY + " " + c.minZ + " &8(" + c.dim.replace("minecraft:", "") + ")",
+                            "&7" + (c.fullHeight ? Lang.t("площадь ") + c.area() + " (2Д)" : Lang.t("объём ") + c.volume() + " (3Д)"),
+                            "&7" + c.minX + " " + c.minY + " " + c.minZ + " &8(" + Worlds.name(c.dim) + ")",
                             Lang.t("&8➜ клик — управление (флаги, удаление, телепорт)")),
                     pl -> openClaim(pl, c.id));
         }
@@ -723,28 +711,6 @@ public final class ClaimMenu {
 
         gui.fill(filler());
         gui.open(p);
-    }
-
-    // ------------------------------------------------------------------ МАХ app
-
-    /**
-     * MaxCore hosts the server's one menu; claims are a section inside it. The
-     * link back is resolved reflectively so this mod still builds and runs on a
-     * server without MaxCore — the button simply does not appear.
-     */
-    private static boolean maxCoreLoaded() {
-        return net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("maxcore");
-    }
-
-    private static void backToApp(ServerPlayerEntity p) {
-        try {
-            Class.forName("dev.maxcore.gui.MaxMenus")
-                    .getMethod("openHome", ServerPlayerEntity.class)
-                    .invoke(null, p);
-        } catch (ReflectiveOperationException e) {
-            p.closeHandledScreen();
-            p.sendMessage(Fmt.text(Lang.t("&7Главное меню: &f/max")), false);
-        }
     }
 
     // ------------------------------------------------------------------ helpers
@@ -765,16 +731,16 @@ public final class ClaimMenu {
                     Lang.t("&cАрестован: &7") + (c.arrestReason == null || c.arrestReason.isBlank()
                             ? Lang.t("по решению государства") : c.arrestReason),
                     Lang.t("&7Вход, стройка и сундуки закрыты"),
-                    Lang.t("&7до снятия ареста. Долг: &f/tax"),
+                    Lang.t("&7до снятия ареста. Долг: &f/налог"),
                     c.fullHeight ? Lang.t("&7Площадь: &f") + c.area() + Lang.t(" &7блоков &8(во всю высоту)")
-                                 : Lang.t("&7Объём: &f") + c.volume() + Lang.t(" &7блоков &8(3D)"),
+                                 : Lang.t("&7Объём: &f") + c.volume() + Lang.t(" &7блоков &8(3Д)"),
                     Lang.t("&8➜ управление"));
         }
         return item(Items.GRASS_BLOCK, "&a" + c.name,
                 c.fullHeight ? Lang.t("&7Площадь: &f") + c.area() + Lang.t(" &7блоков &8(во всю высоту)")
-                             : Lang.t("&7Объём: &f") + c.volume() + Lang.t(" &7блоков &8(3D)"),
+                             : Lang.t("&7Объём: &f") + c.volume() + Lang.t(" &7блоков &8(3Д)"),
                 Lang.t("&7Размер: &f") + c.sizeX() + "x" + c.sizeY() + "x" + c.sizeZ(),
-                "&7" + c.minX + " " + c.minY + " " + c.minZ + " &8(" + c.dim.replace("minecraft:", "") + ")",
+                "&7" + c.minX + " " + c.minY + " " + c.minZ + " &8(" + Worlds.name(c.dim) + ")",
                 Lang.t("&8➜ управление"));
     }
 

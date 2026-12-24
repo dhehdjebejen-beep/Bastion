@@ -2,7 +2,6 @@ package dev.bastionac.argus.features;
 
 import dev.bastionac.telemetry.Prim;
 
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -20,6 +19,8 @@ public final class FeatureSet {
         public final Prim.Longs moments = new Prim.Longs();
         /** How many there were in all. */
         public int momentTotal;
+        /** Observations whose timing or target context could not be verified. */
+        public int unverified;
     }
 
     /** Moments kept per feature: plenty for "when", bounded for a long session. */
@@ -91,13 +92,28 @@ public final class FeatureSet {
             for (int i = 0; i < v.samples.n; i++) a.samples.add(v.samples.a[i]);
             for (int i = 0; i < v.moments.n && a.moments.n < MOMENTS_KEPT; i++) a.moments.add(v.moments.a[i]);
             a.momentTotal += v.momentTotal;
+            a.unverified += v.unverified;
         });
     }
 
-    private static double[] negate(double[] s) {
-        double[] out = new double[s.length];
-        for (int i = 0; i < s.length; i++) out[i] = -s[i];
-        return out;
+    private static double extreme(Prim.Doubles samples, boolean maximum) {
+        double value = samples.a[0];
+        for (int i = 1; i < samples.n; i++) {
+            value = maximum ? Math.max(value, samples.a[i]) : Math.min(value, samples.a[i]);
+        }
+        return value;
+    }
+
+    // A selected episode does not gain precision when other files are appended.
+    // Cadence is estimated from two adjacent blocks. Each of the other series
+    // already includes its own exposure check and contributes one estimate.
+    private static int peakSupport(String key, int count) {
+        return switch (key) {
+            case "cmb.oscillator", "cmb.farm_rate" -> Math.min(count, 2);
+            case "enc.pursuit", "enc.aim_lock", "enc.reach_series", "enc.reach_tail",
+                 "inv.drive_series", "mine.short_series", "pkt.overtakes" -> 1;
+            default -> count;
+        };
     }
 
     public boolean has(String key) {
@@ -112,18 +128,18 @@ public final class FeatureSet {
     public Value value(Features.Spec spec) {
         Acc a = accs.get(spec.key());
         if (a == null) return null;
-        double[] s = Arrays.copyOf(a.samples.a, a.samples.n);
+        Prim.Doubles s = a.samples;
         return switch (spec.agg()) {
             case RATE -> a.den > 0 ? new Value(a.num / a.den, a.den) : null;
             case PER_HOUR -> a.den > 0 ? new Value(a.num / Math.max(a.den, PER_HOUR_FLOOR_H), a.den, a.num) : null;
-            case MEDIAN -> s.length == 0 ? null : new Value(Stats.percentile(s, 0.5), s.length);
-            case P95 -> s.length == 0 ? null : new Value(Stats.percentile(s, 0.95), s.length);
-            case CV -> s.length < 3 ? null : new Value(Stats.cv(s), s.length);
-            case LOG_CV -> s.length < 3 ? null : new Value(Math.log(Math.max(1e-3, Stats.cv(s))), s.length);
-            case KURTOSIS -> s.length < 4 ? null : new Value(Stats.excessKurtosis(s), s.length);
-            case MAX -> s.length == 0 ? null : new Value(Stats.max(s), s.length);
-            case MIN -> s.length == 0 ? null : new Value(-Stats.max(negate(s)), s.length);
-            case FLAG -> s.length == 0 ? null : new Value(Stats.max(s), 1);
+            case MEDIAN -> s.n == 0 ? null : new Value(Stats.percentile(s.a, s.n, 0.5), s.n);
+            case P95 -> s.n == 0 ? null : new Value(Stats.percentile(s.a, s.n, 0.95), s.n);
+            case CV -> s.n < 3 ? null : new Value(Stats.cv(s.toArray()), s.n);
+            case LOG_CV -> s.n < 3 ? null : new Value(Math.log(Math.max(1e-3, Stats.cv(s.toArray()))), s.n);
+            case KURTOSIS -> s.n < 4 ? null : new Value(Stats.excessKurtosis(s.toArray()), s.n);
+            case MAX -> s.n == 0 ? null : new Value(extreme(s, true), peakSupport(spec.key(), s.n));
+            case MIN -> s.n == 0 ? null : new Value(extreme(s, false), s.n);
+            case FLAG -> s.n == 0 ? null : new Value(extreme(s, true), 1);
             case Z -> a.den <= 0 ? null : new Value(Stats.poissonUpperZ(a.num, a.den), a.den);
         };
     }

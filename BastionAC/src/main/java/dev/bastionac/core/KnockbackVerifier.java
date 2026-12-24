@@ -58,6 +58,7 @@ public final class KnockbackVerifier {
         double horiz = Math.sqrt(vx * vx + vz * vz);
         if (horiz < MIN_HORIZONTAL || player.isCreative() || player.isSpectator()
                 || player.hasVehicle() || player.isGliding()) {
+            d.kbNeedPing = false;
             if (d.kbPending || d.kbActive) d.kbBlocked = true;
             return;
         }
@@ -71,6 +72,10 @@ public final class KnockbackVerifier {
     /** After the velocity packet itself is queued (server thread): the ping goes right behind it. */
     public static void flushPing(ServerPlayerEntity player, PlayerData d) {
         if (!d.kbNeedPing) return;
+        if (player.networkHandler == null) {
+            d.clearKbVerify();
+            return;
+        }
         d.kbNeedPing = false;
         // The previous knockback's ping still unanswered after more movement
         // than its flight time: that is a held transaction, whether or not the
@@ -82,7 +87,6 @@ public final class KnockbackVerifier {
         int id = java.util.concurrent.ThreadLocalRandom.current().nextInt();
         d.clearKbVerify();
         d.kbPending = true;
-        d.kbAwaitPong = true;
         d.kbPingId = id;
         d.kbPingMs = System.currentTimeMillis();
         d.kbMovesSincePing = 0;
@@ -90,12 +94,13 @@ public final class KnockbackVerifier {
         d.kbDirX = d.kbNextDirX;
         d.kbDirZ = d.kbNextDirZ;
         d.kbVy = d.kbNextVy;
+        d.kbAwaitPong = true;
         player.networkHandler.sendPacket(new CommonPingS2CPacket(id));
     }
 
     /** Movement packets a vanilla client can still send before it has even seen our ping. */
     private static int inFlight(ServerPlayerEntity player) {
-        return player.networkHandler.getLatency() / 50 + 20;
+        return (player.networkHandler == null ? 0 : player.networkHandler.getLatency() / 50) + 20;
     }
 
     /** One knockback ping went unanswered with movement flowing on; five in a row is the flag. */
@@ -109,9 +114,10 @@ public final class KnockbackVerifier {
     }
 
     /** The client answered (server thread, in packet order): the knockback is in its velocity now. */
-    public static void onPong(ServerPlayerEntity player, PlayerData d, int id) {
+    public static void onPong(ServerPlayerEntity player, PlayerData d, int id, long arrivalMs) {
         if (!d.kbAwaitPong || id != d.kbPingId) return;
         d.kbAwaitPong = false;
+        d.kbAckMs = arrivalMs;
         d.kbUnanswered = 0;
         if (d.kbVy > 0.05) {
             long nowTick = BastionAC.serverTick();
@@ -201,13 +207,20 @@ public final class KnockbackVerifier {
         double moved = (x - d.kbAnchorX) * d.kbDirX + (z - d.kbAnchorZ) * d.kbDirZ;
         double need = d.kbMinDisp * 0.9 - 0.03;
         // A sprint hit of its own multiplies the attacker's speed by 0.6, the knockback just taken
-        // included: 4 of the 7 Velocity flags of 05.11-07.11 were players trading blows.
+        // included: 4 of the 7 Velocity flags of prior incident were players trading blows.
         if (BastionAC.serverTick() - d.lastAttackTick <= BastionAC.config().general.velocityVerifyTicks + 10L) need *= 0.6;
         boolean judged = d.kbMinDisp >= MIN_JUDGED && !d.kbBlocked && !wallInPath(player, d);
         d.kbPending = false;
         d.kbActive = false;
         debug(d, "verdict moved=%.3f need=%.3f judged=%s blocked=%s", moved, need, judged, d.kbBlocked);
         if (!judged) return;
+        // Only completed, unobstructed transactions carry a physical lower bound.
+        // Preserve it before the live streak is evaluated; no verdict is recorded here.
+        if (ClientVersion.legacy(d.clientProtocol)) {
+            var writer = dev.bastionac.telemetry.Telemetry.of(player.getUuid());
+            if (writer != null) writer.impulseWindow(arrivedAt, d.kbPingMs, d.kbAckMs, d.kbCount, need,
+                    d.kbAnchorX, d.kbAnchorZ);
+        }
         if (moved < need) {
             d.kbFailStreak++;
             int streak = BastionAC.config().general.velocityConfirmStreak;

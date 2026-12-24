@@ -65,19 +65,22 @@ public final class AcJournal {
                              String details, Map<String, String> extra) {
         Path d = dir;
         if (d == null) return;
-        Map<String, Object> e = new LinkedHashMap<>();
-        e.put("time", System.currentTimeMillis());
-        e.put("kind", kind);
-        e.put("name", name);
-        if (uuid != null) e.put("uuid", uuid);
-        if (check != null) e.put("check", check);
-        if (vl != 0) e.put("vl", Math.round(vl * 100.0) / 100.0);
-        if (details != null) e.put("details", details);
-        if (extra != null && !extra.isEmpty()) e.put("evidence", extra);
-        String line = GSON.toJson(e) + "\n";
-        Path file = d.resolve("journal-" + LocalDate.now() + ".jsonl");
+        long time = System.currentTimeMillis();
+        double roundedVl = vl != 0 ? Math.round(vl * 100.0) / 100.0 : 0;
+        Map<String, String> extraCopy = (extra != null && !extra.isEmpty()) ? new LinkedHashMap<>(extra) : null;
         IO.execute(() -> {
             try {
+                Map<String, Object> e = new LinkedHashMap<>();
+                e.put("time", time);
+                e.put("kind", kind);
+                e.put("name", name);
+                if (uuid != null) e.put("uuid", uuid);
+                if (check != null) e.put("check", check);
+                if (roundedVl != 0) e.put("vl", roundedVl);
+                if (details != null) e.put("details", details);
+                if (extraCopy != null) e.put("evidence", extraCopy);
+                String line = GSON.toJson(e) + "\n";
+                Path file = d.resolve("journal-" + LocalDate.now() + ".jsonl");
                 Files.writeString(file, line, StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             } catch (IOException ex) {

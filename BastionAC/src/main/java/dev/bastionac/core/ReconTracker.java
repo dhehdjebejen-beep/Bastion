@@ -85,11 +85,12 @@ public final class ReconTracker {
         Vec3d eye = player.getEyePos();
         Vec3d look = Vec3d.fromPolar(pitch, yaw);
 
-        // Find the closest other player the look ray plausibly covers.
+        // Find the closest other player in the same world the look ray plausibly covers.
         ServerPlayerEntity best = null;
         double bestDist = Double.MAX_VALUE;
+        Object viewerWorld = player.getEntityWorld();
         for (ServerPlayerEntity other : player.getEntityWorld().getServer().getPlayerManager().getPlayerList()) {
-            if (other == player || other.isInvisible()) continue;
+            if (!isCandidateTarget(player, viewerWorld, other, other.getEntityWorld(), other.isInvisible())) continue;
             double dist = eye.distanceTo(other.getBoundingBox().getCenter());
             if (dist < MIN_DIST || dist > 40) continue;
             Box eb = other.getBoundingBox().expand(0.6); // generous cone at distance
@@ -145,6 +146,13 @@ public final class ReconTracker {
         } else {
             decay(st);
         }
+    }
+
+    /** Whether {@code other} is an eligible ESP-tracking target for {@code viewer} (same world, distinct, visible). */
+    static boolean isCandidateTarget(Object viewer, Object viewerWorld,
+                                     Object other, Object otherWorld, boolean otherInvisible) {
+        return other != null && other != viewer && !otherInvisible
+                && viewerWorld != null && viewerWorld == otherWorld;
     }
 
     private static void decay(State st) {

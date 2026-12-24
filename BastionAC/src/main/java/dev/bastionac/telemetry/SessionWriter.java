@@ -1,6 +1,7 @@
 package dev.bastionac.telemetry;
 
 import java.util.List;
+import java.util.function.Supplier;
 
 import static dev.bastionac.telemetry.TelemetryFormat.*;
 
@@ -25,6 +26,7 @@ public final class SessionWriter {
 
     private final ByteSink sink = new ByteSink(16 * 1024);
     private long lastTs;
+    private long lastTerrainMs = Long.MIN_VALUE;
     private long qx, qy, qz;
     private boolean havePos;
     private int lastEnv = -1;
@@ -55,16 +57,14 @@ public final class SessionWriter {
     }
 
     private boolean begin(int type, long ts) {
-        if (capped && (type == R_MOVE || type == R_TICK_END || type == R_SERVER_TICK || type == R_TARGET)) {
-            return false;
-        }
         if (flushedRaw + sink.size() > rawCap && !capped) {
             capped = true;
             sink.u8(R_NOTE).zigzag(ts - lastTs).str("session size cap reached: movement no longer recorded", 200);
             lastTs = ts;
             records++;
-            return type != R_MOVE && type != R_TICK_END && type != R_SERVER_TICK && type != R_TARGET;
         }
+        if (capped && (type == R_MOVE || type == R_TICK_END || type == R_SERVER_TICK || type == R_TARGET
+                || type == R_INTERACT_CTX || type == R_TERRAIN_SNAP)) return false;
         sink.u8(type).zigzag(ts - lastTs);
         lastTs = ts;
         records++;
@@ -197,6 +197,11 @@ public final class SessionWriter {
 
     // ---------------------------------------------------------------- world interaction
 
+    public synchronized void interactCtx(long ts, int mask) {
+        if ((mask & ~0xff) != 0) throw new IllegalArgumentException("Expected a u8 interaction mask");
+        if (mask != 0 && begin(R_INTERACT_CTX, ts)) sink.u8(mask);
+    }
+
     public synchronized void action(long ts, int action, long pos, int face, int seq, int stateRawId,
                                     float breakTicks, int toolRawId, int exposedFaces) {
         if (!begin(R_ACTION, ts)) return;
@@ -296,7 +301,7 @@ public final class SessionWriter {
     public synchronized void client(long ts, String brand, int protocol, String locale, int viewDistance,
                                     int mainArm, int modelParts, int particles, List<String> channels) {
         if (!begin(R_CLIENT, ts)) return;
-        sink.str(brand, 128).varint(Math.max(0, protocol)).str(locale, 16).u8(viewDistance).u8(mainArm)
+        sink.str(brand, 128).varint(protocol).str(locale, 16).u8(viewDistance).u8(mainArm)
                 .u8(modelParts).u8(particles);
         int n = channels == null ? 0 : Math.min(channels.size(), 64);
         sink.varint(n);
@@ -310,6 +315,26 @@ public final class SessionWriter {
         sink.str(check, 32).f32((float) vl).str(details, 240);
     }
 
+    /** Reserve the cooldown per writer before reading the world, outside the writer lock. */
+    public void flag(long ts, String check, double vl, String details, long centerBlockPos, Supplier<int[]> terrain) {
+        synchronized (this) {
+            flag(ts, check, vl, details);
+            if (capped || lastTerrainMs != Long.MIN_VALUE && ts - lastTerrainMs < TERRAIN_COOLDOWN_MS) return;
+            lastTerrainMs = ts;
+        }
+        int[] cells = terrain.get();
+        if (cells.length != TERRAIN_CELLS) throw new IllegalArgumentException("Expected 9x9x9 terrain cells");
+        synchronized (this) {
+            if (!begin(R_TERRAIN_SNAP, ts)) return;
+            sink.i64(centerBlockPos);
+            for (int i = 0; i < cells.length;) {
+                int start = i++;
+                while (i < cells.length && cells[i] == cells[start]) i++;
+                sink.varint(i - start).varint(cells[start] + 1);
+            }
+        }
+    }
+
     public synchronized void acAction(long ts, int kind, String text) {
         if (!begin(R_AC_ACTION, ts)) return;
         sink.u8(kind).str(text, 240);
@@ -320,6 +345,12 @@ public final class SessionWriter {
         sink.u8(kind).u8(world).f64(x).f64(y).f64(z);
         // A respawn or a dimension change is a new position stream.
         if (kind == LIFE_RESPAWN || kind == LIFE_WORLD) havePos = false;
+    }
+
+    /** Extensible BTL2 metadata: older readers can skip the note intact. */
+    public synchronized void impulseWindow(long ts, long ping, long ack, int moves, double minimum,
+                                           double anchorX, double anchorZ) {
+        if (!capped) note(ts, "kb1:" + ping + ":" + ack + ":" + moves + ":" + minimum + ":" + anchorX + ":" + anchorZ);
     }
 
     public synchronized void note(long ts, String text) {

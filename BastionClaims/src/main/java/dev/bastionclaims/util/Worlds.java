@@ -9,6 +9,15 @@ import net.minecraft.util.Identifier;
 /** Dimension id → world lookup, shared by claims and WorldEdit. */
 public final class Worlds {
 
+    public static String name(String dimension) {
+        return switch (dimension) {
+            case "minecraft:overworld" -> "Обычный мир";
+            case "minecraft:the_nether" -> "Нижний мир";
+            case "minecraft:the_end" -> "Край";
+            default -> dimension;
+        };
+    }
+
     /** The world for {@code dim}, or {@code null} when it no longer exists. */
     public static ServerWorld resolve(MinecraftServer server, String dim) {
         if (server == null || dim == null) return null;

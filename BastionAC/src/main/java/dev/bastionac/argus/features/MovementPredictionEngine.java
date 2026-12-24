@@ -16,6 +16,8 @@ public final class MovementPredictionEngine {
     public record Branch(int forward,int strafe,int mode,boolean jump) {}
     public record Step(double x,double y,double z,double nextX,double nextY,double nextZ) {}
     private static final List<Branch> BRANCHES;
+    private static final double PHYSICAL_LIMIT=.0045, INPUT_LIMIT=.01;
+    private static final Branch[] RECORDED=new Branch[128];
     static {
         List<Branch> list=new ArrayList<>();
         for(int f=-1;f<=1;f++)for(int s=-1;s<=1;s++) {
@@ -23,30 +25,67 @@ public final class MovementPredictionEngine {
             else for(int mode=0;mode<4;mode++)for(boolean jump:new boolean[]{false,true})list.add(new Branch(f,s,mode,jump));
         }
         BRANCHES=List.copyOf(list);
+        // Choose only an existing legal branch. Zero input has no sprint-jump boost.
+        for(int keys=0;keys<RECORDED.length;keys++) {
+            int mode=(keys&IN_SNEAK)!=0?2:(keys&IN_SPRINT)!=0?1:0;
+            for(Branch b:BRANCHES) {
+                if(!matches(b,keys)||b.jump!=((keys&IN_JUMP)!=0))continue;
+                if(b.mode==mode||(b.forward==0&&b.strafe==0)) {RECORDED[keys]=b;break;}
+            }
+        }
     }
     public static List<Branch> branches() { return BRANCHES; }
     /** Mode: walk, sprint, sneak, item. Attribute already includes recorded modifiers. */
     public static Step step(double vx,double vy,double vz,boolean ground,float yaw,float speed,float slip,
                             float gravity,float jumpStrength,Branch branch,float sneak,float use,boolean spear) {
-        vx=zero(vx);vy=zero(vy);vz=zero(vz);
-        boolean sprint=branch.mode==1;
-        float f=.98f*branch.forward,s=.98f*branch.strafe;
-        if(branch.mode==2) { f*=sneak;s*=sneak; }
-        if(branch.mode==3&&!spear) { f*=use;s*=use;sprint=false; }
-        float rad=yaw*.017453292f,sy=sin(rad),cy=cos(rad);
-        if(ground&&branch.jump) {
-            vy=Math.max(vy,jumpStrength);
-            if(sprint) { vx-=sy*.2f;vz+=cy*.2f; }
+        Drive d=new Drive();
+        d.prepare(ground,yaw,speed,slip,branch,branch.mode,sneak,use,spear);
+        vx=d.x(vx);vy=d.y(vy,jumpStrength);vz=d.z(vz);
+        return new Step(vx,vy,vz,vx*d.drag,(vy-gravity)*.98f,vz*d.drag);
+    }
+
+    // Only the velocity varies between impulse fractions. Keep the boost and
+    // input additions separate: combining them changes rounding near ties.
+    private static final class Drive {
+        private boolean jump, boost, push;
+        private float boostX, boostZ, drag;
+        private double ax, az;
+
+        void prepare(boolean ground,float yaw,float speed,float slip,Branch branch,int mode,
+                     float sneak,float use,boolean spear) {
+            float f=.98f*branch.forward,s=.98f*branch.strafe;
+            if(mode==2) { f*=sneak;s*=sneak; }
+            if(mode==3&&!spear) { f*=use;s*=use; }
+            float rad=yaw*.017453292f,sy=sin(rad),cy=cos(rad);
+            jump=ground&&branch.jump;
+            boost=jump&&mode==1;
+            if(boost) { boostX=sy*.2f;boostZ=cy*.2f; }
+            drag=ground?slip*.91f:.91f;
+            double length=(double)s*s+(double)f*f;
+            push=length>=1e-7;
+            if(push) {
+                float accel=ground ? speed*(.21600002f/(slip*slip*slip)) : mode==1 ? .026f : .02f;
+                double scale=length>1 ? 1/Math.sqrt(length) : 1;
+                double side=s*scale*accel,forward=f*scale*accel;
+                ax=side*cy-forward*sy;az=forward*cy+side*sy;
+            }
         }
-        float accel=ground ? speed*(.21600002f/(slip*slip*slip)) : sprint ? .026f : .02f;
-        double length=(double)s*s+(double)f*f;
-        if(length>=1e-7) {
-            double scale=length>1 ? 1/Math.sqrt(length) : 1;
-            double side=s*scale*accel,forward=f*scale*accel;
-            vx+=side*cy-forward*sy;vz+=forward*cy+side*sy;
+
+        double x(double v) {
+            v=zero(v);
+            if(boost)v-=boostX;
+            return push?v+ax:v;
         }
-        float drag=ground?slip*.91f:.91f;
-        return new Step(vx,vy,vz,vx*drag,(vy-gravity)*.98f,vz*drag);
+
+        double y(double v,float strength) {
+            return jump?Math.max(zero(v),strength):zero(v);
+        }
+
+        double z(double v) {
+            v=zero(v);
+            if(boost)v+=boostZ;
+            return push?v+az:v;
+        }
     }
     public record Residual(double physical,double input,double vertical,double spatial) {}
     public static Residual residual(double vx,double vy,double vz,double dx,double dy,double dz,boolean ground,
@@ -58,28 +97,67 @@ public final class MovementPredictionEngine {
     public static Residual residual(double vx,double vy,double vz,double dx,double dy,double dz,boolean ground,
                                     float yaw,float speed,float slip,float gravity,float jump,int keys,int previousKeys,
                                     boolean vanillaKeys,boolean using,float use,boolean spear,boolean recordedSneak) {
+        return residual(vx,vy,vz,dx,dy,dz,ground,yaw,speed,slip,gravity,jump,keys,previousKeys,
+                vanillaKeys,using,use,spear,recordedSneak,1,false);
+    }
+    static Residual residual(double vx,double vy,double vz,double dx,double dy,double dz,boolean ground,
+                                     float yaw,float speed,float slip,float gravity,float jump,int keys,int previousKeys,
+                                      boolean vanillaKeys,boolean using,float use,boolean spear,boolean recordedSneak,
+                                      float frost,boolean horizontalOnly) {
+        return residual(vx,vy,vz,dx,dy,dz,ground,yaw,speed,slip,jump,keys,previousKeys,vanillaKeys,
+                using,use,spear,recordedSneak,frost,horizontalOnly,new Drive());
+    }
+    private static Residual residual(double vx,double vy,double vz,double dx,double dy,double dz,boolean ground,
+                                     float yaw,float speed,float slip,float jump,int keys,int previousKeys,
+                                     boolean vanillaKeys,boolean using,float use,boolean spear,boolean recordedSneak,
+                                     float frost,boolean horizontalOnly,Drive drive) {
         double phys=Double.POSITIVE_INFINITY,key=Double.POSITIVE_INFINITY,space=Double.POSITIVE_INFINITY;
+        boolean constrained=using&&!spear;
         for(Branch b:BRANCHES) {
+            // Only a grounded sprint jump changes horizontal velocity. All other
+            // jump variants have a non-jump twin admitting at least the same keys.
+            if(horizontalOnly&&b.jump&&(!ground||b.mode!=1||constrained))continue;
             // A known active item use constrains every possible input branch.
-            Branch effective=using&&!spear ? new Branch(b.forward,b.strafe,3,b.jump) : b;
-            int sneaks=b.mode==2||recordedSneak?2:1;
+            int mode=constrained?3:b.mode;
+            int sneaks=b.mode==2||(recordedSneak&&constrained)?2:1;
             float clientSpeed=b.mode==1?Math.max(speed,.13f):speed;
-            int attrs=clientSpeed!=speed?2:1;
-            for(int sn=0;sn<sneaks;sn++) for(int at=0;at<attrs;at++) {
-                float sneak=sn==0?.3f:.75f,attr=at==0?speed:clientSpeed;
-                float combinedUse=use*((using&&!spear&&(recordedSneak||b.mode==2))?sneak:1f);
-                Step p=step(vx,vy,vz,ground,yaw,attr,slip,gravity,jump,effective,sneak,combinedUse,spear);
-                double r=Math.hypot(dx-p.x,dz-p.z);
-                phys=Math.min(phys,r);space=Math.min(space,Math.hypot(r,dy-p.y));
-                if(!vanillaKeys||matches(b,keys)||matches(b,previousKeys))key=Math.min(key,r);
+            int attrs=ground&&clientSpeed!=speed?2:1;
+            boolean allowed=!vanillaKeys||matches(b,keys)||matches(b,previousKeys);
+            // A visual freeze can leave the attribute unchanged. Only add the
+            // measured slower branch; neither drag nor the upper envelope changes.
+            int variants=ground&&frost<1?2*attrs:attrs;
+            for(int sn=0;sn<sneaks;sn++) for(int at=0;at<variants;at++) {
+                float sneak=sn==0?.3f:.75f,attr=(at%attrs==0?speed:clientSpeed)*(at<attrs?1:frost);
+                float combinedUse=use*((constrained&&(recordedSneak||b.mode==2))?sneak:1f);
+                drive.prepare(ground,yaw,attr,slip,b,mode,sneak,combinedUse,spear);
+                double rx=dx-drive.x(vx),rz=dz-drive.z(vz);
+                // A single component lower-bounds the norm. Keep one ulp for
+                // hypot rounding; a key-compatible branch must miss both minima.
+                if(horizontalOnly && Math.max(Math.abs(rx),Math.abs(rz)) > Math.nextUp(allowed?key:phys))continue;
+                double r=Math.hypot(rx,rz);
+                phys=Math.min(phys,r);
+                if(!horizontalOnly)space=Math.min(space,Math.hypot(r,dy-drive.y(vy,jump)));
+                if(allowed)key=Math.min(key,r);
             }
         }
-        return new Residual(phys,key,dy-vy,space);
+        return new Residual(phys,key,dy-vy,horizontalOnly?Double.NaN:space);
     }
     private static boolean matches(Branch b,int keys) {
         int f=((keys&IN_FORWARD)!=0?1:0)-((keys&IN_BACK)!=0?1:0);
         int s=((keys&IN_LEFT)!=0?1:0)-((keys&IN_RIGHT)!=0?1:0);
         return b.forward==f&&b.strafe==s&&(!b.jump||(keys&IN_JUMP)!=0);
+    }
+    /** A witness from the unmodified attribute and the current input. The caller
+     * needs two comparisons only; diagnostics still calculate the exact minima. */
+    static double recordedError(double vx,double vz,double dx,double dz,boolean ground,
+                                float yaw,float speed,float slip,int keys) {
+        return recordedError(vx,vz,dx,dz,ground,yaw,speed,slip,keys,new Drive());
+    }
+    private static double recordedError(double vx,double vz,double dx,double dz,boolean ground,
+                                        float yaw,float speed,float slip,int keys,Drive drive) {
+        Branch branch=RECORDED[keys&127];
+        drive.prepare(ground,yaw,speed,slip,branch,branch.mode,.3f,1,false);
+        return Math.hypot(dx-drive.x(vx),dz-drive.z(vz));
     }
     public static void analyze(SessionData s,FeatureSet out,MovementFeatures.BlockInfo blocks) {
         if(s.moveT.n<10)return;
@@ -89,8 +167,13 @@ public final class MovementPredictionEngine {
         analyze(s,tk,out,blocks);
     }
     static void analyze(SessionData s,MovementFeatures.Ticks tk,FeatureSet out,MovementFeatures.BlockInfo blocks) {
+        analyze(s,tk,out,MovementFeatures.local(blocks),null);
+    }
+    static void analyze(SessionData s,MovementFeatures.Ticks tk,FeatureSet out,MovementFeatures.BlockInfo blocks,
+                        MovementFeatures.Ticks response) {
         long judged=0,offset=0,inputOff=0,keyJudged=0,slowJudged=0,noSlow=0;
         int state=0,useIndex=-1;
+        Drive drive=new Drive();
         for(int c=2;c<tk.n;c++) {
             int a=c-2,b=c-1;
             while(state+1<s.states.size()&&s.states.get(state+1).t<=tk.t[c])state++;
@@ -119,33 +202,47 @@ public final class MovementPredictionEngine {
             double best=Double.POSITIVE_INFINITY,bestKey=Double.POSITIVE_INFINITY;
             float slipA=slip(blocks,tk.groundBlock[a]),slipB=slip(blocks,tk.groundBlock[b]);
             int frictionVariants=((tk.env[a]|tk.env[b])&ENV_ICE)!=0?3:1;
-            for(int fv=0;fv<frictionVariants;fv++) {
+            search: for(int fv=0;fv<frictionVariants;fv++) {
                 float fa=fv==0?slipA:fv==1?.98f:.989f,fb=fv==0?slipB:fv==1?.98f:.989f;
                 float drag=tk.ground[a]?fa*.91f:.91f;
                 double vx=zero((tk.x[b]-tk.x[a])*drag),vz=zero((tk.z[b]-tk.z[a])*drag);
                 double vy=zero((tk.y[b]-tk.y[a]-gravity)*.98f);
-                for(int y=0;y<2;y++) {
-                    var r=residual(vx,vy,vz,dx,dy,dz,tk.ground[b],tk.yaw[y==0?c:b],tk.speed[c],fb,
-                            gravity,jump,tk.input[c],tk.input[b],s.hasInput&&(s.protocol<0||s.protocol>=768),
-                            using,use,spear,(tk.env[c]&ENV_SNEAKING)!=0);
+                int angles=Float.compare(tk.yaw[c],tk.yaw[b])==0?1:2;
+                for(int y=0;y<angles;y++) {
+                    float yaw=tk.yaw[y==0?c:b];
+                    if(!using) {
+                        double error=recordedError(vx,vz,dx,dz,tk.ground[b],yaw,tk.speed[c],fb,tk.input[c],drive);
+                        if(error<=PHYSICAL_LIMIT&&error<=INPUT_LIMIT) {
+                            best=bestKey=error;
+                            break search;
+                        }
+                    }
+                    var r=residual(vx,vy,vz,dx,dy,dz,tk.ground[b],yaw,tk.speed[c],fb,
+                             jump,tk.input[c],tk.input[b],s.hasInput&&(s.protocol<0||s.protocol>=768),
+                            using,use,spear,(tk.env[c]&ENV_SNEAKING)!=0,frostFactor(tk.env[c]),true,drive);
                     best=Math.min(best,r.physical);bestKey=Math.min(bestKey,r.input);
+                    if(best<=PHYSICAL_LIMIT&&bestKey<=INPUT_LIMIT)break search;
                 }
             }
-            judged++;
-            if(best>.0045) { offset++;out.moment("move.pred_offset",tk.t[c]); }
+            // Without either a surface or an input stream, assumed ground friction
+            // cannot establish a milliblock residual. Keep the speed envelope intact.
+            if (s.hasInput || !tk.ground[b] || (tk.groundBlock[a] >= 0 && tk.groundBlock[b] >= 0)) {
+                judged++;
+                if(best>PHYSICAL_LIMIT) { offset++;out.moment("move.pred_offset",tk.t[c]); }
+            }
             if(s.hasInput&&(s.protocol<0||s.protocol>=768)) {
                 keyJudged++;
-                if(bestKey>.01) { inputOff++;out.moment("pred.input_offset",tk.t[c]); }
+                if(bestKey>INPUT_LIMIT) { inputOff++;out.moment("pred.input_offset",tk.t[c]); }
             }
             if(using&&!spear&&use<1) {
                 slowJudged++;
-                if(best>.0045) {noSlow++;out.moment("pred.noslow",tk.t[c]);}
+                if(best>PHYSICAL_LIMIT) {noSlow++;out.moment("pred.noslow",tk.t[c]);}
             }
         }
         out.rate("move.pred_offset",offset,judged);
         out.rate("pred.input_offset",inputOff,keyJudged);
         out.rate("pred.noslow",noSlow,slowJudged);
-        knockback(s,out,blocks);
+        knockback(s,out,blocks,response);
     }
     private static boolean released(SessionData s,long use,long now) {
         if(PacketFeatures.anyIn(s.slotT,use+1,now))return true;
@@ -158,10 +255,11 @@ public final class MovementPredictionEngine {
         return v>0&&Float.isFinite(v)?v:.6f;
     }
     /** Audit an impulse against an independent four-tick response trajectory. */
-    static void knockback(SessionData s,FeatureSet out) {knockback(s,out,null);}
-    static void knockback(SessionData s,FeatureSet out,MovementFeatures.BlockInfo blocks) {
+    static void knockback(SessionData s,FeatureSet out) {knockback(s,out,null,null);}
+    private static void knockback(SessionData s,FeatureSet out,MovementFeatures.BlockInfo blocks,
+                                  MovementFeatures.Ticks response) {
         long judged=0,ignored=0;
-        for(Impulse r:impulses(s,blocks)) if(r.judged) {
+        for(Impulse r:impulses(s,blocks,response)) if(r.judged) {
             judged++;
             if(r.ignored) {ignored++;out.moment("pred.kb_ignore",r.sent);}
         }
@@ -170,11 +268,13 @@ public final class MovementPredictionEngine {
     public record Impulse(long sent,long end,boolean judged,boolean ignored,double fraction,
                           double fullError,double fittedError,String reason) {}
     public static List<Impulse> impulses(SessionData s,MovementFeatures.BlockInfo blocks) {
+        return impulses(s,MovementFeatures.local(blocks),null);
+    }
+    static List<Impulse> impulses(SessionData s,MovementFeatures.BlockInfo blocks,MovementFeatures.Ticks tk) {
         List<Impulse> results=new ArrayList<>();
-        // Old movement-only protocols cannot distinguish queued packets from
-        // physical ticks, nor constrain keyboard acceleration during an impulse.
-        if(!s.hasInput||(s.protocol>=0&&s.protocol<768)||s.tickEndT.n<20||s.moveT.n<6)return results;
-        var tk=MovementFeatures.byClientTick(s,new boolean[s.moveT.n]);
+        if(dev.bastionac.core.ClientVersion.legacy(s.protocol))return LegacyMovement.impulses(s);
+        if(!s.hasInput||s.tickEndT.n<20||s.moveT.n<6)return results;
+        ImpulseWindow window=null;
         int si=0;
         for(int v=0;v<s.velT.n;v++) {
             long sent=s.velT.a[v];double h=Math.hypot(s.velX.a[v],s.velZ.a[v]);
@@ -196,6 +296,8 @@ public final class MovementPredictionEngine {
             else if(!PacketFeatures.anyIn(s.damageT,sent-250,sent+250))reason="no damage";
             else if(v+1<s.velT.n&&s.velT.a[v+1]<=end)reason="replacement impulse";
             if(reason!=null) {results.add(new Impulse(sent,end,false,false,0,0,0,reason));continue;}
+            // Standalone analyses may not already have an unmasked view.
+            if(tk==null)tk=MovementFeatures.byClientTick(s,new boolean[s.moveT.n]);
             int first=Math.max(2,MovementFeatures.lowerBound(tk.t,tk.n,sent-50));
             double full=Double.POSITIVE_INFINITY,best=Double.POSITIVE_INFINITY,fraction=1;
             boolean obstructed=false;int windows=0;
@@ -206,14 +308,17 @@ public final class MovementPredictionEngine {
                 for(int k=c-2;k<=c+3;k++)if(!tk.valid[k]||tk.hcoll[k]||(tk.env[k]&MovementFeatures.EXCLUDE)!=0)valid=false;
                 if(!valid)continue;
                 windows++;
-                // One already integrated tick is possible when a velocity update
-                // and queued movement straddle the client tick boundary.
-                for(int phase=0;phase<4;phase++)for(int keys=0;keys<2;keys++)for(int angle=0;angle<2;angle++) {
-                    double f=impulseError(s,tk,c,v,1,phase,keys,angle,blocks,st);
+                if(window==null)window=new ImpulseWindow();
+                if(!window.prepare(s,tk,c,blocks,st))continue;
+                // Skip duplicate hypotheses only. Preserve phase/key/angle order
+                // so equal residuals keep their original first fitted fraction.
+                for(int phase=0;phase<window.phases;phase++)for(int keys=0;keys<window.keys;keys++)for(int angle=0;angle<window.angles;angle++) {
+                    window.align(tk,c,phase,keys,angle);
+                    double f=impulseError(s,tk,c,v,1,phase,window,h);
                     full=Math.min(full,f);
                     for(int q=0;q<=34;q++) {
                         double scale=q*.025;
-                        double e=impulseError(s,tk,c,v,scale,phase,keys,angle,blocks,st);
+                        double e=impulseError(s,tk,c,v,scale,phase,window,h);
                         if(e<best) {best=e;fraction=scale;}
                     }
                 }
@@ -228,53 +333,86 @@ public final class MovementPredictionEngine {
         }
         return results;
     }
+    // All 36 tested fractions see exactly the same four ticks. Resolve registry
+    // properties and the two possible input alignments once, outside that loop.
+    private static final class ImpulseWindow {
+        final float[] friction=new float[4],attr=new float[8],use=new float[8];
+        final Branch[] branch=new Branch[8];
+        final boolean[] spear=new boolean[4];
+        final Drive[] drives={new Drive(),new Drive(),new Drive(),new Drive()};
+        int phases,keys,angles;
+        float gravity,jump,priorSlip;
+
+        boolean prepare(SessionData s,MovementFeatures.Ticks tk,int c,MovementFeatures.BlockInfo blocks,SessionData.State st) {
+            phases=!tk.ground[c-1]&&((tk.env[c-1]|tk.env[c])&(ENV_GROUND_BELOW|ENV_FLOOR_FACE))!=0?4:2;
+            gravity=st.gravity>0?st.gravity:.08f;
+            jump=st.jumpStrength>0?st.jumpStrength:.42f;
+            priorSlip=tk.ground[c-2]?slip(blocks,tk.groundBlock[c-2]):.6f;
+            keys=angles=1;
+            for(int k=c;k<c+4;k++) {
+                if(tk.input[k]!=tk.input[k-1])keys=2;
+                if(Float.compare(tk.yaw[k],tk.yaw[k-1])!=0)angles=2;
+            }
+            for(int i=0;i<4;i++) {
+                int k=c+i;
+                friction[i]=slip(blocks,tk.groundBlock[k-1]);
+                boolean using=(tk.env[k]&ENV_USING_ITEM)!=0;
+                int p=MovementFeatures.lowerBound(s.useT.a,s.useT.n,tk.t[k]+1)-1;
+                int raw=p>=0?s.useItem.a[p]:s.priorUseItem;
+                spear[i]=blocks!=null&&blocks.spear(raw);
+                float multiplier=using&&!spear[i]&&blocks!=null?blocks.useMultiplier(raw):1;
+                if(!Float.isFinite(multiplier))return false;
+                float speed=Float.isFinite(tk.speed[k])&&tk.speed[k]>0?tk.speed[k]:st.speedAttr;
+                if(speed<=0)speed=.1f;
+                for(int shift=0;shift<keys;shift++) {
+                    int input=tk.input[k-shift],j=i+4*shift;
+                    int forward=((input&IN_FORWARD)!=0?1:0)-((input&IN_BACK)!=0?1:0);
+                    int strafe=((input&IN_LEFT)!=0?1:0)-((input&IN_RIGHT)!=0?1:0);
+                    boolean sneak=(input&IN_SNEAK)!=0||(tk.env[k]&ENV_SNEAKING)!=0;
+                    boolean sprint=!sneak&&((input&IN_SPRINT)!=0||(tk.env[k]&ENV_SPRINTING)!=0);
+                    int mode=using&&!spear[i]?3:sneak?2:sprint?1:0;
+                    attr[j]=sprint?Math.max(speed,.13f):speed;
+                    use[j]=multiplier*(using&&sneak?.3f:1);
+                    branch[j]=new Branch(forward,strafe,mode,(input&IN_JUMP)!=0);
+                }
+            }
+            return true;
+        }
+
+        void align(MovementFeatures.Ticks tk,int c,int phase,int keyShift,int yawShift) {
+            for(int i=0;i<4;i++) {
+                int k=c+i,j=i+4*keyShift;
+                boolean ground=tk.ground[k-1]||(i==0&&phase>=2);
+                drives[i].prepare(ground,tk.yaw[k-yawShift],attr[j],friction[i],branch[j],branch[j].mode,
+                        .3f,use[j],spear[i]);
+            }
+        }
+    }
+
     private static double impulseError(SessionData s,MovementFeatures.Ticks tk,int c,int v,double scale,
-                                       int phase,int keyShift,int yawShift,MovementFeatures.BlockInfo blocks,SessionData.State st) {
-        double h=Math.hypot(s.velX.a[v],s.velZ.a[v]);
+                                       int phase,ImpulseWindow window,double h) {
         double vx=s.velX.a[v]*scale,vy=s.velY.a[v]*scale,vz=s.velZ.a[v]*scale;
         if(s.velExplosion.n>v&&s.velExplosion.a[v]!=0) {
-            float drag=tk.ground[c-2]?slip(blocks,tk.groundBlock[c-2])*.91f:.91f;
+            float drag=tk.ground[c-2]?window.priorSlip*.91f:.91f;
             vx+=(tk.x[c-1]-tk.x[c-2])*drag;vz+=(tk.z[c-1]-tk.z[c-2])*drag;
             vy=(tk.y[c-1]-tk.y[c-2]-.08f)*.98f+vy;
         }
-        float gravity=st.gravity>0?st.gravity:.08f,jump=st.jumpStrength>0?st.jumpStrength:.42f;
-        boolean onsetGround=tk.ground[c-1];
-        if(phase>=2) {
-            if(((tk.env[c-1]|tk.env[c])&(ENV_GROUND_BELOW|ENV_FLOOR_FACE))==0)return Double.POSITIVE_INFINITY;
-            onsetGround=true;
-        }
         if((phase&1)!=0) {
-            float drag=onsetGround?slip(blocks,tk.groundBlock[c-1])*.91f:.91f;
-            vx*=drag;vz*=drag;vy=(vy-gravity)*.98f;
+            float drag=window.drives[0].drag;
+            vx*=drag;vz*=drag;vy=(vy-window.gravity)*.98f;
         }
         double horizontal=0,vertical=0;
         boolean airborne=false;
         for(int k=c;k<c+4;k++) {
-            int input=tk.input[k-keyShift];
-            int forward=((input&IN_FORWARD)!=0?1:0)-((input&IN_BACK)!=0?1:0);
-            int strafe=((input&IN_LEFT)!=0?1:0)-((input&IN_RIGHT)!=0?1:0);
-            boolean sneak=(input&IN_SNEAK)!=0||(tk.env[k]&ENV_SNEAKING)!=0;
-            boolean sprint=!sneak&&((input&IN_SPRINT)!=0||(tk.env[k]&ENV_SPRINTING)!=0);
-            boolean using=(tk.env[k]&ENV_USING_ITEM)!=0;
-            int useIndex=MovementFeatures.lowerBound(s.useT.a,s.useT.n,tk.t[k]+1)-1;
-            int raw=useIndex>=0?s.useItem.a[useIndex]:s.priorUseItem;
-            boolean spear=blocks!=null&&blocks.spear(raw);
-            float use=using&&!spear&&blocks!=null?blocks.useMultiplier(raw):1;
-            if(!Float.isFinite(use))return Double.POSITIVE_INFINITY;
-            int mode=using&&!spear?3:sneak?2:sprint?1:0;
-            float attr=Float.isFinite(tk.speed[k])&&tk.speed[k]>0?tk.speed[k]:st.speedAttr;
-            if(attr<=0)attr=.1f;
-            if(sprint)attr=Math.max(attr,.13f);
-            var branch=new Branch(forward,strafe,mode,(input&IN_JUMP)!=0);
-            var p=step(vx,vy,vz,k==c?onsetGround:tk.ground[k-1],tk.yaw[k-yawShift],attr,slip(blocks,tk.groundBlock[k-1]),
-                    gravity,jump,branch,.3f,use*(using&&sneak?.3f:1),spear);
-            double dx=tk.x[k]-tk.x[k-1]-p.x,dz=tk.z[k]-tk.z[k-1]-p.z;
+            Drive d=window.drives[k-c];
+            vx=d.x(vx);vy=d.y(vy,window.jump);vz=d.z(vz);
+            double dx=tk.x[k]-tk.x[k-1]-vx,dz=tk.z[k]-tk.z[k-1]-vz;
             double dy=tk.y[k]-tk.y[k-1];
             horizontal+=dx*dx+dz*dz;
             // Vertical coherence strengthens partial suppression only in a
             // recorded rising flight. Ground contact cannot prove head clearance.
-            if(!tk.ground[k]&&!tk.ground[k-1]&&dy>0) {vertical+=(dy-p.y)*(dy-p.y);airborne=true;}
-            vx=p.nextX;vz=p.nextZ;vy=tk.ground[k]?0:p.nextY;
+            if(!tk.ground[k]&&!tk.ground[k-1]&&dy>0) {vertical+=(dy-vy)*(dy-vy);airborne=true;}
+            vx*=d.drag;vz*=d.drag;vy=tk.ground[k]?0:(vy-window.gravity)*.98f;
         }
         double verticalScale=Math.max(.1,Math.abs(s.velY.a[v])*.5);
         return Math.sqrt((horizontal/(h*h)+(airborne?vertical/(verticalScale*verticalScale):0))/4);

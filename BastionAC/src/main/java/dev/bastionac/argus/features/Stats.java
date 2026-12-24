@@ -22,8 +22,13 @@ public final class Stats {
 
     /** Linear-interpolated percentile, p in [0,1]. Sorts a copy. */
     public static double percentile(double[] v, double p) {
-        if (v.length == 0) return Double.NaN;
-        double[] s = v.clone();
+        return percentile(v, v.length, p);
+    }
+
+    /** Sort only the occupied prefix, keeping the input order for later measurements. */
+    static double percentile(double[] v, int count, double p) {
+        if (count == 0) return Double.NaN;
+        double[] s = Arrays.copyOf(v, count);
         Arrays.sort(s);
         double pos = p * (s.length - 1);
         int lo = (int) Math.floor(pos), hi = (int) Math.ceil(pos);

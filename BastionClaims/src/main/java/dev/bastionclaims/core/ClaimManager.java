@@ -89,7 +89,7 @@ public final class ClaimManager {
 
         try {
             installClaims(readClaims(file));
-            BastionClaims.LOGGER.info("Loaded {} claim(s)", CLAIMS.size());
+            BastionClaims.LOGGER.info("Загружено приватов — {}", CLAIMS.size());
             persistUuidMigration();
             keepGoodCopy();
             return;
@@ -103,24 +103,24 @@ public final class ClaimManager {
                 try {
                     installClaims(readClaims(backup));
                     persistUuidMigration();
-                    BastionClaims.LOGGER.warn("claims.json is unreadable; recovered {} claim(s) from {}. "
-                                    + "The damaged primary file was preserved as {}.",
+                    BastionClaims.LOGGER.warn("Не удалось прочитать claims.json. Восстановлено приватов — {}, из файла {}. "
+                                    + "Повреждённый файл сохранён под именем {}.",
                             CLAIMS.size(), backup.getFileName(), broken.getFileName());
                     return;
                 } catch (Exception backupFailure) {
                     CLAIMS.clear();
                     INDEX.clear();
                     readFailed = true;
-                    IOException fatal = new IOException("Both claims.json and claims.json.bak are unreadable; "
-                            + "refusing to start BastionClaims without claim protection.", primaryFailure);
+                    IOException fatal = new IOException("Не удалось прочитать claims.json и claims.json.bak. "
+                            + "Запуск без защиты приватов остановлен.", primaryFailure);
                     fatal.addSuppressed(backupFailure);
                     throw fatal;
                 }
             }
 
             readFailed = true;
-            throw new IOException("claims.json is unreadable and no valid claims.json.bak exists; "
-                    + "refusing to start BastionClaims without claim protection. Damaged copy: "
+            throw new IOException("Не удалось прочитать claims.json, рабочей копии claims.json.bak нет. "
+                    + "Запуск без защиты приватов остановлен. Копия повреждённого файла — "
                     + broken.getFileName(), primaryFailure);
         }
     }
@@ -132,7 +132,7 @@ public final class ClaimManager {
      */
     private static void persistUuidMigration() {
         if (migratedToUuids <= 0) return;
-        BastionClaims.LOGGER.info("Migrated {} legacy claims to UUID ownership", migratedToUuids);
+        BastionClaims.LOGGER.info("Приватов, переведённых на учёт владельцев по уникальному идентификатору — {}", migratedToUuids);
         save();
     }
 
@@ -141,7 +141,7 @@ public final class ClaimManager {
         Type type = new TypeToken<List<Claim>>() {}.getType();
         List<Claim> loaded = GSON.fromJson(json, type);
         if (loaded == null) {
-            throw new IOException(source.getFileName() + " must contain a JSON array, not null");
+            throw new IOException(source.getFileName() + " должен содержать массив записей");
         }
         return loaded;
     }
@@ -158,18 +158,18 @@ public final class ClaimManager {
         for (Claim c : loaded) {
             if (c == null || c.id == null || c.id.isBlank() || c.owner == null || c.owner.isBlank()
                     || c.dim == null || c.dim.isBlank()) {
-                throw new IOException("claims.json contains a claim without id, owner or dimension");
+                throw new IOException("В claims.json найден приват без идентификатора, владельца или мира");
             }
             if (c.minX > c.maxX || c.minY > c.maxY || c.minZ > c.maxZ) {
-                throw new IOException("claims.json contains a primary zone with inverted bounds");
+                throw new IOException("В claims.json перепутаны границы основной зоны");
             }
             if (c.members == null) c.members = new ArrayList<>();
             // Claims written before multi-zone support have no list at all.
             if (c.extraZones == null) c.extraZones = new ArrayList<>();
             for (Claim.Box zone : c.extraZones) {
-                if (zone == null) throw new IOException("claims.json contains a null extra zone");
+                if (zone == null) throw new IOException("В claims.json найдена пустая дополнительная зона");
                 if (zone.minX > zone.maxX || zone.minY > zone.maxY || zone.minZ > zone.maxZ) {
-                    throw new IOException("claims.json contains an extra zone with inverted bounds");
+                    throw new IOException("В claims.json перепутаны границы дополнительной зоны");
                 }
             }
             // Fill owner/member UUID mirrors for records written before UUID
@@ -192,7 +192,7 @@ public final class ClaimManager {
         try {
             Files.copy(file, broken, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException copyFailed) {
-            BastionClaims.LOGGER.error("Could not preserve the broken claims.json", copyFailed);
+            BastionClaims.LOGGER.error("Не удалось сохранить повреждённый файл claims.json", copyFailed);
         }
         return broken;
     }
@@ -207,7 +207,7 @@ public final class ClaimManager {
         try {
             Files.copy(target, target.resolveSibling("claims.json.bak"), StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
-            BastionClaims.LOGGER.warn("Could not refresh claims.json.bak: {}", e.toString());
+            BastionClaims.LOGGER.warn("Не удалось обновить claims.json.bak. Причина — {}", e.toString());
         }
     }
 
@@ -236,8 +236,8 @@ public final class ClaimManager {
     private static void save() {
         if (file == null) return;
         if (readFailed) {
-            BastionClaims.LOGGER.error("Refusing to write claims.json: it did not parse at startup. "
-                    + "Restore claims.json.bak (or the .broken-* copy) and restart.");
+            BastionClaims.LOGGER.error("Запись в claims.json запрещена из-за ошибки чтения при запуске. "
+                    + "Восстановите данные из claims.json.bak или .broken-* и перезапустите сервер.");
             return;
         }
         String json = GSON.toJson(CLAIMS);
@@ -259,11 +259,11 @@ public final class ClaimManager {
             IO.submit(() -> writeAtomically(json, target)).get(30, TimeUnit.SECONDS);
         } catch (Exception e) {
             // The writer thread is a daemon: if the JVM exits before it reaches the final
-            // snapshot, the newest claims are lost. Write that snapshot here as well (13.11,
+            // snapshot, the newest claims are lost. Write that snapshot here as well (prior incident,
             // a slow disk under load took longer than the old 5 s). The queued copy is the
             // same data and is last in the queue, so nothing older can land after it.
-            BastionClaims.LOGGER.error("Timed out or failed while flushing claims.json at shutdown; "
-                    + "writing it on the shutdown thread", e);
+            BastionClaims.LOGGER.error("При остановке сервера не удалось дождаться сохранения claims.json. "
+                    + "Повторная запись в потоке остановки", e);
             writeAtomically(json, target);
         }
     }
@@ -281,7 +281,7 @@ public final class ClaimManager {
             }
             keepGoodCopy(target);
         } catch (IOException e) {
-            BastionClaims.LOGGER.error("Failed to write claims.json", e);
+            BastionClaims.LOGGER.error("Не удалось записать claims.json", e);
         } finally {
             if (tmp != null) {
                 try {
@@ -657,7 +657,7 @@ public final class ClaimManager {
         // player spells it: removing "steve" took away the offline UUID of
         // "steve" and left the real one of "Steve" — the player vanished
         // from the list, still counted as a member, and the menu would not offer
-        // to add them back (02.11). Every UUID the name can stand for goes.
+        // to add them back . Every UUID the name can stand for goes.
         java.util.Set<UUID> ids = uuidsOf(member);
         if (memberUuid != null) ids.add(memberUuid);
         boolean removedUuid = false;
@@ -718,7 +718,7 @@ public final class ClaimManager {
                 }
             }
         } catch (Exception e) {
-            BastionClaims.LOGGER.warn("usercache.json not read: {}", e.toString());
+            BastionClaims.LOGGER.warn("Не удалось прочитать usercache.json. Причина — {}", e.toString());
         }
         return out;
     }
@@ -745,7 +745,7 @@ public final class ClaimManager {
                 if (name == null || c.isMember(name)) continue;
                 c.removeMemberUuid(id);
                 fixed++;
-                BastionClaims.LOGGER.info("Claim '{}': {} was removed by name but still trusted by UUID — trust removed",
+                BastionClaims.LOGGER.info("В привате «{}» игрок {} был удалён по имени. Оставшийся доступ по идентификатору снят",
                         c.name, name);
             }
         }

@@ -154,4 +154,31 @@ class RhythmTrackerTest {
         tracker.push(1_000_000L);
         assertNull(tracker.push(999_000L));
     }
+
+    @Test
+    void jitteredTickPeriodic13CpsIsCaught() {
+        // 2-attacks-per-3-ticks (13.3 CPS): alternating 50/50/100ms with ±10ms arrival jitter.
+        long[] base = {50, 50, 100};
+        long[] jitter = {-7, 5, 8, -4, 6, -9, 3, -6, 7, -5, 4, -8, 6, -3, 9, -7, 5, -4, 8, -6, 3, -5, 7, -4};
+        long[] gaps = new long[N];
+        for (int i = 0; i < N; i++) gaps[i] = base[i % 3] + jitter[i];
+        RhythmTracker.Verdict v = verdictOf(gaps);
+        assertNotNull(v);
+        assertTrue(v.periodic, "jittered 50/50/100 tick-pattern clicker must be caught as periodic");
+        assertTrue(v.suspicious());
+    }
+
+    @Test
+    void jitteredSlowPeriodic8CpsIsCaught() {
+        // Alternating 100/150ms (8 CPS) with ±10ms jitter.
+        long[] base = {100, 150};
+        long[] jitter = {-8, 6, 7, -5, 9, -7, 4, -6, 8, -4, 5, -9, 7, -3, 6, -8, 5, -6, 9, -5, 4, -7, 6, -4};
+        long[] gaps = new long[N];
+        for (int i = 0; i < N; i++) gaps[i] = base[i % 2] + jitter[i];
+        RhythmTracker.Verdict v = verdictOf(gaps);
+        assertNotNull(v);
+        assertTrue(v.periodic, "jittered 100/150 periodic clicker must be caught");
+        assertEquals(2, v.period);
+        assertTrue(v.suspicious());
+    }
 }

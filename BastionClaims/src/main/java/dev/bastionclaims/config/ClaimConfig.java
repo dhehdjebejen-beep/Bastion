@@ -170,7 +170,7 @@ public final class ClaimConfig {
         /** Refuse to edit through another player's claim unless /claims bypass is on. */
         public boolean respectClaims = true;
         /**
-         * Builders (MaxCore build mode, not operators) may only edit inside a
+         * Builders (non-operators granted build access) may only edit inside a
          * claim they own — the whole selection, corner to corner. Outside it
          * the world is not theirs to fill or clear.
          */
@@ -255,17 +255,17 @@ public final class ClaimConfig {
             } catch (RuntimeException e) {
                 Path backup = file.resolveSibling(file.getFileName() + ".broken-" + System.currentTimeMillis());
                 Files.copy(file, backup, StandardCopyOption.REPLACE_EXISTING);
-                warn.accept("config.json is not valid JSON; backed it up to " + backup.getFileName()
-                        + " and applied defaults. Parse error: " + e.getMessage());
+                warn.accept("Ошибка в config.json. Копия сохранена в " + backup.getFileName()
+                        + ", применены стандартные настройки. Причина — " + e.getMessage());
             }
         }
         boolean existed = cfg != null;
         if (cfg == null) cfg = new ClaimConfig();
         if (cfg.configVersion < 2) {
             if (existed && cfg.opBypassProtection) {
-                warn.accept("config.json: opBypassProtection switched to false (1.17.2) — operators now"
-                        + " need /claim bypass to ignore other players' claims. Set it back to true"
-                        + " and /claims reload to restore the old behaviour.");
+                warn.accept("В config.json выключен автоматический обход защиты для операторов. "
+                        + "На время сеанса обход можно включить командой /приват обход. "
+                        + "Для прежнего режима задайте opBypassProtection=true и выполните /приваты перезагрузить.");
             }
             cfg.opBypassProtection = false;
         }
@@ -273,8 +273,8 @@ public final class ClaimConfig {
             // 1.18.0: the owner found the limits too tight (2026-10-04). Only the
             // untouched 1.x defaults are replaced; tiers an admin wrote stay.
             cfg.progression.tiers = new ArrayList<>(defaultTiers());
-            warn.accept("config.json: claim limits raised to the 1.18 defaults"
-                    + " (0 h: 2 x 80 000, 5 h: 4 x 150 000, 15 h: 8 x 250 000 blocks).");
+            warn.accept("В config.json установлены лимиты версии 1.18 "
+                    + "(с начала игры — 2 × 80 000, с 5 ч — 4 × 150 000, с 15 ч — 8 × 250 000 блоков).");
         }
         if (cfg.configVersion < 3 && cfg.messages != null && OLD_PROGRESS.equals(cfg.messages.get("limit.progress"))) {
             cfg.messages.remove("limit.progress");   // the tiers are filled in at runtime now
@@ -389,6 +389,23 @@ public final class ClaimConfig {
         replaceIfUntouched("info.guest", "&7Гостям: сундуки &f%s&7, двери &f%s", defaults);
         replaceIfUntouched("info.members", "&7Доверенные: &f%s", defaults);
         replaceIfUntouched("trust.notMember", "&cИгрок &f%s&c не в списке доверенных.", defaults);
+        replaceIfUntouched("wand.pos2", "&aТочка 2: &f%s %s %s &8(создать: &f/claim create <название>&8)", defaults);
+        replaceIfUntouched("sel.none", "&cСначала выдели область топором: &f/claim wand", defaults);
+        replaceIfUntouched("create.noName", "&cУкажи название: &f/claim create <название>", defaults);
+        replaceIfUntouched("create.success3d", "&aПриват &f%s&a создан &8(3D)&a! &7Объём: &f%s &7блоков.", defaults);
+        replaceIfUntouched("delete.confirm", "&eУдалить приват &f%s&e? Подтверди: &f/claim delete confirm &8(60 секунд)", defaults);
+        replaceIfUntouched("zone.notFound", "&cЗоны &f#%s&c нет. Список: &f/claim zones", defaults);
+        replaceIfUntouched("zone.primary", "&cЗону &f#1&c убрать нельзя — это основа привата. &7Удалить целиком: &f/claim delete", defaults);
+        replaceIfUntouched("borders.on", "&aГраницы ваших приватов показаны. &8Выключить: &f/claim borders", defaults);
+        replaceIfUntouched("transfer.confirm", "&eПередать приват &f%s&e игроку &f%s&e? "
+                + "&cТы полностью потеряешь к нему доступ.&e Подтверди: &f/claim transfer confirm &8(60 секунд)", defaults);
+        replaceIfUntouched("flag.unknown", "&cНеизвестный флаг. Доступно: &fpvp&7, &fmobs&7, &fmobdmg&7, "
+                + "&fexplosions&7, &ffluids&7, &fpistons&7, &fhoppers&7, &fcontainers&7, &fdoors&7, &ffire", defaults);
+        replaceIfUntouched("info.flags", "&7Флаги: PvP &f%s&7, мобгриф &f%s&7, урон-мобов &f%s&7, взрывы &f%s", defaults);
+        replaceIfUntouched("list.empty", "&7У тебя нет приватов. Выдели топором и создай: &f/claim wand", defaults);
+        replaceIfUntouched("protect.deniedEntity", "&cСущества в чужом привате (&f%s&c) трогать нельзя. "
+                + "&7Владелец может открыть доступ: &f/claim flag entities on", defaults);
+        replaceIfUntouched("protect.pvp", "&cВ этом привате PvP отключено.", defaults);
     }
 
     private void replaceIfUntouched(String key, String oldDefault, Map<String, String> defaults) {
@@ -448,14 +465,14 @@ public final class ClaimConfig {
         Map<String, String> m = new LinkedHashMap<>();
         m.put("wand.given", Lang.k("&aВыдан приват-топор 🪓 &7ЛКМ — точка 1, ПКМ — точка 2."));
         m.put("wand.pos1", Lang.k("&aТочка 1: &f%s %s %s &8(осталось выбрать точку 2 — ПКМ)"));
-        m.put("wand.pos2", Lang.k("&aТочка 2: &f%s %s %s &8(создать: &f/claim create <название>&8)"));
+        m.put("wand.pos2", Lang.k("&aТочка 2: &f%s %s %s &8(создать: &f/приват создать <название>&8)"));
         m.put("wand.selInfo", Lang.k("&7Выделение: &f%s×%s×%s &8= &f%s &7блоков"));
-        m.put("sel.none", Lang.k("&cСначала выдели область топором: &f/claim wand"));
+        m.put("sel.none", Lang.k("&cСначала выдели область топором: &f/приват топор"));
         m.put("sel.diffWorld", Lang.k("&cОбе точки должны быть в одном мире."));
         m.put("create.success", Lang.k("&aПриват &f%s&a создан! &7Объём: &f%s &7блоков."));
-        m.put("create.success3d", Lang.k("&aПриват &f%s&a создан &8(3D)&a! &7Объём: &f%s &7блоков."));
+        m.put("create.success3d", Lang.k("&aПриват &f%s&a создан &8(3Д)&a! &7Объём: &f%s &7блоков."));
         m.put("create.success2d", Lang.k("&aПриват &f%s&a создан &8(во всю высоту)&a! &7Площадь: &f%s &7блоков."));
-        m.put("create.noName", Lang.k("&cУкажи название: &f/claim create <название>"));
+        m.put("create.noName", Lang.k("&cУкажи название: &f/приват создать <название>"));
         m.put("create.nameTaken", Lang.k("&cУ тебя уже есть приват с таким названием."));
         m.put("create.tooSmall", Lang.k("&cСлишком маленькая область: минимум %s блоков по стороне."));
         m.put("create.overlap", Lang.k("&cОбласть пересекается с чужим приватом &f%s&c (владелец &f%s&c)."));
@@ -464,7 +481,7 @@ public final class ClaimConfig {
         m.put("limit.progress", Lang.k("&7Наиграй больше часов, чтобы поднять лимит: %s."));
         m.put("delete.success", Lang.k("&aПриват &f%s&a удалён 🗑"));
         m.put("delete.notFound", Lang.k("&cПривата &f%s&c нет."));
-        m.put("delete.confirm", Lang.k("&eУдалить приват &f%s&e? Подтверди: &f/claim delete confirm &8(60 секунд)"));
+        m.put("delete.confirm", Lang.k("&eУдалить приват &f%s&e? Подтверди: &f/приват удалить подтвердить &8(60 секунд)"));
         m.put("codeword.required", Lang.k("&cПередача и удаление привата защищены кодовым словом. &7Назовите его: &f/слово <слово>"));
         m.put("rename.success", Lang.k("&aПриват переименован: &f%s &7→ &f%s"));
         m.put("zone.added", Lang.k("&aЗона добавлена к привату &f%s&a! Теперь зон: &f%s&a, всего блоков: &f%s"));
@@ -473,9 +490,9 @@ public final class ClaimConfig {
         m.put("zone.tooFar", Lang.k("&cЗона слишком далеко от привата: &f%s&c блоков (максимум &f%s&c). "
                 + "&7Приват должен оставаться единым куском, а не разбросом по карте."));
         m.put("zone.overlapSelf", Lang.k("&cЭта зона налезает на уже существующую зону этого же привата."));
-        m.put("zone.notFound", Lang.k("&cЗоны &f#%s&c нет. Список: &f/claim zones"));
+        m.put("zone.notFound", Lang.k("&cЗоны &f#%s&c нет. Список: &f/приват зоны"));
         m.put("zone.primary", Lang.k("&cЗону &f#1&c убрать нельзя — это основа привата. "
-                + "&7Удалить целиком: &f/claim delete"));
+                + "&7Удалить целиком: &f/приват удалить"));
         m.put("resize.success", Lang.k("&aРазмер привата &f%s&a обновлён! &7Блоков: &f%s"));
         m.put("resize.overlapSelf", Lang.k("&cНовый размер пересекается с другой зоной этого же привата."));
         m.put("presence.enterOwn", Lang.k("&a🛡 Ваш приват &f%s"));
@@ -484,12 +501,12 @@ public final class ClaimConfig {
         m.put("presence.leave", Lang.k("&7Вы покинули приват &f%s"));
         m.put("presence.arrested", Lang.k("&8[&4⛔ ФССП&8] &cПриват &f%s &cарестован: &7%s&c. Вход закрыт до снятия ареста."));
         m.put("transfer.arrested", Lang.k("&cАрестованный приват передать нельзя — сначала снимите арест (погасите долг)."));
-        m.put("borders.on", Lang.k("&aГраницы ваших приватов показаны. &8Выключить: &f/claim borders"));
+        m.put("borders.on", Lang.k("&aГраницы ваших приватов показаны. &8Выключить: &f/приват границы"));
         m.put("borders.off", Lang.k("&7Границы скрыты."));
         m.put("zone.header", Lang.k("&6Зоны привата &f%s &8(&f%s&8):"));
         m.put("zone.entry", Lang.k("&8• &f#%s &7— %sx%sx%s &8(%s %s %s) &7%s блоков"));
         m.put("transfer.confirm", Lang.k("&eПередать приват &f%s&e игроку &f%s&e? "
-                + "&cТы полностью потеряешь к нему доступ.&e Подтверди: &f/claim transfer confirm &8(60 секунд)"));
+                + "&cТы полностью потеряешь к нему доступ.&e Подтверди: &f/приват передать подтвердить &8(60 секунд)"));
         m.put("transfer.done", Lang.k("&aПриват &f%s&a передан игроку &f%s&a. Доступа у тебя больше нет."));
         m.put("transfer.received", Lang.k("&a🛡 Тебе передали приват &f%s&a — от игрока &f%s&a. Он теперь твой."));
         m.put("transfer.renamed", Lang.k("&7У нового владельца было такое название, приват стал &f%s&7."));
@@ -500,24 +517,24 @@ public final class ClaimConfig {
         m.put("trust.notMember", Lang.k("&cИгрок &f%s&c не является пользователем привата."));
         m.put("trust.self", Lang.k("&cТы и так владелец этого привата."));
         m.put("flag.set", Lang.k("&aФлаг &f%s&a привата &f%s&a: &f%s"));
-        m.put("flag.unknown", Lang.k("&cНеизвестный флаг. Доступно: &fpvp&7, &fmobs&7, &fmobdmg&7, "
-                + "&fexplosions&7, &ffluids&7, &fpistons&7, &fhoppers&7, &fcontainers&7, &fdoors&7, &ffire"));
+        m.put("flag.unknown", Lang.k("&cНеизвестный флаг. Доступно: &fпвп&7, &fмобы&7, &fуронмобов&7, "
+                + "&fвзрывы&7, &fжидкости&7, &fпоршни&7, &fворонки&7, &fсундуки&7, &fдвери&7, &fогонь&7, &fсущества&7, &fспавнмобов"));
         m.put("info.header", Lang.k("&6▎ Приват &f%s &8(владелец &f%s&8)"));
         m.put("info.bounds", Lang.k("&7Границы: &f%s %s %s &7→ &f%s %s %s &8(%s)"));
         m.put("info.volume", Lang.k("&7Объём: &f%s &7блоков &8• размер &f%sx%sx%s"));
         m.put("info.members", Lang.k("&7Пользователи: &f%s"));
-        m.put("info.flags", Lang.k("&7Флаги: PvP &f%s&7, мобгриф &f%s&7, урон-мобов &f%s&7, взрывы &f%s"));
+        m.put("info.flags", Lang.k("&7Флаги: бои игроков &f%s&7, мобгриф &f%s&7, урон-мобов &f%s&7, взрывы &f%s"));
         m.put("info.external", Lang.k("&7Извне: жидкости &f%s&7, поршни &f%s&7, воронки &f%s"));
         m.put("info.guest", Lang.k("&7Гостям: сундуки &f%s&7, двери &f%s&7, существа &f%s"));
         m.put("list.header", Lang.k("&6Твои приваты &8(&f%s&8/&f%s&8):"));
         m.put("list.entry", Lang.k("&8• &f%s &7— %s блоков &8(%s %s %s)"));
-        m.put("list.empty", Lang.k("&7У тебя нет приватов. Выдели топором и создай: &f/claim wand"));
+        m.put("list.empty", Lang.k("&7У тебя нет приватов. Выдели топором и создай: &f/приват топор"));
         m.put("protect.denied", Lang.k("&cЭто чужой приват (&f%s&c). Строить нельзя."));
         m.put("protect.deniedInteract", Lang.k("&cЭто чужой приват (&f%s&c). Взаимодействовать нельзя."));
         m.put("protect.deniedEntity", Lang.k("&cСущества в чужом привате (&f%s&c) трогать нельзя. "
-                + "&7Владелец может открыть доступ: &f/claim flag entities on"));
+                + "&7Владелец может открыть доступ: &f/приват флаг существа вкл"));
         m.put("protect.deniedFluid", Lang.k("&cЭто чужой приват (&f%s&c). Разливать жидкости нельзя."));
-        m.put("protect.pvp", Lang.k("&cВ этом привате PvP отключено."));
+        m.put("protect.pvp", Lang.k("&cВ этом привате бои между игроками отключены."));
         m.put("protect.portal", Lang.k("&cПортал вышел бы в чужой приват — там он не строится. Поставь портал в другом месте."));
         m.put("notPlayer", Lang.k("&cКоманда только для игроков."));
         m.put("noPermission", Lang.k("&cНедостаточно прав."));

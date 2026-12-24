@@ -30,8 +30,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * level 2+ ({@link PermissionLevel#GAMEMASTERS}), otherwise survival so the
  * gate never lets a non-staff player keep spectator across logins.
  *
- * <h2>Not while the agreement is owed</h2>
- * The agreement volumes need a visible hotbar. Map captcha also needs the
+ * <h2>Not during map captcha</h2>
+ * Map captcha needs the
  * first-person hand, so it temporarily replaces the waiting mode with adventure.
  */
 public final class SpectatorGate {
@@ -51,11 +51,6 @@ public final class SpectatorGate {
     public static GameMode maskedMode(ServerPlayerEntity p) {
         Modes real = REAL.get(p.getUuid());
         return real == null ? GameMode.SURVIVAL : real.waiting();
-    }
-
-    private static boolean agreementOnFile(ServerPlayerEntity p) {
-        AuthManager m = BastionAuth.manager();
-        return m != null && m.hasAcceptedAgreement(p);
     }
 
     /** What the player goes back to: their own mode (spectator only if OP level >= 2), or survival. */
@@ -94,7 +89,6 @@ public final class SpectatorGate {
     public static void atConnect(ServerPlayerEntity p) {
         if (!enabled() || p == null || REAL.containsKey(p.getUuid())) return;
         try {
-            if (!agreementOnFile(p)) return;
             GameMode mode = p.interactionManager.getGameMode();
             REAL.put(p.getUuid(), new Modes(mode, p.interactionManager.getPreviousGameMode(), GameMode.SPECTATOR));
             silently(p, GameMode.SPECTATOR, mode);
@@ -104,11 +98,10 @@ public final class SpectatorGate {
         }
     }
 
-    /** For a player already in the world: /logout, the agreement just accepted. */
+    /** For a player already in the world (e.g. /logout). */
     public static void enter(ServerPlayerEntity p) {
         if (!enabled() || p == null || REAL.containsKey(p.getUuid())) return;
         try {
-            if (!agreementOnFile(p)) return;
             REAL.put(p.getUuid(), new Modes(p.interactionManager.getGameMode(),
                     p.interactionManager.getPreviousGameMode(), GameMode.SPECTATOR));
             p.changeGameMode(GameMode.SPECTATOR);
@@ -132,10 +125,10 @@ public final class SpectatorGate {
     }
 
     /** Resume the normal pre-login mode while keeping the authentication freeze in place. */
-    static void finishMapCaptcha(ServerPlayerEntity p, boolean agreementDone) {
+    static void finishMapCaptcha(ServerPlayerEntity p) {
         Modes real = REAL.get(p.getUuid());
         if (real == null || real.waiting() != GameMode.ADVENTURE) return;
-        if (enabled() && agreementDone) {
+        if (enabled()) {
             REAL.put(p.getUuid(), new Modes(real.mode(), real.previous(), GameMode.SPECTATOR));
             p.changeGameMode(GameMode.SPECTATOR);
         } else {

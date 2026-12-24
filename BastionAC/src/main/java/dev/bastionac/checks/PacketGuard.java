@@ -70,19 +70,19 @@ public final class PacketGuard {
         if (BastionAC.isServerLagging(BastionAC.serverTick())) return;
         Deque<Long> hits = ARRIVALS.computeIfAbsent(player.getUuid(), u -> new ArrayDeque<>());
         long now = System.currentTimeMillis();
+        boolean flood;
         synchronized (hits) {
             hits.addLast(now);
             while (!hits.isEmpty() && now - hits.peekFirst() > FLOOD_WINDOW_MS) hits.pollFirst();
-            if (hits.size() > FLOOD_PACKETS) {
-                hits.clear();
-                BastionAC.LOGGER.warn("[PacketGuard] flood from {}: >{} packets/{}ms — dropping connection",
-                        player.getGameProfile().name(), FLOOD_PACKETS, FLOOD_WINDOW_MS);
-                // A kick, not the permanent ban (3.5 beta, audit): unlike a book
-                // bomb, a burst like this can be a stalled uplink flushing at once.
-                // Dropping the connection already ends the attack.
-                BanManager.kickWithAlert(player, "packet-flood",
-                        FLOOD_PACKETS + "+ packets in " + FLOOD_WINDOW_MS + "ms");
-            }
+            flood = hits.size() > FLOOD_PACKETS;
+            if (flood) hits.clear();
+        }
+        if (flood) {
+            BastionAC.LOGGER.warn("[PacketGuard] {}: больше {} пакетов за {} мс — отключение",
+                    player.getGameProfile().name(), FLOOD_PACKETS, FLOOD_WINDOW_MS);
+            // A stalled uplink can also flush in one burst. Disconnect only, outside the queue lock.
+            BanManager.kickWithAlert(player, "packet-flood",
+                    FLOOD_PACKETS + "+ пакетов за " + FLOOD_WINDOW_MS + " мс");
         }
     }
 
@@ -106,10 +106,10 @@ public final class PacketGuard {
             }
         }
         if (pageCount > BOOK_MAX_PAGES || longest > BOOK_MAX_PAGE_CHARS) {
-            BastionAC.LOGGER.warn("[PacketGuard] book bomb from {}: {} pages, longest page {} chars (~{} chars total) — permanent ban",
+            BastionAC.LOGGER.warn("[PacketGuard] {}: книга, {} стр., до {} знаков на странице (всего {}) — бессрочная блокировка",
                     player.getGameProfile().name(), pageCount, longest, total);
             BanManager.catastrophicBan(player, "book-nbt-bomb",
-                    pageCount + " pages, longest " + longest + " chars (vanilla caps: 100 × 1024)");
+                    pageCount + " стр., до " + longest + " знаков на странице (лимит: 100 × 1024)");
             return true;
         }
         Deque<Long> edits = BOOK_EDITS.computeIfAbsent(player.getUuid(), u -> new ArrayDeque<>());
@@ -122,10 +122,10 @@ public final class PacketGuard {
             if (flood) edits.clear();
         }
         if (flood) {
-            BastionAC.LOGGER.warn("[PacketGuard] book flood from {}: >{} edits/{}s — kicked (BookBot)",
+            BastionAC.LOGGER.warn("[PacketGuard] {}: больше {} правок книги за {} с — отключение (BookBot)",
                     player.getGameProfile().name(), BOOK_FLOOD_COUNT, BOOK_FLOOD_WINDOW_MS / 1000);
             BanManager.kickWithAlert(player, "book-flood",
-                    BOOK_FLOOD_COUNT + "+ book edits in " + BOOK_FLOOD_WINDOW_MS / 1000 + "s");
+                    BOOK_FLOOD_COUNT + "+ правок книги за " + BOOK_FLOOD_WINDOW_MS / 1000 + " с");
             return true;
         }
         return false;
@@ -147,10 +147,10 @@ public final class PacketGuard {
         if (d == null || tick - d.gameModeChangedTick <= GAMEMODE_GRACE_TICKS || d.isFullyExempt(tick)) {
             return true;
         }
-        BastionAC.LOGGER.warn("[PacketGuard] creative-slot smuggle from {} outside creative mode — permanent ban",
+        BastionAC.LOGGER.warn("[PacketGuard] {}: творческий слот вне творческого режима — бессрочная блокировка",
                 player.getGameProfile().name());
         BanManager.catastrophicBan(player, "creative-slot-smuggle",
-                "SetCreativeModeSlot outside creative");
+                "SetCreativeModeSlot вне творческого режима");
         return true;
     }
 
@@ -167,8 +167,14 @@ public final class PacketGuard {
     }
 
     public static void forget(UUID id) {
+        if (id == null) return;
         ARRIVALS.remove(id);
         BOOK_EDITS.remove(id);
+    }
+
+    public static void shutdown() {
+        ARRIVALS.clear();
+        BOOK_EDITS.clear();
     }
 
     private PacketGuard() {}

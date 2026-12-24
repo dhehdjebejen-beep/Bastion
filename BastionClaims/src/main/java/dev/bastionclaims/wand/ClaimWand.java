@@ -42,7 +42,7 @@ public final class ClaimWand {
         stack.set(DataComponentTypes.LORE, new LoreComponent(List.of(
                 Fmt.label(Lang.t("&7ЛКМ по блоку — &fточка 1")),
                 Fmt.label(Lang.t("&7ПКМ по блоку — &fточка 2")),
-                Fmt.label(Lang.t("&8затем &f/claim create <название>")))));
+                Fmt.label(Lang.t("&8затем &f/приват создать <название>")))));
 
         NbtCompound nbt = new NbtCompound();
         nbt.putBoolean(MARKER, true);

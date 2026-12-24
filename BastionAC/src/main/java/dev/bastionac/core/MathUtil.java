@@ -196,7 +196,7 @@ public final class MathUtil {
      * off one measured delta is only as exact as that delta, and judging a
      * 300-count turn with it multiplied its error by 300 — on 3.5 build 1 that
      * put an honest fast mouse at 30–80 % "off the grid" (the GCD false alerts
-     * of 19.10, steps 0.0311/0.0622/0.0933 = the true 0.01556 doubled, quadrupled...).
+     * of prior incident, steps 0.0311/0.0622/0.0933 = the true 0.01556 doubled, quadrupled...).
      *
      * <p>A delta is judged only when the measurement can tell: at most
      * {@link #GRID_MAX_COUNTS} counts, and its float noise ({@code noise[i]},

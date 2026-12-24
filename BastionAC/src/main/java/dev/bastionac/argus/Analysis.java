@@ -10,6 +10,7 @@ import dev.bastionac.argus.features.MiningFeatures;
 import dev.bastionac.argus.features.MovementFeatures;
 import dev.bastionac.argus.features.PacketFeatures;
 import dev.bastionac.argus.features.VehicleFeatures;
+import dev.bastionac.argus.features.WorldFeatures;
 import dev.bastionac.core.Lang;
 import dev.bastionac.telemetry.SessionData;
 import dev.bastionac.telemetry.TelemetryIO;
@@ -49,10 +50,13 @@ final class Analysis {
         final FeatureSet features = new FeatureSet();
         Scorer.Result result;
         final List<String> files = new ArrayList<>();
+        final List<String> reducedFiles = new ArrayList<>();
         double minutes;
         boolean sampled;
         String sampleNote;
         String brand;
+        boolean brandUnknown;
+        final List<String> channels = new ArrayList<>();
         int protocol = -1;
         boolean keys;
         String cheatChannel;
@@ -64,6 +68,10 @@ final class Analysis {
 
     private static final Map<Integer, Float> SLIP = new ConcurrentHashMap<>();
     private static final Map<Integer, Integer> CATEGORY = new ConcurrentHashMap<>();
+
+    static boolean blockItem(int raw) {
+        return raw > 0 && net.minecraft.registry.Registries.ITEM.get(raw) instanceof net.minecraft.item.BlockItem;
+    }
 
     static final MovementFeatures.BlockInfo BLOCKS = new MovementFeatures.BlockInfo() {
       public float slipperiness(int raw) { return SLIP.computeIfAbsent(raw, r -> {
@@ -181,22 +189,28 @@ final class Analysis {
                     out.flagsByCheck.merge(s.flagCheck.get(i), 1, Integer::sum);
                 }
                 for (int i = 0; i < s.actKind.n; i++) {
-                    if (s.actKind.a[i] == dev.bastionac.telemetry.TelemetryFormat.ACT_KICK) actKicks++;
+                    if (s.actKind.a[i] == dev.bastionac.telemetry.TelemetryFormat.ACT_KICK
+                            && i < s.actText.size() && independentKick(s.actText.get(i))) actKicks++;
                 }
-                if (s.hasInput) out.keys = true;
             }
             at(p, ArgusProgress.Stage.CLIENT);
             SessionData last = sessions.get(sessions.size() - 1);
-            ClientFeatures.analyze(last, out.features);
-            out.brand = last.brand;
+            var client = ClientFeatures.analyze(sessions, out.features);
+            if (client != null) {
+                out.brand = client.snapshot().brand();
+                out.brandUnknown = !ClientFeatures.isKnownBrand(out.brand);
+                out.channels.addAll(client.snapshot().channels());
+                out.cheatChannel = client.cheatChannel();
+            }
             out.protocol = last.protocol;
-            out.cheatChannel = ClientFeatures.cheatChannel(last);
+            out.keys = last.hasInput && !dev.bastionac.core.ClientVersion.legacy(last.protocol);
 
             if (in.worldSample) at(p, ArgusProgress.Stage.WORLD);
             WorldSample sample = in.worldSample ? sample(sessions, out, p) : null;
             at(p, ArgusProgress.Stage.MINING);
             for (int i = 0; i < n; i++) {
                 step(p, i, n);
+                WorldFeatures.analyze(sessions.get(i), out.features, Analysis::blockItem);
                 MiningFeatures.analyze(sessions.get(i), out.features, CLASSIFY, sample);
             }
             at(p, ArgusProgress.Stage.SCORING);
@@ -228,9 +242,10 @@ final class Analysis {
             Path f = files.get(i);
             step(in.progress, i, files.size());
             SessionData s = in.file != null ? TelemetryReader.read(f) : TelemetryReader.read(f, in.from, in.to);
-            if (s.moveT.n == 0 && s.brokenT.n == 0 && s.attacks.isEmpty() && s.tickEndT.n == 0) continue;
+            if (s.moveT.n == 0 && s.actionT.n == 0 && s.brokenT.n == 0 && s.attacks.isEmpty() && s.tickEndT.n == 0) continue;
             sessions.add(s);
             out.files.add(f.getFileName().toString());
+            if (dev.bastionac.core.ClientVersion.legacy(s.protocol)) out.reducedFiles.add(f.getFileName().toString());
         }
         return sessions;
     }
@@ -335,6 +350,15 @@ final class Analysis {
         return m;
     }
 
+    /** Read only the structured text emitted for a check kick. Recording and
+     * replay may use different languages. An unattributed kick is not a vote. */
+    static boolean independentKick(String text) {
+        if (text == null) return false;
+        String ru = "кик по проверке ", en = "kick by check ";
+        String prefix = text.startsWith(ru) ? ru : text.startsWith(en) ? en : Lang.t(ru);
+        return !prefix.isEmpty() && text.startsWith(prefix) && Argus.independentKick(text.substring(prefix.length()));
+    }
+
     /**
      * Multi-check flag burst evidence recorded in session telemetry (including
      * cooldown-suppressed repeats and sub-alert probes across distinct checks).
@@ -349,7 +373,9 @@ final class Analysis {
         double sum = 0;
         int repeatedChecks = 0;
         if (flagsByCheck != null && !flagsByCheck.isEmpty()) {
-            for (int count : flagsByCheck.values()) {
+            for (var entry : flagsByCheck.entrySet()) {
+                if (Argus.cadenceAlert(entry.getKey())) continue;
+                int count = entry.getValue();
                 if (count < 2) continue;
                 repeatedChecks++;
                 sum += Signal.Kind.ALERT.prior * Math.min(2.5, 1.0 + Math.log(count));

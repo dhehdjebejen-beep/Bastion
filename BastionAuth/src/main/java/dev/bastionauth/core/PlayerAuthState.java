@@ -18,8 +18,6 @@ public final class PlayerAuthState {
     public volatile String deviceProfile;
     /** The player object this state was created for — the disconnect handler removes only its own. */
     public volatile Object owner;
-    /** True once the agreement is on file for this connection; the login clock starts then. */
-    public volatile boolean agreementDone;
     public volatile long joinNanos;
     public volatile long lastReminderNanos;
     public volatile long lastWarnNanos;
@@ -30,15 +28,32 @@ public final class PlayerAuthState {
     public volatile int wrongCodes;
     /** What to run once the code is right: the rest of the login (set by tryLogin). */
     public volatile Runnable onCodeOk;
-    /** This connection's device hash was never seen on this account before. */
-    public volatile boolean newDevice;
-    /** Anti-bot captcha gate before agreement & registration. */
+    /** Captured before the password; persisted only after successful authentication. */
+    volatile String initialDevice;
+    /** Anti-bot captcha gate before login & registration. */
     public volatile boolean captchaPending;
     public volatile AntiBotManager.CaptchaKind captchaKind = AntiBotManager.CaptchaKind.NONE;
     public volatile long captchaShownAtMillis;
-    public volatile long agreementShownAtMillis;
     public volatile int riskScore;
     public volatile boolean deferredFingerprint;
+    final FingerprintSession observation = new FingerprintSession();
+    final GcdFingerprint rotation = new GcdFingerprint();
+    double[] pendingRotation;
+    long retryObservationAt;
+    java.util.List<dev.bastionauth.db.Database.Handover> handovers = java.util.List.of();
+    final java.util.Set<String> familyHints = new java.util.HashSet<>();
+    volatile boolean quarantined;
+    boolean channelsSettled;
+    boolean kicked;
+    DeviceFingerprint.ChannelSnapshot lastChannels;
+    Integer protocol;
+
+    /** Does not hold the entity or socket. One writer, the fingerprint FIFO. */
+    static final class FingerprintSession {
+        final String id = UUID.randomUUID().toString();
+        boolean ipRecorded;
+        volatile dev.bastionauth.db.Database.Rotation cleanRotation;
+    }
 
     /**
      * Server tick at which the inventory mask should be re-sent, or 0 when it

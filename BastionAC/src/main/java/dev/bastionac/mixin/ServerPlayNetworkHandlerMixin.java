@@ -1,5 +1,7 @@
 package dev.bastionac.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.bastionac.BastionAC;
 import dev.bastionac.checks.CombatChecks;
 import dev.bastionac.checks.MovementChecks;
@@ -7,6 +9,7 @@ import dev.bastionac.checks.WorldChecks;
 import dev.bastionac.core.Action;
 import dev.bastionac.core.Lang;
 import dev.bastionac.core.PlayerData;
+import dev.bastionac.replay.ReplayManager;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityPosition;
 import net.minecraft.network.packet.c2s.play.HandSwingC2SPacket;
@@ -50,8 +53,35 @@ public abstract class ServerPlayNetworkHandlerMixin {
 
     @Unique
     private boolean bastionac$ready() {
-        return player != null && BastionAC.enabled()
-                && player.getEntityWorld().getServer().isOnThread();
+        var server = BastionAC.server();
+        return server != null && server.isOnThread() && player != null;
+    }
+
+    @Unique
+    private boolean bastionac$replay() {
+        return bastionac$ready() && ReplayManager.watching(player);
+    }
+
+    // Fabric's disconnect event can run on Netty. Vanilla cleans up on the server
+    // thread before PlayerManager.remove saves the player, also on reconfiguration.
+    @Inject(method = "cleanUp", at = @At("HEAD"))
+    private void bastionac$leaveReplay(CallbackInfo ci) {
+        if (player != null) ReplayManager.stop(player);
+    }
+
+    @Inject(method = "onUpdatePlayerAbilities", at = @At("HEAD"), cancellable = true)
+    private void bastionac$replayFlight(CallbackInfo ci) {
+        if (!bastionac$replay()) return;
+        ci.cancel();
+        // The client already toggled flight locally when it sent this packet.
+        player.networkHandler.sendPacket(new net.minecraft.network.packet.s2c.play.PlayerAbilitiesS2CPacket(player.getAbilities()));
+    }
+
+    // The HUD is private. Item edits must never reach the real inventory.
+    @Inject(method = {"onPickItemFromBlock", "onPickItemFromEntity",
+            "onSpectatorTeleport", "onButtonClick", "onCraftRequest"}, at = @At("HEAD"), cancellable = true)
+    private void bastionac$replayControls(CallbackInfo ci) {
+        if (bastionac$replay()) ci.cancel();
     }
 
     /**
@@ -62,7 +92,8 @@ public abstract class ServerPlayNetworkHandlerMixin {
      */
     @Unique
     private PlayerData bastionac$netty(Object packet) {
-        if (player == null || !BastionAC.enabled() || player.getEntityWorld().getServer().isOnThread()) return null;
+        var server = BastionAC.server();
+        if (server == null || server.isOnThread() || player == null) return null;
         PlayerData d = BastionAC.data(player);
         if (d != null) d.arrivals.stamp(packet, System.currentTimeMillis(), d.clientTicks());
         return d;
@@ -77,8 +108,7 @@ public abstract class ServerPlayNetworkHandlerMixin {
      */
     @Unique
     private boolean bastionac$deadAction(CallbackInfo ci) {
-        if (player == null || player.isAlive()) return false;
-        if (!player.getEntityWorld().getServer().isOnThread()) return false;
+        if (!bastionac$ready() || player.isAlive()) return false;
         if (BastionAC.config() == null || !BastionAC.config().general.ignoreDeadPlayerActions) return false;
         ci.cancel();
         return true;
@@ -102,6 +132,7 @@ public abstract class ServerPlayNetworkHandlerMixin {
     // twice and could issue a verdict twice.
     @Inject(method = "onBookUpdate", at = @At("HEAD"), cancellable = true)
     private void bastionac$onBookUpdate(net.minecraft.network.packet.c2s.play.BookUpdateC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$replay()) { ci.cancel(); return; }
         if (!bastionac$ready()) return;
         dev.bastionac.checks.PacketGuard.onAnyPacket(player);
         if (dev.bastionac.checks.PacketGuard.onBookUpdate(player, packet)) {
@@ -111,6 +142,7 @@ public abstract class ServerPlayNetworkHandlerMixin {
 
     @Inject(method = "onCreativeInventoryAction", at = @At("HEAD"), cancellable = true)
     private void bastionac$onCreativeInventoryAction(net.minecraft.network.packet.c2s.play.CreativeInventoryActionC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$replay()) { ci.cancel(); return; }
         if (!bastionac$ready()) return;
         dev.bastionac.checks.PacketGuard.onAnyPacket(player);
         if (dev.bastionac.checks.PacketGuard.onCreativeSlot(player, packet)) {
@@ -241,13 +273,16 @@ public abstract class ServerPlayNetworkHandlerMixin {
     }
 
     /** Vanilla refused the move and is putting the player back (moved wrongly / into a block / too fast). */
-    @Inject(method = "onPlayerMove", at = @At(value = "INVOKE",
+    @WrapOperation(method = "onPlayerMove", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/network/ServerPlayNetworkHandler;requestTeleport(DDDFF)V"))
-    private void bastionac$onVanillaPutBack(PlayerMoveC2SPacket packet, CallbackInfo ci) {
-        if (!bastionac$ready()) return;
-        PlayerData d = BastionAC.data(player);
-        if (d == null || d.teleportPending) return;   // vanilla re-sending a pending teleport is not a refusal
-        dev.bastionac.core.CorrectionTracker.onVanillaCorrection(player, d, packet);
+    private void bastionac$onVanillaPutBack(ServerPlayNetworkHandler handler, double x, double y, double z,
+                                           float yaw, float pitch, Operation<Void> original, PlayerMoveC2SPacket packet) {
+        // The entity may already be at the rejected destination. The actual
+        // correction arguments still carry the last accepted position.
+        PlayerData d = bastionac$ready() ? BastionAC.data(player) : null;
+        if (d != null && !d.teleportPending)
+            dev.bastionac.core.CorrectionTracker.onVanillaCorrection(player, d, packet, x, y, z);
+        original.call(handler, x, y, z, yaw, pitch);
     }
 
     @Inject(method = "onPlayerInput", at = @At("HEAD"))
@@ -289,6 +324,11 @@ public abstract class ServerPlayNetworkHandlerMixin {
 
     @Inject(method = "onClickSlot", at = @At("HEAD"), cancellable = true)
     private void bastionac$onClickSlot(ClickSlotC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$replay()) {
+            ci.cancel();
+            ReplayManager.click(player, packet);
+            return;
+        }
         if (bastionac$netty(packet) != null) return;
         if (bastionac$deadAction(ci)) return;
         if (!bastionac$ready()) return;
@@ -312,6 +352,11 @@ public abstract class ServerPlayNetworkHandlerMixin {
 
     @Inject(method = "onPlayerInteractEntity", at = @At("HEAD"), cancellable = true)
     private void bastionac$onPlayerInteractEntity(PlayerInteractEntityC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$replay()) {
+            ci.cancel();
+            ReplayManager.interact(player, packet);
+            return;
+        }
         if (bastionac$netty(packet) != null) return;
         if (bastionac$deadAction(ci)) return;
         if (!bastionac$ready()) return;
@@ -360,12 +405,14 @@ public abstract class ServerPlayNetworkHandlerMixin {
         Entity target = packet.getEntity(player.getEntityWorld());
         if (target == null || target == player) return;
         // 3.0: the client must have been shown this entity before it can hit it.
-        // 08.11: the dragon's body parts are never sent as entities — the client makes them itself,
+        // prior incident: the dragon's body parts are never sent as entities — the client makes them itself,
         // with ids right after the dragon's. A hit on a part is a hit on the dragon the client was
         // shown; checking the part's own id kicked a player three times in one fight.
         Entity shown = target instanceof net.minecraft.entity.boss.dragon.EnderDragonPart part ? part.owner : target;
         if (!d.isFullyExempt(BastionAC.serverTick())
                 && !dev.bastionac.core.EntityKnowledge.knows(player.getUuid(), shown.getId())) {
+            dev.bastionac.telemetry.Telemetry.interactCtx(player, arrivedAt,
+                    dev.bastionac.telemetry.TelemetryFormat.CTX_ENTITY_PREDICT);
             boolean refuse = BastionAC.flag(player, d, dev.bastionac.core.CheckType.ENTITYPREDICT, String.format(
                     Lang.t("удар по %s (id %d), которую клиенту ещё не показывали — предсказание id (CrystalAura)"),
                     net.minecraft.registry.Registries.ENTITY_TYPE.getId(target.getType()).getPath(), target.getId()));
@@ -395,6 +442,11 @@ public abstract class ServerPlayNetworkHandlerMixin {
 
     @Inject(method = "onPlayerAction", at = @At("HEAD"), cancellable = true)
     private void bastionac$onPlayerAction(PlayerActionC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$replay()) {
+            ci.cancel();
+            ReplayManager.action(player, packet.getSequence());
+            return;
+        }
         if (bastionac$netty(packet) != null) return;
         if (bastionac$deadAction(ci)) return;
         if (!bastionac$ready()) return;
@@ -442,7 +494,7 @@ public abstract class ServerPlayNetworkHandlerMixin {
     @Inject(method = "onPlayerAction", at = @At("RETURN"))
     private void bastionac$afterPlayerAction(PlayerActionC2SPacket packet, CallbackInfo ci) {
         if (packet.getAction() != PlayerActionC2SPacket.Action.SWAP_ITEM_WITH_OFFHAND) return;
-        if (player == null || !player.getEntityWorld().getServer().isOnThread() || !bastionac$ready()) return;
+        if (!bastionac$ready()) return;
         PlayerData d = BastionAC.data(player);
         if (d == null) return;
         dev.bastionac.checks.ClientChecks.afterSlotClick(player, d);
@@ -456,8 +508,7 @@ public abstract class ServerPlayNetworkHandlerMixin {
      */
     @Inject(method = "onPlayerInteractBlock", at = @At("TAIL"))
     private void bastionac$afterInteractBlock(PlayerInteractBlockC2SPacket packet, CallbackInfo ci) {
-        if (player == null || !bastionac$ready()) return;
-        if (!player.getEntityWorld().getServer().isOnThread()) return;
+        if (!bastionac$ready()) return;
         PlayerData d = BastionAC.data(player);
         if (d == null) return;
         net.minecraft.item.ItemStack held = player.getStackInHand(packet.getHand());
@@ -484,6 +535,11 @@ public abstract class ServerPlayNetworkHandlerMixin {
 
     @Inject(method = "onPlayerInteractBlock", at = @At("HEAD"), cancellable = true)
     private void bastionac$onPlayerInteractBlock(PlayerInteractBlockC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$replay()) {
+            ci.cancel();
+            ReplayManager.use(player, packet.getHand(), packet.getSequence());
+            return;
+        }
         if (bastionac$netty(packet) != null) return;
         if (bastionac$deadAction(ci)) return;
         if (!bastionac$ready()) return;
@@ -502,25 +558,52 @@ public abstract class ServerPlayNetworkHandlerMixin {
         }
     }
 
+    /**
+     * Play-phase brand and raw plugin-channel registration capture.
+     * {@code ServerPlayNetworkHandler.onCustomPayload} overrides
+     * {@code ServerCommonNetworkHandler.onCustomPayload} without calling
+     * {@code super}; {@code order = 900} runs before Fabric Networking API's
+     * cancellable injector ({@code order = 1000}).
+     */
+    @Inject(method = "onCustomPayload", at = @At("HEAD"), order = 900)
+    private void bastionac$onPlayCustomPayload(net.minecraft.network.packet.c2s.common.CustomPayloadC2SPacket packet,
+                                               CallbackInfo ci) {
+        Object conn = ((CommonNetworkHandlerAccessor) this).bastionac$connection();
+        if (packet.payload() instanceof net.minecraft.network.packet.BrandCustomPayload brand) {
+            dev.bastionac.core.BrandLedger.note(conn, brand.brand());
+        } else {
+            dev.bastionac.core.ChannelLedger.notePayload(conn, packet.payload());
+        }
+    }
+
     // Staff freeze: no item use (an ender pearl or a chorus fruit is a way out),
     // and no commands except talking to staff.
     @Inject(method = "onPlayerInteractItem", at = @At("HEAD"), cancellable = true)
     private void bastionac$onPlayerInteractItem(net.minecraft.network.packet.c2s.play.PlayerInteractItemC2SPacket packet,
                                                 CallbackInfo ci) {
-        if (player != null && dev.bastionac.core.FreezeManager.blocksActions(player)) {
+        if (bastionac$netty(packet) != null) return;
+        if (!bastionac$ready()) return;
+        if (bastionac$replay()) {
+            // Vanilla skips Fabric's UseItemCallback for an empty or disabled real stack.
+            var stack = player.getStackInHand(packet.getHand());
+            if (stack.isEmpty() || !stack.isItemEnabled(player.getEntityWorld().getEnabledFeatures())) {
+                ci.cancel();
+                ReplayManager.use(player, packet.getHand(), packet.getSequence());
+            }
+            return;
+        }
+        if (dev.bastionac.core.FreezeManager.blocksActions(player)) {
             ci.cancel();
             return;
         }
-        if (bastionac$netty(packet) != null) return;
         if (bastionac$deadAction(ci)) return;
-        if (!bastionac$ready()) return;
         PlayerData d = BastionAC.data(player);
         if (d != null) {
             dev.bastionac.telemetry.Telemetry.useItem(player, packet, bastionac$arrival(d, packet));
             long tick = BastionAC.serverTick();
             // A vanilla client never right-clicks while it holds an item in use. A click while the
             // server still has the shield up means the client put it down long ago without the server
-            // hearing of it (08.11: NoSlow at VL 31 on a player walking with a shield in the off hand).
+            // hearing of it (prior incident: NoSlow at VL 31 on a player walking with a shield in the off hand).
             if (!MovementChecks.clearStaleEmptyUse(player, d)
                     && player.isUsingItem()
                     && MovementChecks.isDesyncProneUseItem(player.getActiveItem())) {
@@ -551,12 +634,17 @@ public abstract class ServerPlayNetworkHandlerMixin {
         if (player == null || !dev.bastionac.core.FreezeManager.blocksActions(player)) return;
         if (dev.bastionac.core.FreezeManager.commandAllowed(command)) return;
         ci.cancel();
-        player.getEntityWorld().getServer().execute(() -> player.sendMessage(net.minecraft.text.Text.literal(
-                Lang.t("§b❄ Вы заморожены: §7доступны только личные сообщения (/msg, /r)")), false));
+        var server = BastionAC.server();
+        if (server != null) server.execute(() -> {
+            if (player != null && player.networkHandler == (Object) this && player.networkHandler.isConnectionOpen())
+                player.sendMessage(net.minecraft.text.Text.literal(
+                        Lang.t("§b❄ Вы заморожены: §7доступны только личные сообщения (/msg, /r)")), false);
+        });
     }
 
-    @Inject(method = "onHandSwing", at = @At("HEAD"))
+    @Inject(method = "onHandSwing", at = @At("HEAD"), cancellable = true)
     private void bastionac$onHandSwing(HandSwingC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$replay()) { ci.cancel(); return; }
         if (bastionac$netty(packet) != null) return;
         if (!bastionac$ready()) return;
         PlayerData d = BastionAC.data(player);
@@ -569,8 +657,13 @@ public abstract class ServerPlayNetworkHandlerMixin {
     // A slot switch ends the armed mining session. Scrolling the hotbar mid-break
     // is perfectly legal on a vanilla client (nothing there aborts a break on an
     // item change), so this only drops our timer — it raises no violation.
-    @Inject(method = "onUpdateSelectedSlot", at = @At("HEAD"))
+    @Inject(method = "onUpdateSelectedSlot", at = @At("HEAD"), cancellable = true)
     private void bastionac$onUpdateSelectedSlot(UpdateSelectedSlotC2SPacket packet, CallbackInfo ci) {
+        if (bastionac$replay()) {
+            ci.cancel();
+            ReplayManager.selected(player, packet.getSelectedSlot());
+            return;
+        }
         if (bastionac$netty(packet) != null) return;
         if (!bastionac$ready()) return;
         PlayerData d = BastionAC.data(player);

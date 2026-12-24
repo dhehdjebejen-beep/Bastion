@@ -199,7 +199,7 @@ public final class XrayTracker {
         // the bed-bombing meta is excluded by classification alone.
         d.xrayValuable++;
         // Coal and copper come in big veins, often open to the air on a hillside: clearing one
-        // after a stretch of tunnelling is no jump in luck. 02.11 a 59-block coal vein at y 61-66
+        // after a stretch of tunnelling is no jump in luck. prior incident a 59-block coal vein at y 61-66
         // ("скрытых 0") raised four purity-drop warnings. The high ratio leaves them out too: the
         // custom terrain grows mountains with coal on the surface, and 66 open ores to 100 stone
         // raised a high-ratio warning the same evening. They still count everywhere else.
@@ -243,7 +243,7 @@ public final class XrayTracker {
 
     /**
      * X-ray shows what is behind stone. A miner who has not taken one ore with all faces covered is
-     * working what can be seen: 03.11 six "jumps" at 138-272 ores with «скрытых 0», a cave with its
+     * working what can be seen: prior incident six "jumps" at 138-272 ores with «скрытых 0», a cave with its
      * walls full of ore. No verdict on the ratio alone. Pure.
      */
     public static boolean foundBuried(int hiddenOres) {

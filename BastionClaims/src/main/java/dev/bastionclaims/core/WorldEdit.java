@@ -69,7 +69,7 @@ public final class WorldEdit {
         try {
             return be.createNbtWithIdentifyingData(world.getRegistryManager());
         } catch (Exception e) {
-            BastionClaims.LOGGER.warn("WorldEdit: could not read block entity at {}: {}", pos, e.toString());
+            BastionClaims.LOGGER.warn("Не удалось прочитать данные блока в точке {}. Причина — {}", pos, e.toString());
             return null;
         }
     }
@@ -86,7 +86,7 @@ public final class WorldEdit {
             BlockState st = world.getBlockState(pos);
             world.updateListeners(pos, st, st, Block.NOTIFY_LISTENERS);
         } catch (Exception e) {
-            BastionClaims.LOGGER.warn("WorldEdit: could not restore block entity at {}: {}", pos, e.toString());
+            BastionClaims.LOGGER.warn("Не удалось восстановить данные блока в точке {}. Причина — {}", pos, e.toString());
         }
     }
 
@@ -316,7 +316,7 @@ public final class WorldEdit {
             try {
                 finished = job.step(budget);
             } catch (Exception ex) {
-                BastionClaims.LOGGER.error("WorldEdit job '{}' failed", job.label, ex);
+                BastionClaims.LOGGER.error("Ошибка операции редактора «{}»", job.label, ex);
                 queue.clear();
                 it.remove();
                 if (p != null) p.sendMessage(Fmt.text(Lang.t("&cОперация прервана из-за ошибки, смотри консоль.")), false);
@@ -368,14 +368,14 @@ public final class WorldEdit {
         if (p == null) return;
         String tail = job.undoTooBig
                 ? Lang.t(" &8(слишком много изменений — отменить нельзя)")
-                : Lang.t(" &8(/we undo — отменить)");
+                : Lang.t(" &8(/редактор отменить — отменить)");
         p.sendMessage(Fmt.text("&a" + job.label + Lang.t(": изменено &f") + job.changes.size() + Lang.t("&a блоков.") + tail), false);
         if (job.containersWithItems > 0) {
             p.sendMessage(Fmt.text(job.undoTooBig
                     ? Lang.t("&c⚠ Затёрто контейнеров с вещами: &f") + job.containersWithItems
                             + Lang.t("&c. Шаг слишком большой для истории — их содержимое не вернуть.")
                     : Lang.t("&e Затёрто контейнеров с вещами: &f") + job.containersWithItems
-                            + Lang.t("&e. Вещи не выпали — они в истории, &f/we undo&e вернёт их вместе с блоками.")), false);
+                            + Lang.t("&e. Вещи не выпали — они в истории, &f/редактор отменить&e вернёт их вместе с блоками.")), false);
         }
     }
 
@@ -417,20 +417,7 @@ public final class WorldEdit {
         int max = builder ? Math.min(cfg.builderMaxBlocks, cfg.maxBlocks) : cfg.maxBlocks;
         if (vol > max) return tooBig(vol, max);
         if (builder) {
-            if (!MaxCoreBridge.isBuilding(p)) {
-                return new Result(false, Lang.t("&cWorldEdit доступен только операторам и строителям в режиме стройки."));
-            }
-            String dim = world.getRegistryKey().getValue().toString();
-            if (cfg.buildersOnlyInsideOwnClaim && !insideOwnClaim(p, dim, minX, minY, minZ, maxX, maxY, maxZ)) {
-                return new Result(false, Lang.t("&cВ режиме стройки WorldEdit работает только внутри твоего привата — "
-                        + "вся область, от угла до угла."));
-            }
-            CellOp inner = op;
-            op = (x, y, z, cur) -> {
-                BlockState next = inner.apply(x, y, z, cur);
-                if (next == null) return null;
-                return MaxCoreBridge.mayUseBlock(p, next) ? next : null;
-            };
+            return new Result(false, Lang.t("&cРедактор мира доступен только операторам."));
         }
         BoxJob job = new BoxJob(p.getUuid(), world, label, minX, minY, minZ, maxX, maxY, maxZ, op, data);
         job.produces = carry;

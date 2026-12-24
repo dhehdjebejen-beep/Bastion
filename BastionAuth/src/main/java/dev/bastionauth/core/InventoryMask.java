@@ -33,35 +33,15 @@ import java.util.List;
  * handler still believes it sent the real ones. So no later tick quietly
  * reveals them.
  *
- * <h2>The agreement volumes live only here</h2>
- * Until the agreement is accepted the view carries the volumes in the first
- * hotbar slots — and they exist nowhere else. They used to be real items put in
- * the first free slots of the real inventory, which for anyone carrying things
- * meant somewhere in the backpack: the mask then showed three books scattered
- * among empty slots, a frozen player cannot move items or select a backpack
- * slot, and a book that cannot be held cannot be read. Drawing them into the
- * view instead puts volume I in slot 1 for everybody, touches nothing the
- * player owns, and never drops a book at the feet of someone with a full bag.
- *
- * <p>Reading works without a real item because of how the client opens a
- * written book: the server only says "open the book in this hand", and the
- * client opens the stack <em>it</em> has there — which is the one from this
- * view. {@link PacketFirewall} sends exactly that on a right-click.
  */
 public final class InventoryMask {
 
-    /**
-     * Blanks the view for one frozen connection, with the agreement volumes in
-     * the first hotbar slots while the agreement is still owed.
-     */
+    /** Blanks the view for one frozen connection. */
     public static void apply(ServerPlayerEntity player) {
         if (player == null || player.networkHandler == null) return;
         try {
             var handler = player.playerScreenHandler;
-            AuthManager manager = BastionAuth.manager();
-            List<ItemStack> books = manager != null && manager.showsAgreementBooks(player.getUuid())
-                    ? AgreementManager.bookSet() : List.of();
-            List<ItemStack> masked = layout(handler.slots.size(), ItemStack.EMPTY, books);
+            List<ItemStack> masked = layout(handler.slots.size(), ItemStack.EMPTY, List.of());
             for (int i = 0; i < masked.size(); i++) {
                 if (!masked.get(i).isEmpty()) masked.set(i, masked.get(i).copy());
             }

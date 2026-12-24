@@ -33,8 +33,6 @@ public final class AuthCommands {
         dispatcher.register(buildLogin("l"));
         dispatcher.register(buildChangePassword("changepassword"));
         dispatcher.register(buildChangePassword("changepw"));
-        dispatcher.register(agreementTree("agreement"));
-        dispatcher.register(agreementTree("соглашение"));
         dispatcher.register(literal("logout").executes(ctx -> {
             AuthManager m = BastionAuth.manager();
             if (m == null) return 0;
@@ -120,87 +118,6 @@ public final class AuthCommands {
                 }));
     }
 
-    /** The accept action, shared by every spelling of it. */
-    private static int accept(com.mojang.brigadier.context.CommandContext<ServerCommandSource> ctx)
-            throws com.mojang.brigadier.exceptions.CommandSyntaxException {
-        AuthManager m = BastionAuth.manager();
-        if (m == null) return 0;
-        var p = ctx.getSource().getPlayerOrThrow();
-        if (!m.acceptAgreement(p)) {
-            dev.bastionauth.core.ChatGate.say(p, m.text("agreement.already"), false);
-            return 0;
-        }
-        dev.bastionauth.core.ChatGate.say(p, m.text("agreement.accepted"), false);
-        m.sendNextStepAfterAgreement(p);
-        return 1;
-    }
-
-    /** {@code /agreement} — take the books, read a page, accept. */
-    private static LiteralArgumentBuilder<ServerCommandSource> agreementTree(String name) {
-        LiteralArgumentBuilder<ServerCommandSource> tree = literal(name);
-        // Players type what they see; the prompt is Russian, so the Russian
-        // spellings must work too, not only the English literal.
-        for (String word : new String[]{"принять", "да", "yes", "ok", "согласен", "согласна"}) {
-            tree.then(literal(word).executes(AuthCommands::accept));
-        }
-        return tree
-                .executes(ctx -> {
-                    AuthManager m = BastionAuth.manager();
-                    if (m == null) return 0;
-                    var p = ctx.getSource().getPlayerOrThrow();
-                    if (m.hasAcceptedAgreement(p)) {
-                        dev.bastionauth.core.ChatGate.say(p, m.text("agreement.already"), false);
-                        dev.bastionauth.core.AgreementManager.giveBooks(p);
-                        return 1;
-                    }
-                    m.promptAgreement(p);
-                    return 1;
-                })
-                .then(literal("accept").executes(AuthCommands::accept))
-                .then(literal("books").executes(ctx -> {
-                    var p = ctx.getSource().getPlayerOrThrow();
-                    AuthManager m = BastionAuth.manager();
-                    // Before the agreement is accepted the volumes are drawn into
-                    // the view, never given: see InventoryMask.
-                    if (m != null && m.showsAgreementBooks(p.getUuid())) {
-                        m.promptAgreement(p);
-                        return 1;
-                    }
-                    int given = dev.bastionauth.core.AgreementManager.giveBooks(p);
-                    if (m != null) dev.bastionauth.core.ChatGate.say(p, m.text("agreement.books", given), false);
-                    return 1;
-                }))
-                .then(literal("read")
-                        .executes(ctx -> readPage(ctx.getSource(), 0, 0))
-                        .then(argument(Lang.arg("том"), com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 9))
-                                .executes(ctx -> readPage(ctx.getSource(),
-                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, Lang.arg("том")) - 1, 0))
-                                .then(argument(Lang.arg("страница"), com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 200))
-                                        .executes(ctx -> readPage(ctx.getSource(),
-                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, Lang.arg("том")) - 1,
-                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, Lang.arg("страница")) - 1)))));
-    }
-
-    /** Chat fallback for a single page, for clients that cannot be handed a book. */
-    private static int readPage(ServerCommandSource source, int volume, int page) {
-        var vols = dev.bastionauth.core.AgreementManager.volumes();
-        if (volume < 0 || volume >= vols.size()) {
-            source.sendFeedback(() -> net.minecraft.text.Text.literal(Lang.t("§cНет такого тома.")), false);
-            return 0;
-        }
-        var v = vols.get(volume);
-        var text = dev.bastionauth.core.AgreementManager.page(volume, page);
-        if (text.isEmpty()) {
-            source.sendFeedback(() -> net.minecraft.text.Text.literal(Lang.t("§cНет такой страницы.")), false);
-            return 0;
-        }
-        int shown = page + 1;
-        source.sendFeedback(() -> net.minecraft.text.Text.literal(
-                "§6" + v.title() + Lang.t(" §8— страница ") + shown + "/" + v.pages().size()), false);
-        source.sendFeedback(() -> net.minecraft.text.Text.literal("§f" + text.get()), false);
-        return 1;
-    }
-
     private static int strict(ServerCommandSource source, Boolean on)
             throws com.mojang.brigadier.exceptions.CommandSyntaxException {
         AuthManager m = BastionAuth.manager();
@@ -272,15 +189,6 @@ public final class AuthCommands {
                     AuthManager m = BastionAuth.manager();
                     if (m == null) return 0;
                     m.adminSessionsClear(ctx.getSource());
-                    return 1;
-                })))
-                .then(literal("agreement").requires(op).then(literal("stats").executes(ctx -> {
-                    var db = dev.bastionauth.core.AgreementManager.VERSION;
-                    ctx.getSource().sendFeedback(() -> net.minecraft.text.Text.literal(
-                            Lang.t("§7Действующая редакция: §f") + dev.bastionauth.core.AgreementManager.REVISION
-                                    + " §8(" + db + Lang.t(")§7, томов: §f")
-                                    + dev.bastionauth.core.AgreementManager.volumes().size()
-                                    + Lang.t("§7, страниц: §f") + dev.bastionauth.core.AgreementManager.totalPages()), false);
                     return 1;
                 })))
                 .then(literal("lang").requires(op).executes(ctx -> {

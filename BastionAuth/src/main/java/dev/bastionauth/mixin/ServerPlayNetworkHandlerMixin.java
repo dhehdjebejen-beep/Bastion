@@ -2,6 +2,10 @@ package dev.bastionauth.mixin;
 
 import dev.bastionauth.BastionAuth;
 import dev.bastionauth.core.AuthManager;
+import dev.bastionauth.core.DeviceFingerprint;
+import net.minecraft.network.packet.BrandCustomPayload;
+import net.minecraft.network.packet.CustomPayload;
+import net.minecraft.network.packet.c2s.common.CustomPayloadC2SPacket;
 import net.minecraft.network.packet.c2s.play.ClickSlotC2SPacket;
 import net.minecraft.network.packet.c2s.play.ClientCommandC2SPacket;
 import net.minecraft.network.packet.c2s.play.CloseHandledScreenC2SPacket;
@@ -21,7 +25,11 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyArg;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.mojang.brigadier.ParseResults;
+import net.minecraft.server.command.CommandManager;
+import net.minecraft.server.command.ServerCommandSource;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -56,6 +64,12 @@ public abstract class ServerPlayNetworkHandlerMixin {
         if (bastionauth$blocked()) ci.cancel();
     }
 
+    @Inject(method = "onPlayerMove", at = @At("TAIL"))
+    private void bastionauth$rotation(PlayerMoveC2SPacket packet, CallbackInfo ci) {
+        AuthManager manager = BastionAuth.manager();
+        if (manager != null && packet.changesLook()) manager.observeLook(player);
+    }
+
     @Inject(method = "onClientCommand", at = @At("HEAD"), cancellable = true)
     private void bastionauth$onClientCommand(ClientCommandC2SPacket packet, CallbackInfo ci) {
         // Sneak / sprint / leave-bed and, crucially, dismounting a mount the
@@ -81,9 +95,7 @@ public abstract class ServerPlayNetworkHandlerMixin {
 
     @Inject(method = "onPlayerInteractItem", at = @At("HEAD"), cancellable = true)
     private void bastionauth$onPlayerInteractItem(PlayerInteractItemC2SPacket packet, CallbackInfo ci) {
-        // The agreement books are the one thing a frozen player may use.
-        if (bastionauth$blocked()
-                && !dev.bastionauth.core.PacketFirewall.isAgreementBookUse(this.player, packet.getHand())) {
+        if (bastionauth$blocked()) {
             ci.cancel();
         }
     }
@@ -148,12 +160,12 @@ public abstract class ServerPlayNetworkHandlerMixin {
      * change, a code or the code word it now reads the command name and
      * asterisks. The parsed arguments — what actually runs — are untouched.
      */
-    @ModifyArg(method = {"executeCommand", "handleCommandExecution"},
+    @WrapOperation(method = {"executeCommand", "handleCommandExecution"},
             at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/command/CommandManager;execute(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V"),
-            index = 1)
-    private String bastionauth$maskSecrets(String command) {
-        return dev.bastionauth.core.CommandMask.mask(command);
+                    target = "Lnet/minecraft/server/command/CommandManager;execute(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V"))
+    private void bastionauth$maskSecrets(CommandManager manager, ParseResults<ServerCommandSource> parsed,
+                                          String command, Operation<Void> original) {
+        original.call(manager, parsed, dev.bastionauth.core.CommandMask.mask(command));
     }
 
     @Inject(method = "onRequestCommandCompletions", at = @At("HEAD"), cancellable = true)
@@ -161,5 +173,25 @@ public abstract class ServerPlayNetworkHandlerMixin {
         // Tab-completion before login would leak the whole command tree of every
         // mod to an unauthenticated connection — deny it while frozen.
         if (bastionauth$blocked()) ci.cancel();
+    }
+
+    /**
+     * Play-phase brand and raw {@code minecraft:register}/{@code minecraft:unregister}/{@code c:register}
+     * capture. {@code ServerPlayNetworkHandler.onCustomPayload} overrides without
+     * calling {@code super}, and Fabric Networking API cancels handled payloads at
+     * default order (1000); running at {@code order = 900} ensures we observe every
+     * play-phase channel declaration before cancellation.
+     */
+    @Inject(method = "onCustomPayload", at = @At("HEAD"), order = 900)
+    private void bastionauth$capturePlayCustomPayload(CustomPayloadC2SPacket packet, CallbackInfo ci) {
+        if (packet == null) return;
+        CustomPayload payload = packet.payload();
+        if (payload == null) return;
+        Object conn = ((ServerCommonNetworkHandlerAccessor) this).bastionauth$connection();
+        if (payload instanceof BrandCustomPayload brand) {
+            DeviceFingerprint.noteBrandPayload(conn, brand.brand());
+        } else {
+            DeviceFingerprint.noteChannelPayload(conn, payload);
+        }
     }
 }

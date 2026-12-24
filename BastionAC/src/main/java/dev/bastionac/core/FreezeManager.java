@@ -74,14 +74,20 @@ public final class FreezeManager {
     public static void load(Path dir) {
         file = dir.resolve("frozen.json");
         FROZEN.clear();
+        MODS_ON.clear();
+        BEFORE.clear();
         try {
             if (Files.exists(file)) {
                 Map<String, Entry> m = GSON.fromJson(Files.readString(file, StandardCharsets.UTF_8),
                         new TypeToken<LinkedHashMap<String, Entry>>() {}.getType());
-                if (m != null) m.forEach((k, v) -> FROZEN.put(UUID.fromString(k), v));
+                if (m != null) m.forEach((k, v) -> {
+                    if (k == null || v == null) return;
+                    try { FROZEN.put(UUID.fromString(k), v); }
+                    catch (IllegalArgumentException ignored) { BastionAC.LOGGER.warn("Пропущена неверная запись в frozen.json"); }
+                });
             }
         } catch (Exception e) {
-            BastionAC.LOGGER.error("frozen.json could not be read; no staff freezes restored", e);
+            BastionAC.LOGGER.error("Не удалось прочитать frozen.json и восстановить заморозки", e);
         }
     }
 
@@ -93,7 +99,7 @@ public final class FreezeManager {
         try {
             SafeFiles.write(f, GSON.toJson(m) + System.lineSeparator());
         } catch (Exception e) {
-            BastionAC.LOGGER.error("frozen.json could not be written", e);
+            BastionAC.LOGGER.error("Не удалось сохранить frozen.json", e);
         }
     }
 
@@ -105,7 +111,7 @@ public final class FreezeManager {
 
     /** Staff-frozen: no hits, block/item use or commands either. */
     public static boolean blocksActions(ServerPlayerEntity player) {
-        return FROZEN.containsKey(player.getUuid());
+        return player != null && FROZEN.containsKey(player.getUuid());
     }
 
     public static boolean isFrozen(ServerPlayerEntity player, PlayerData d, long tick) {
@@ -128,10 +134,10 @@ public final class FreezeManager {
         boolean fresh = FROZEN.put(target.getUuid(), e) == null;
         save();
         hold(target, BastionAC.data(target));
-        target.sendMessage(Text.literal(Lang.t("§b❄ Вы заморожены модератором. §7Причина: §f") + e.reason
+        if (target.networkHandler != null) target.sendMessage(Text.literal(Lang.t("§b❄ Вы заморожены модератором. §7Причина: §f") + e.reason
                 + Lang.t("\n§7Не выходите из игры — выход будет замечен. Писать можно в личные сообщения.")), false);
         title(target);
-        BastionAC.LOGGER.warn("[FREEZE] {} frozen by {}: {}", e.name, by, e.reason);
+        BastionAC.LOGGER.warn("[FREEZE] {} заморожен, модератор {}: {}", e.name, by, e.reason);
         return fresh;
     }
 
@@ -142,17 +148,19 @@ public final class FreezeManager {
         ServerPlayerEntity p = server.getPlayerManager().getPlayer(uuid);
         if (p != null) {
             release(p);
-            p.networkHandler.sendPacket(new TitleS2CPacket(Text.literal(Lang.t("§a✔ Заморозка снята"))));
-            p.networkHandler.sendPacket(new SubtitleS2CPacket(Text.literal(Lang.t("§7Можно двигаться"))));
-            p.sendMessage(Text.literal(Lang.t("§a[BAC] Заморозка снята. Спасибо за терпение.")), false);
+            if (p.networkHandler != null) {
+                p.networkHandler.sendPacket(new TitleS2CPacket(Text.literal(Lang.t("§a✔ Заморозка снята"))));
+                p.networkHandler.sendPacket(new SubtitleS2CPacket(Text.literal(Lang.t("§7Можно двигаться"))));
+                p.sendMessage(Text.literal(Lang.t("§a[BAC] Заморозка снята. Спасибо за терпение.")), false);
+            }
         }
-        BastionAC.LOGGER.warn("[FREEZE] {} unfrozen by {}", e.name, by);
+        BastionAC.LOGGER.warn("[FREEZE] С {} снята заморозка, модератор {}", e.name, by);
         return true;
     }
 
     /** The few ticks after a movement setback (server thread). */
     public static void afterSetback(ServerPlayerEntity player, PlayerData d, long tick, int ticks) {
-        if (ticks <= 0) return;
+        if (ticks <= 0 || player == null || d == null || player.networkHandler == null) return;
         // Counted from when the client can actually have received the
         // teleport, so a high ping does not eat the whole window.
         long until = tick + ticks + player.networkHandler.getLatency() / 50;
@@ -162,6 +170,15 @@ public final class FreezeManager {
         d.freezeY = d.anchorY;
         d.freezeZ = d.anchorZ;
         mods(player, true);
+    }
+
+    /** The replacement entity has new attributes and must be pinned in its own world. */
+    public static void onRespawn(ServerPlayerEntity player, PlayerData d) {
+        clearSetbackFreeze(player, d);
+        if (isStaffFrozen(player.getUuid())) {
+            MODS_ON.remove(player.getUuid());
+            hold(player, d);
+        }
     }
 
     /** Clears setback freeze state (never touches staff freeze). */
@@ -186,7 +203,7 @@ public final class FreezeManager {
         BEFORE.putIfAbsent(player.getUuid(), new boolean[]{player.getAbilities().allowFlying, player.hasNoGravity()});
         player.getAbilities().flying = false;
         player.getAbilities().allowFlying = false;
-        player.sendAbilitiesUpdate();
+        if (player.networkHandler != null) player.sendAbilitiesUpdate();
         player.setNoGravity(true);
         if (d != null) {
             d.freezeX = player.getX();
@@ -207,12 +224,13 @@ public final class FreezeManager {
             // survival, whatever /fly had granted before comes back.
             player.interactionManager.getGameMode().setAbilities(player.getAbilities());
             if (was[0]) player.getAbilities().allowFlying = true;
-            player.sendAbilitiesUpdate();
+            if (player.networkHandler != null) player.sendAbilitiesUpdate();
         }
     }
 
     /** Every tick for a staff-frozen player: undo anything that moved them. */
     private static void enforce(ServerPlayerEntity p) {
+        if (p.networkHandler == null) return;
         PlayerData d = BastionAC.data(p);
         if (p.hasVehicle()) p.stopRiding();
         if (p.isGliding()) p.stopGliding();
@@ -254,6 +272,7 @@ public final class FreezeManager {
     }
 
     private static void title(ServerPlayerEntity p) {
+        if (p.networkHandler == null) return;
         p.networkHandler.sendPacket(new TitleFadeS2CPacket(0, 50, 10));
         p.networkHandler.sendPacket(new TitleS2CPacket(Text.literal(Lang.t("§b❄ Вы заморожены"))));
         p.networkHandler.sendPacket(new SubtitleS2CPacket(Text.literal(Lang.t("§7Ожидайте модератора, не выходите из игры"))));
@@ -285,7 +304,7 @@ public final class FreezeManager {
         if (e == null) return;
         MODS_ON.remove(player.getUuid());
         hold(player, BastionAC.data(player));
-        player.sendMessage(Text.literal(Lang.t("§b❄ Вы всё ещё заморожены. §7Причина: §f") + e.reason), false);
+        if (player.networkHandler != null) player.sendMessage(Text.literal(Lang.t("§b❄ Вы всё ещё заморожены. §7Причина: §f") + e.reason), false);
         title(player);
         Alerts.sendNetSignal(e.name, player.getUuid(), e.by, Lang.t("зашёл замороженным"), e.reason);
     }
@@ -295,10 +314,13 @@ public final class FreezeManager {
         MODS_ON.remove(player.getUuid());
         // Leave the saved player file as it would be unfrozen; the next join re-freezes.
         boolean[] was = BEFORE.remove(player.getUuid());
-        if (was != null) player.setNoGravity(was[1]);
+        if (was != null) {
+            player.setNoGravity(was[1]);
+            player.getAbilities().allowFlying = was[0];
+        }
         Entry e = FROZEN.get(player.getUuid());
         if (e == null) return;
-        BastionAC.LOGGER.warn("[FREEZE] {} left while frozen (by {}, {})", e.name, e.by, e.reason);
+        BastionAC.LOGGER.warn("[FREEZE] {} вышел во время заморозки (модератор {}, {})", e.name, e.by, e.reason);
         Alerts.sendNetSignal(e.name, player.getUuid(), e.by, Lang.t("§cвышел во время заморозки"), e.reason);
     }
 

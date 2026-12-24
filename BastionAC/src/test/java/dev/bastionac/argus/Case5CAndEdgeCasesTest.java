@@ -501,6 +501,7 @@ class Case5CAndEdgeCasesTest {
         Analysis.Output out = runAnalysis(session, uuid, "ArenaPlayer", c);
 
         assertEquals(0.25, out.result.signalEvidence(), 1e-6, "single-check speed flags stay at 0.25");
+        assertFalse(out.result.evidenceByKey().containsKey("move.ground_gain"));
         assertEquals(CaseFile.Verdict.CLEAN, Argus.verdictOf(out.result, new ACConfig.ArgusCfg()),
                 "world=3 custom abilities stay clean, score=" + out.result.score());
         assertTrue(out.result.score() < 0.20);

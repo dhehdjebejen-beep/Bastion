@@ -3,7 +3,7 @@
   "id": "bastionclaims",
   "version": "${version}",
   "name": "BastionClaims",
-  "description": "Self-hosted land-claim protection for Fabric servers: wooden-axe cuboid selection, per-tier claim limits scaled by play-time, protection against players, explosions, fire, fluids, pistons, hoppers, dispensers, projectiles, falling blocks and griefing mobs, members with per-claim roles and per-claim flags. Editable JSON config with hot-reload.",
+  "description": "Защита участков на сервере. Выделяйте границы деревянным топором, управляйте правами участников и настраивайте защиту от взрывов, огня, жидкостей, механизмов и мобов.",
   "authors": [
     "dhehdjebejen-beep"
   ],

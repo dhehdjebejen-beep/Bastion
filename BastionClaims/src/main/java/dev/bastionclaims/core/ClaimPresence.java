@@ -111,7 +111,8 @@ public final class ClaimPresence {
             String key = now.isOwner(p.getUuid()) ? "presence.enterOwn"
                     : now.isMember(p.getUuid()) ? "presence.enterMember"
                     : "presence.enterOther";
-            p.sendMessage(Fmt.text(cfg().message(key, now.name, now.owner)), true);
+            String line = cfg().message(key, now.name, now.owner);
+            p.sendMessage(Fmt.text(line), true);
         } else {
             Claim left = ClaimManager.byId(beforeId);
             p.sendMessage(Fmt.text(cfg().message("presence.leave",

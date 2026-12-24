@@ -11,6 +11,7 @@ import dev.bastionac.core.Lang;
 import dev.bastionac.core.PlayerData;
 import dev.bastionac.core.ShadowTelemetry;
 import dev.bastionac.core.TextFmt;
+import dev.bastionac.replay.ReplayManager;
 import dev.bastionac.util.SafeFiles;
 import net.fabricmc.api.DedicatedServerModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
@@ -122,7 +123,7 @@ public final class BastionAC implements DedicatedServerModInitializer {
     }
 
     /**
-     * A mod is about to move this player itself and says so — MaxCore's duel
+     * A mod is about to move this player itself and says so — another mod's teleport
      * arena, on the way in and on the way out. For {@code ticks} a single-packet
      * jump is re-anchored on the server's position instead of being flagged.
      *
@@ -234,18 +235,38 @@ public final class BastionAC implements DedicatedServerModInitializer {
     }
 
     /**
-     * A pong arrived (network thread). Handled on the server thread, queued
-     * behind the movement packets that came in before it, so the transaction
-     * starts exactly between the last pre-knockback move and the first one after.
+     * Outgoing {@link net.minecraft.network.packet.s2c.play.PlayerRespawnS2CPacket}
+     * hook: catches live respawn packets sent directly by external mods (such as
+     * skin refreshers) outside {@code PlayerManager.respawnPlayer} /
+     * {@code ServerPlayerEvents.AFTER_RESPAWN}, without duplicating side effects
+     * on normal death respawns or cross-dimension teleports.
      */
-    public static void onPong(ServerPlayerEntity player, int id) {
-        // Ids are random now; KnockbackVerifier.onPong matches the one it sent.
-        var server = player.getEntityWorld().getServer();
-        if (server == null) return;
-        server.execute(() -> {
-            PlayerData d = DATA.get(player.getUuid());
-            if (d != null) dev.bastionac.core.KnockbackVerifier.onPong(player, d, id);
-        });
+    public static void onOutgoingRespawn(ServerPlayerEntity player,
+                                         net.minecraft.network.packet.s2c.play.PlayerRespawnS2CPacket packet) {
+        if (player == null || packet == null) return;
+        // Normal death / End exit respawn already removed oldPlayer and fires AFTER_RESPAWN
+        // synchronously with newPlayer's real spawn coordinates and world.
+        if (player.isRemoved()) return;
+        // Vanilla cross-dimension teleportTo sets inTeleportationState and fires
+        // AFTER_PLAYER_CHANGE_WORLD (LIFE_WORLD) synchronously.
+        boolean sameDimension = packet.commonPlayerSpawnInfo() != null
+                && player.getEntityWorld().getRegistryKey().equals(packet.commonPlayerSpawnInfo().dimension());
+        if (player.isInTeleportationState() && !sameDimension) return;
+        PlayerData d = DATA.get(player.getUuid());
+        if (d == null) return;
+        d.lastWorld = player.getEntityWorld();
+        var srv = player.getEntityWorld().getServer();
+        if (srv != null && srv.isOnThread()) {
+            dev.bastionac.core.FreezeManager.clearSetbackFreeze(player, d);
+        }
+        boolean awaitsConfirm = player.networkHandler != null
+                && ((dev.bastionac.mixin.PlayNetworkHandlerAccessor) player.networkHandler)
+                        .bastionac$requestedTeleportPos() != null;
+        boolean first = d.applyRespawnReset(tick, config.general.joinGraceTicks, awaitsConfirm,
+                player.getX(), player.getY(), player.getZ());
+        if (first) {
+            dev.bastionac.telemetry.Telemetry.life(player, dev.bastionac.telemetry.TelemetryFormat.LIFE_RESPAWN);
+        }
     }
 
     /**
@@ -294,7 +315,13 @@ public final class BastionAC implements DedicatedServerModInitializer {
         if (cfg.general.logViolationsToConsole) {
             LOGGER.info("[VL] {} {} -> {} ({})", d.name, type.key, String.format("%.1f", vl), details);
         }
-        java.util.Map<String, String> evidence = ShadowTelemetry.evidence(player, d);
+        MinecraftServer srv = server;
+        boolean willAlert = srv != null && vl >= alertVl
+                && d.vl.tryAlert(type, System.currentTimeMillis(), cfg.general.alertCooldownSeconds * 1000L);
+        long flagNow = System.currentTimeMillis();
+        boolean collectEvidence = willAlert || flagNow - d.lastFlagEvidenceMs >= 1000L;
+        java.util.Map<String, String> evidence = collectEvidence ? ShadowTelemetry.evidence(player, d) : null;
+        if (collectEvidence) d.lastFlagEvidenceMs = flagNow;
         dev.bastionac.core.AcJournal.write("flag", d.name, player.getUuidAsString(), type.key, vl, details, evidence);
         dev.bastionac.telemetry.Telemetry.flag(player, type.key, vl, details);
         // EDR chain feed: a borderline flag below the alert threshold is a
@@ -317,11 +344,10 @@ public final class BastionAC implements DedicatedServerModInitializer {
             dev.bastionac.core.AcJournal.write("dump", d.name, player.getUuidAsString(), type.key, vl,
                     dump == null ? Lang.t("контекст пуст — дамп не записан") : dump.getFileName().toString(), null);
         }
-        MinecraftServer srv = server;
-        if (srv != null && vl >= alertVl
-                && d.vl.tryAlert(type, System.currentTimeMillis(), cfg.general.alertCooldownSeconds * 1000L)) {
+        if (willAlert) {
             Alerts.send(srv, player, type, vl, details);
-            HistoryManager.recordAlert(player, type, vl, details, evidence);
+            HistoryManager.recordAlert(player, type, vl, details + dev.bastionac.core.ClientVersion.observation(
+                    dev.bastionac.core.ClientVersion.legacy(d.clientProtocol)), evidence);
             // An alert opens (or feeds) an Argus case: the analyzer reads the whole session around it.
             dev.bastionac.argus.Argus.signal(player, dev.bastionac.argus.Signal.Kind.ALERT,
                     type.key + " VL " + String.format(java.util.Locale.ROOT, "%.1f", vl) + ": " + details);
@@ -493,14 +519,21 @@ public final class BastionAC implements DedicatedServerModInitializer {
                     config.punishment.autoTempbanEnabled ? "on" : "off");
         });
 
+        ReplayManager.register();
         ServerLifecycleEvents.SERVER_STOPPING.register(srv -> {
+            ReplayManager.shutdown();
+            dev.bastionac.checks.PacketGuard.shutdown();
             dev.bastionac.argus.Argus.shutdown();
             dev.bastionac.telemetry.Telemetry.shutdown();
             server = null;
+            dev.bastionac.core.EspShield.shutdown();
+            dev.bastionac.core.EntityKnowledge.shutdown();
+            dev.bastionac.core.ChannelLedger.shutdown();
             BanManager.shutdown();
             HistoryManager.saveNow(); // blocking on purpose — the process is going away
             dev.bastionac.core.AcJournal.flush();
             SafeFiles.flush();        // drain anything the I/O thread still holds
+            HitboxHistory.clear();
             DATA.clear();
         });
 
@@ -551,8 +584,7 @@ public final class BastionAC implements DedicatedServerModInitializer {
             d.authFrozen = isAuthFrozen(player);
             if (d.authFrozen) d.timer.requestReset();
             d.lastWorld = player.getEntityWorld();
-            d.clientProtocol = dev.bastionac.core.ClientVersion.protocolOf(player.getUuid());
-            d.clientVersionLabel = dev.bastionac.core.ClientVersion.versionLabel(d.clientProtocol);
+            d.resolveProtocol(dev.bastionac.core.ClientVersion.protocolOf(player.getUuid()));
             d.resetMovement(player.getX(), player.getY(), player.getZ());
             DATA.put(player.getUuid(), d);
             LOGGER.info("[BAC] Подключился {} ({}) — версия клиента: {}",
@@ -573,21 +605,27 @@ public final class BastionAC implements DedicatedServerModInitializer {
             });
         }));
 
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, srv) -> dev.bastionac.core.Guard.run("disconnect", () -> {
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, srv) -> srv.execute(() -> dev.bastionac.core.Guard.run("disconnect", () -> {
+            dev.bastionac.core.ChannelLedger.forget(((dev.bastionac.mixin.CommonNetworkHandlerAccessor) handler).bastionac$connection());
             ServerPlayerEntity player = handler.player;
+            if (player == null) return;
+            // A delayed disconnect must not clear a replacement connection's UUID-scoped state.
+            var current = srv.getPlayerManager().getPlayer(player.getUuid());
+            if (current != null && current.networkHandler != handler) return;
+            dev.bastionac.checks.PacketGuard.forget(player.getUuid());
             PlayerData leaving = DATA.get(player.getUuid());
             String sessionFile = dev.bastionac.telemetry.Telemetry.currentFile(player.getUuid());
             dev.bastionac.telemetry.Telemetry.detach(player.getUuid());
             dev.bastionac.core.EspShield.forget(player);
             dev.bastionac.core.OreShield.forget(player);
-            dev.bastionac.argus.Argus.onDisconnect(player.getUuid(), player.getGameProfile().name(), sessionFile);
+            dev.bastionac.core.Guard.run("argus disconnect", () -> dev.bastionac.argus.Argus.onDisconnect(
+                    player.getUuid(), player.getGameProfile().name(), sessionFile));
             dev.bastionac.core.EntityKnowledge.forget(player.getUuid());
-            dev.bastionac.core.FreezeManager.onDisconnect(player);
+            dev.bastionac.core.Guard.run("freeze disconnect", () -> dev.bastionac.core.FreezeManager.onDisconnect(player));
             DATA.remove(player.getUuid());
             Alerts.forget(player.getUuid());
             HitboxHistory.remove(player.getId());
             dev.bastionac.core.PlayerContextBuffer.forget(player.getUuid());
-            dev.bastionac.checks.PacketGuard.forget(player.getUuid());
             dev.bastionac.core.ReconTracker.forget(player.getUuid());
             dev.bastionac.core.EvasionTracker.forget(player.getUuid());
             dev.bastionac.core.AttackRate.forget(player.getUuid());
@@ -603,20 +641,20 @@ public final class BastionAC implements DedicatedServerModInitializer {
             // The chain itself deliberately survives the rejoin — see
             // AttackChainDetector's javadoc. It is pruned by time, not by
             // disconnect, so a relog cannot reset the score.
-        }));
+        })));
 
         ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> dev.bastionac.core.Guard.run("respawn", () -> {
             PlayerData d = DATA.get(newPlayer.getUuid());
             if (d == null) return;
-            d.respawnGraceUntil = tick + config.general.joinGraceTicks;
             d.lastWorld = newPlayer.getEntityWorld();
-            d.teleportPending = false;
-            dev.bastionac.core.FreezeManager.clearSetbackFreeze(newPlayer, d);
-            if (d.tickEndKind == 2) d.timer.requestReset();
-            dev.bastionac.telemetry.Telemetry.life(newPlayer, dev.bastionac.telemetry.TelemetryFormat.LIFE_RESPAWN);
-            d.clearMining(); // a break armed before dying can never be closed
-            d.resetMovement(newPlayer.getX(), newPlayer.getY(), newPlayer.getZ());
-            d.resetMovePackets();
+            dev.bastionac.core.FreezeManager.onRespawn(newPlayer, d);
+            boolean awaitsConfirm = newPlayer.networkHandler != null && ((dev.bastionac.mixin.PlayNetworkHandlerAccessor)
+                    newPlayer.networkHandler).bastionac$requestedTeleportPos() != null;
+            boolean first = d.applyRespawnReset(tick, config.general.joinGraceTicks, awaitsConfirm,
+                    newPlayer.getX(), newPlayer.getY(), newPlayer.getZ());
+            if (first) {
+                dev.bastionac.telemetry.Telemetry.life(newPlayer, dev.bastionac.telemetry.TelemetryFormat.LIFE_RESPAWN);
+            }
         }));
 
         // Dimension travel (nether/End portals, End exit) repositions the
@@ -630,12 +668,11 @@ public final class BastionAC implements DedicatedServerModInitializer {
             dev.bastionac.core.EspShield.forget(player);
             PlayerData d = DATA.get(player.getUuid());
             if (d == null) return;
-            // A minigame arena holds its players frozen at the start (Hunger Games) and moves them
-            // about with its own teleports; the first half-minute there gave Timer alerts (02.11).
-            String ns = destination.getRegistryKey().getValue().getNamespace();
-            d.respawnGraceUntil = tick + (ns.equals("hideseek") || ns.equals("hungergames") || ns.equals("ksk") ? 600 : 100);
+            // A minigame arena holds its players frozen at the start (minigame arena) and moves them
+            // about with its own teleports; the first half-minute there gave Timer alerts .
+            d.respawnGraceUntil = Math.max(d.respawnGraceUntil, tick + 100);
             d.lastWorld = destination;
-            dev.bastionac.core.FreezeManager.clearSetbackFreeze(player, d);
+            dev.bastionac.core.FreezeManager.onRespawn(player, d);
             boolean awaitsConfirm = player.networkHandler != null
                     && ((dev.bastionac.mixin.PlayNetworkHandlerAccessor) player.networkHandler)
                             .bastionac$requestedTeleportPos() != null;
@@ -656,9 +693,12 @@ public final class BastionAC implements DedicatedServerModInitializer {
             tick++;
             long nano = System.nanoTime();
             lastTickDurationNanos = lastTickNanos == 0 ? 0 : nano - lastTickNanos;
-            if (lastTickDurationNanos > 80_000_000L) {
-                // The server itself lagged; client packets will burst — pause.
-                lagGraceUntil = tick + 40;
+            if (lastTickDurationNanos > 300_000_000L) {
+                // Severe server stall — pause timing-sensitive checks for 1.5s.
+                lagGraceUntil = Math.max(lagGraceUntil, tick + 30);
+            } else if (lastTickDurationNanos > 120_000_000L) {
+                // Moderate spike — brief 0.75s guard so minor GC hiccups do not blind live checks.
+                lagGraceUntil = Math.max(lagGraceUntil, tick + 15);
             }
             lastTickNanos = nano;
 
@@ -690,10 +730,6 @@ public final class BastionAC implements DedicatedServerModInitializer {
                 }
             }
 
-            if (tick % 1200 == 0) {
-                BanManager.sweep(System.currentTimeMillis());
-            }
-
             // Totem pops, read off the server's own use statistic every tick:
             // AutoTotem is judged by how soon after one the off hand refills.
             for (ServerPlayerEntity p : srv.getPlayerManager().getPlayerList()) {
@@ -717,10 +753,15 @@ public final class BastionAC implements DedicatedServerModInitializer {
             if (tick % 20 == 0) {
                 for (ServerPlayerEntity p : srv.getPlayerManager().getPlayerList()) {
                     PlayerData pd = DATA.get(p.getUuid());
-                    if (pd == null || pd.brandChecked) continue;
+                    if (pd == null) continue;
+                    if (pd.brandChecked) {
+                        if (pd.clientProtocol < 0 && dev.bastionac.core.ClientVersion.viaPresent())
+                            pd.resolveProtocol(dev.bastionac.core.ClientVersion.protocolOf(p.getUuid()));
+                        dev.bastionac.telemetry.Telemetry.clientInfo(p, pd.brand);
+                        continue;
+                    }
                     if (pd.brand == null) pd.brand = clientBrand(p);
-                    pd.clientProtocol = dev.bastionac.core.ClientVersion.protocolOf(p.getUuid());
-                    pd.clientVersionLabel = dev.bastionac.core.ClientVersion.versionLabel(pd.clientProtocol);
+                    pd.resolveProtocol(dev.bastionac.core.ClientVersion.protocolOf(p.getUuid()));
                     dev.bastionac.checks.ClientChecks.checkBrand(p, pd);
                     if (pd.brandChecked) {
                         dev.bastionac.telemetry.Telemetry.clientInfo(p, pd.brand);

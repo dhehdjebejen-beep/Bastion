@@ -81,3 +81,35 @@ JDK 21. Put the `libraries/` and `versions/` of a Fabric 1.21.11 server into
 python bench_repeat.py 50 3 60 120          # 50 players, 3 repeats, 60 s warm-up, 120 s measured
 python bench_run.py vanilla,bastion,grim 100 60 120
 ```
+
+## BastionAC 4.4 Update — Detection & Load Comparison
+
+Measured on the same 2-core pinned environment (`view-distance=8`, `simulation-distance=6`, `spacing=64`, clean world/bans reset before every run):
+
+### Detection Matrix (16 isolated bots: 4 honest + 12 distinct cheat types, 120 s)
+
+| Configuration | MSPT avg | P95 | P99 | CPU (1 core) | Honest FP | Cheats caught (live) | Argus (SUSPECT/GUILTY) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BastionAC 4.4 (build.1) | 23.20 ms | 26.57 ms | 115.40 ms | 70.5% | 0/4 (0%) | 8/12 (66.7%) | — |
+| Grim 2.3.74 | 24.07 ms | 28.84 ms | 149.71 ms | 71.7% | 0/4 (0%) | 7/12 (58.3%) | — |
+| **BastionAC 4.4 (build.4)** | **27.60 ms** | **37.52 ms** | **57.47 ms** | **102.1%** | **0/4 (0%)** | **12/12 (100%)** | **10/12** |
+
+- **P99 tail latency:** `57.47 ms` vs `115.40 ms` (`-50.2%` vs build.1) and `149.71 ms` (`-61.6%` vs Grim 2.3.74).
+- **Live detection:** `12/12` (`100%`) with `0/4` false positives on honest bots.
+- Note on soft reach (~3.25 bl against a stationary mob): live reach itself does not trigger at +0.25 bl within the lag-compensation margin; in the matrix test that bot was flagged by the updated periodic `RhythmTracker` (`autoclick`), while blatant reach (~3.85 bl) triggered both live `reach ×100` and Argus `GUILTY (1.0000)`.
+
+### 40-Bot Raid / Storm Scenarios (`view-distance=8`, `simulation-distance=6`)
+
+| Scenario | Configuration | MSPT avg | P95 | P99 | Honest FP | Cheats caught (live) |
+|---|---|---:|---:|---:|---:|---:|
+| `calm_vd8` (40 honest) | Vanilla | 43.28 ms | 64.25 ms | 119.57 ms | 0/40 | — |
+| `calm_vd8` (40 honest) | BastionAC 4.4 (build.1) | 39.83 ms | 64.24 ms | 116.25 ms | 0/40 | — |
+| `calm_vd8` (40 honest) | Grim 2.3.74 | 45.97 ms | 61.02 ms | 253.38 ms | 0/40 | — |
+| `calm_vd8` (40 honest) | BastionAC 4.4 (build.4) | 54.01 ms | 102.95 ms | 226.52 ms | 0/40 | — |
+| `attack_raid` (30 honest + 10 cheat) | BastionAC 4.4 (build.4) | 74.09 ms | 132.45 ms | 443.12 ms | 0/30 | 10/10 (Argus 10/10) |
+| `attack_storm` (15 honest + 25 cheat) | Vanilla | 54.38 ms | 126.40 ms | 346.78 ms | 0/15 | — |
+| `attack_storm` (15 honest + 25 cheat) | BastionAC 4.4 (build.4) | 76.43 ms | 112.36 ms | 203.96 ms | 0/15 | 25/25 (5/5 analyzed) |
+
+### Background Analyzer (`Analysis.run`) Microbenchmark
+
+Across 50 real-format sessions (`4 730 391` records, `22.58 h`), the refactored `BastionAC 4.4` engines reduce mean analysis time from `123.37 ms` to **`47.87 ms` (`-61.2%`)**, P95 from `660.77 ms` to `230.57 ms`, and P99 from `1 148.42 ms` to `516.76 ms`.

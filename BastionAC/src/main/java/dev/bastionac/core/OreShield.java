@@ -423,27 +423,21 @@ public final class OreShield {
             ChunkSectionPos sp = acc.bastionac$sectionPos();
             short[] positions = acc.bastionac$positions();
             BlockState[] states = acc.bastionac$states();
-            // The same packet object goes to every player watching the
-            // section. The buried rule is the world's and the same for all, so
-            // it is written into the shared array; a far disguise is this
-            // player's alone and turns the packet into single updates for them.
-            List<Packet<? super ClientPlayPacketListener>> personal = null;
-            for (int i = 0; i < states.length; i++) {
-                BlockPos pos = sp.unpackBlockPos(positions[i]);
-                if (isHiddenKind(states[i]) && buried(world, null, pos.getX(), pos.getY(), pos.getZ())) {
-                    states[i] = disguise(states[i], world, pos.getY());
-                } else if (isStorage(states[i]) && farFor(to, world, pos)) {
-                    if (personal == null) personal = new ArrayList<>();
-                    noteFar(to, pos);
+            // Never mutate the shared packet's states[] array in place: the same
+            // packet object is broadcast to every player watching the section
+            // while Netty may already be encoding it for an earlier recipient.
+            // Copy on first change and build a fresh packet for this recipient.
+            BlockState[] copy = DeltaCopy.rewrite(sp, positions, states, (pos, st) -> {
+                if (isHiddenKind(st) && buried(world, null, pos.getX(), pos.getY(), pos.getZ())) {
+                    return disguise(st, world, pos.getY());
                 }
-            }
-            if (personal == null) return packet;
-            for (int i = 0; i < states.length; i++) {
-                BlockPos pos = sp.unpackBlockPos(positions[i]);
-                BlockState shown = isStorage(states[i]) && farFor(to, world, pos) ? disguise(states[i], world, pos.getY()) : states[i];
-                personal.add(new BlockUpdateS2CPacket(pos, shown));
-            }
-            return new BundleS2CPacket(personal);
+                if (isStorage(st) && farFor(to, world, pos)) {
+                    noteFar(to, pos);
+                    return disguise(st, world, pos.getY());
+                }
+                return st;
+            });
+            return copy == null ? packet : copyDeltaPacket(sp, positions, copy);
         }
         if (packet instanceof BlockEntityUpdateS2CPacket be) {
             BlockPos pos = be.getPos();
@@ -534,5 +528,51 @@ public final class OreShield {
     public static void forget(ServerPlayerEntity player) {
         FAR.remove(player.getUuid());
         FAR_WORLD.remove(player.getUuid());
+    }
+
+    /** Builds a fresh ChunkDeltaUpdateS2CPacket with {@code states} without mutating the source packet. */
+    static ChunkDeltaUpdateS2CPacket copyDeltaPacket(ChunkSectionPos sp, short[] positions, BlockState[] states) {
+        io.netty.buffer.ByteBuf raw = io.netty.buffer.Unpooled.buffer();
+        try {
+            net.minecraft.network.PacketByteBuf buf = new net.minecraft.network.PacketByteBuf(raw);
+            DeltaCopy.encodeDelta(buf, sp, positions, states, Block::getRawIdFromState);
+            return ChunkDeltaUpdateS2CPacket.CODEC.decode(buf);
+        } finally {
+            raw.release();
+        }
+    }
+
+    /**
+     * Copy-on-write state rewriter for shared section delta arrays: never mutates
+     * the input array in place, returning {@code null} when every entry stays
+     * unchanged or a freshly cloned array on the first disguised entry.
+     */
+    static final class DeltaCopy {
+        private DeltaCopy() {}
+
+        static <T> T[] rewrite(ChunkSectionPos sp, short[] positions, T[] states,
+                               java.util.function.BiFunction<BlockPos, T, T> rewriter) {
+            T[] copy = null;
+            for (int i = 0; i < states.length; i++) {
+                BlockPos pos = sp.unpackBlockPos(positions[i]);
+                T cur = states[i];
+                T next = rewriter.apply(pos, cur);
+                if (next != cur) {
+                    if (copy == null) copy = states.clone();
+                    copy[i] = next;
+                }
+            }
+            return copy;
+        }
+
+        /** Encodes section delta entries in vanilla's {@code ChunkDeltaUpdateS2CPacket} wire format. */
+        static <T> void encodeDelta(net.minecraft.network.PacketByteBuf buf, ChunkSectionPos sp,
+                                    short[] positions, T[] states, java.util.function.ToIntFunction<T> rawId) {
+            ChunkSectionPos.PACKET_CODEC.encode(buf, sp);
+            buf.writeVarInt(positions.length);
+            for (int i = 0; i < positions.length; i++) {
+                buf.writeVarLong(((long) rawId.applyAsInt(states[i]) << 12) | (positions[i] & 0xFFFL));
+            }
+        }
     }
 }

@@ -1,5 +1,7 @@
 package dev.bastionclaims.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.bastionclaims.core.ProtectionService;
 import net.minecraft.entity.Entity;
 import net.minecraft.server.world.ServerWorld;
@@ -10,7 +12,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
@@ -47,10 +48,10 @@ public abstract class ExplosionImplMixin {
      * an armour stand's {@code damage()} never reaches Fabric's event, and even
      * a protected entity was still thrown out of the claim by the shock wave.
      */
-    @Redirect(method = "damageEntities", at = @At(value = "INVOKE",
+    @WrapOperation(method = "damageEntities", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/entity/Entity;isImmuneToExplosion(Lnet/minecraft/world/explosion/Explosion;)Z"))
-    private boolean bastionclaims$spareClaimEntities(Entity victim, Explosion explosion) {
-        return victim.isImmuneToExplosion(explosion)
+    private boolean bastionclaims$spareClaimEntities(Entity victim, Explosion explosion, Operation<Boolean> original) {
+        return original.call(victim, explosion)
                 || ProtectionService.explosionSparesEntity(world, entity, victim);
     }
 }

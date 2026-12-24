@@ -82,6 +82,10 @@ public final class ClientChecks {
         } catch (Throwable ignored) {
         }
         String brand = d.brand != null ? d.brand : seen.isEmpty() ? null : seen.get(seen.size() - 1);
+        if (brand != null && !dev.bastionac.argus.features.ClientFeatures.isKnownBrand(brand)) {
+            BastionAC.LOGGER.info("[BAC] Нестандартный бренд клиента у {}: «{}» (каналы: {})",
+                    d.name, printable(brand), preview(sendableChannels(player)));
+        }
         Set<String> channels = brand != null && VANILLA_BRANDS.contains(brand) ? sendableChannels(player) : Set.of();
         for (Finding f : brandFindings(seen, brand, channels)) {
             BastionAC.flag(player, d, CheckType.BRANDSPOOF, f.text(), f.weight());
@@ -155,19 +159,17 @@ public final class ClientChecks {
 
     /** Plugin channels the client declared it can receive, minus vanilla's own. */
     private static Set<String> sendableChannels(ServerPlayerEntity player) {
+        Object conn = null;
         try {
-            var ids = net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.getSendable(player);
-            if (ids == null) return Set.of();
-            java.util.TreeSet<String> out = new java.util.TreeSet<>();
-            for (net.minecraft.util.Identifier id : ids) {
-                String s = id.toString();
-                if (s.startsWith("minecraft:")) continue;
-                out.add(s);
-            }
-            return out;
-        } catch (Throwable t) {
-            return Set.of();
+            conn = ((dev.bastionac.mixin.CommonNetworkHandlerAccessor) player.networkHandler).bastionac$connection();
+        } catch (Throwable ignored) {
         }
+        java.util.Collection<net.minecraft.util.Identifier> ids = null;
+        try {
+            ids = net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.getSendable(player);
+        } catch (Throwable ignored) {
+        }
+        return dev.bastionac.core.ChannelLedger.merged(conn, ids, true);
     }
 
     private static String preview(Set<String> channels) {
@@ -185,6 +187,7 @@ public final class ClientChecks {
 
     /** Called on every movement packet that carries a position or rotation. */
     public static void onMovePacket(ServerPlayerEntity player, PlayerData d) {
+        if (d.tickEndKind == 2 && d.movesSinceTarget < 7) d.movesSinceTarget++;
         if (!d.sendsTickEnd) {
             d.movesWithoutTickEnd++;
             if (!d.tickEndAbsenceFlagged && tickEndsMissing(d.movesWithoutTickEnd,
@@ -256,11 +259,9 @@ public final class ClientChecks {
         if (d.tickEndKind == 0) {
             int proto = dev.bastionac.core.ClientVersion.protocolOf(player.getUuid());
             // Unknown while Via is still setting the connection up: ask again next tick.
-            if (proto > 0 || !dev.bastionac.core.ClientVersion.viaPresent()) {
-                d.tickEndKind = proto > 0 && proto < dev.bastionac.core.ClientVersion.FIRST_REAL_TICK_END ? 2 : 1;
-                // An old client: the timer switches to the clock of its move packets, from neutral.
-                // A new one keeps the tick clock it has been on since the login (08.11).
-                if (d.tickEndKind == 2) d.timer.requestReset();
+            if (proto >= 0 || !dev.bastionac.core.ClientVersion.viaPresent()) {
+                d.resolveProtocol(proto);
+                if (d.tickEndKind == 0) d.tickEndKind = 1;
             }
         }
         if (d.tickEndKind == 2) return;
@@ -268,7 +269,7 @@ public final class ClientChecks {
         double step = stepHeight(d.tickDys, dyCount);
         // A server teleport inside the tick (a correction onto a 15/16 path or farmland) restarts the
         // heights from the corrected Y, and the jump's own +0.42/+0.753 then read as a step
-        // (3.7.0 b21: both "NCP-step" of 08.11-11.11 came right after a teleport confirm).
+        // (3.7.0 b21: both "NCP-step" of prior incident came right after a teleport confirm).
         if (step > 0 && teleportConfirms == 0) {
             BastionAC.flag(player, d, CheckType.STEP, String.format(java.util.Locale.ROOT,
                     Lang.t("подъём на %.1f бл за тик через пакеты +%.3f/+%.3f (NCP-step)"), step, d.tickDys[0], d.tickDys[1]));
@@ -303,11 +304,11 @@ public final class ClientChecks {
         // moment a screen opens, so a sprinting player with an open screen is
         // not a vanilla client. Plain walking is measured instead, and only
         // well above the speed a player keeps from released-key inertia.
-        boolean sprinting = player.isSprinting();
         double moved = recentSpeed(d, tick);
         // Momentum that is not the player's own input: ice, a knockback, water.
         boolean carried = d.iceMemoryTicks > 0 || tick < d.velocityGraceUntil
                 || player.isTouchingWater() || player.isInLava();
+        boolean sprinting = player.isSprinting() && moved > 0.05 && !carried;
         if (!sprinting && (moved < 0.12 || carried)) {
             d.invMoveBuffer = Math.max(0, d.invMoveBuffer - 0.5);
             return Action.NONE;

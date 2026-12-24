@@ -330,7 +330,7 @@ class ACConfigTest {
         assertEquals(20, ACConfig.loadOrCreate(file, w -> {}).general.maxCps);
         // 0 is what an older config (without the key) deserialises to.
         Files.writeString(file, "{\"general\":{\"maxCps\":0}}", StandardCharsets.UTF_8);
-        assertEquals(14, ACConfig.loadOrCreate(file, w -> {}).general.maxCps);
+        assertEquals(15, ACConfig.loadOrCreate(file, w -> {}).general.maxCps);
         // And it can never be dragged down onto ordinary players.
         Files.writeString(file, "{\"general\":{\"maxCps\":3}}", StandardCharsets.UTF_8);
         assertEquals(10, ACConfig.loadOrCreate(file, w -> {}).general.maxCps);
@@ -344,5 +344,21 @@ class ACConfigTest {
         ACConfig cfg = ACConfig.loadOrCreate(file, w -> {});
         assertEquals(1200, cfg.general.joinGraceTicks);
         assertEquals(1, cfg.general.alertCooldownSeconds);
+    }
+
+    @Test
+    void v21EnablesImmediateCpsAndScaffoldMitigationAndRaisesDefaultMaxCps(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("config.json");
+        Files.writeString(file, """
+                {
+                  "general": { "configVersion": 20, "maxCps": 14 },
+                  "proactive": { "enabled": true, "alwaysMitigate": ["speed", "fly"] }
+                }
+                """, StandardCharsets.UTF_8);
+        ACConfig cfg = ACConfig.loadOrCreate(file, w -> {});
+        assertEquals(ACConfig.CONFIG_VERSION, cfg.general.configVersion);
+        assertEquals(15, cfg.general.maxCps);
+        assertTrue(cfg.proactive.alwaysMitigate.contains("cps"));
+        assertTrue(cfg.proactive.alwaysMitigate.contains("scaffold"));
     }
 }

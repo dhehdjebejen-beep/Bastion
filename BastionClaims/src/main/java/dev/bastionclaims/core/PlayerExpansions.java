@@ -59,7 +59,7 @@ public final class PlayerExpansions {
             Files.createDirectories(configDir);
         } catch (IOException e) {
             readFailed = true;
-            BastionClaims.LOGGER.error("Could not create config directory for expansions.json", e);
+            BastionClaims.LOGGER.error("Не удалось создать папку настроек для expansions.json", e);
             return;
         }
         file = configDir.resolve("expansions.json");
@@ -68,7 +68,7 @@ public final class PlayerExpansions {
         try {
             loadFrom(file);
             keepGoodCopy(file);
-            BastionClaims.LOGGER.info("Loaded claim expansions for {} player(s)", ENTRIES.size());
+            BastionClaims.LOGGER.info("Игроков с загруженными расширениями приватов — {}", ENTRIES.size());
         } catch (Exception primaryFailure) {
             ENTRIES.clear();
             Path broken = preserveBrokenPrimary(file);
@@ -77,21 +77,21 @@ public final class PlayerExpansions {
                 try {
                     loadFrom(backup);
                     BastionClaims.LOGGER.warn(
-                            "expansions.json is unreadable; recovered {} record(s) from {}. Damaged file preserved as {}.",
+                            "Не удалось прочитать expansions.json. Восстановлено записей — {}, из файла {}. Копия повреждённого файла — {}.",
                             ENTRIES.size(), backup.getFileName(), broken != null ? broken.getFileName() : "?");
                     return;
                 } catch (Exception backupFailure) {
                     ENTRIES.clear();
                     readFailed = true;
                     BastionClaims.LOGGER.error(
-                            "Both expansions.json and expansions.json.bak are unreadable; refusing writes/sales until fixed.",
+                            "Не удалось прочитать expansions.json и expansions.json.bak. Запись и продажа расширений приостановлены.",
                             backupFailure);
                     return;
                 }
             }
             readFailed = true;
             BastionClaims.LOGGER.error(
-                    "expansions.json is unreadable and no expansions.json.bak exists; refusing writes/sales until fixed. Damaged copy: {}",
+                    "expansions.json is unreadable and no expansions.json.bak exists; refusing writes/sales until fixed. Копия повреждённого файла — {}",
                     broken != null ? broken.getFileName() : "?", primaryFailure);
         }
     }
@@ -100,7 +100,7 @@ public final class PlayerExpansions {
         String json = Files.readString(source, StandardCharsets.UTF_8);
         Map<String, Entry> loaded = GSON.fromJson(json, MAP_TYPE);
         if (loaded == null) {
-            throw new IOException(source.getFileName() + " must contain a JSON object, not null");
+            throw new IOException(source.getFileName() + " должен содержать объект с данными расширений");
         }
         for (Map.Entry<String, Entry> e : loaded.entrySet()) {
             if (e.getKey() == null || e.getValue() == null) continue;
@@ -108,7 +108,7 @@ public final class PlayerExpansions {
             try {
                 id = UUID.fromString(e.getKey());
             } catch (IllegalArgumentException badUuid) {
-                throw new IOException("Invalid UUID in " + source.getFileName() + ": " + e.getKey(), badUuid);
+                throw new IOException("Некорректный идентификатор игрока в файле " + source.getFileName() + ": " + e.getKey(), badUuid);
             }
             Entry val = e.getValue();
             Entry clean = new Entry();
@@ -128,7 +128,7 @@ public final class PlayerExpansions {
             Files.copy(primary, broken, StandardCopyOption.REPLACE_EXISTING);
             return broken;
         } catch (IOException e) {
-            BastionClaims.LOGGER.error("Could not preserve broken expansions.json", e);
+            BastionClaims.LOGGER.error("Не удалось сохранить повреждённый файл expansions.json", e);
             return null;
         }
     }
@@ -137,7 +137,7 @@ public final class PlayerExpansions {
         try {
             Files.copy(target, target.resolveSibling("expansions.json.bak"), StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
-            BastionClaims.LOGGER.warn("Could not refresh expansions.json.bak: {}", e.toString());
+            BastionClaims.LOGGER.warn("Не удалось обновить expansions.json.bak. Причина — {}", e.toString());
         }
     }
 
@@ -188,7 +188,7 @@ public final class PlayerExpansions {
             }
             keepGoodCopy(target);
         } catch (IOException e) {
-            BastionClaims.LOGGER.error("Failed to write expansions.json", e);
+            BastionClaims.LOGGER.error("Не удалось записать expansions.json", e);
         } finally {
             if (tmp != null) {
                 try {

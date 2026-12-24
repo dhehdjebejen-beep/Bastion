@@ -69,18 +69,19 @@ public final class InfoShield {
         if (cfg == null || to == null) return packet;
         ACConfig.General g = cfg.general;
         try {
-            return rewrite(to, packet, g);
+            return rewrite(to, packet, g, 0);
         } catch (RuntimeException e) {
             return packet;   // never break the connection over a cosmetic rewrite
         }
     }
 
-    private static Packet<?> rewrite(ServerPlayerEntity to, Packet<?> packet, ACConfig.General g) {
+    private static Packet<?> rewrite(ServerPlayerEntity to, Packet<?> packet, ACConfig.General g, int depth) {
         if (packet instanceof BundleS2CPacket bundle) {
+            if (depth >= OutgoingPackets.MAX_BUNDLE_DEPTH) return packet;
             List<Packet<? super ClientPlayPacketListener>> out = new ArrayList<>();
             boolean changed = false;
             for (Packet<? super ClientPlayPacketListener> p : bundle.getPackets()) {
-                Packet<?> r = rewrite(to, p, g);
+                Packet<?> r = rewrite(to, p, g, depth + 1);
                 changed |= r != p;
                 @SuppressWarnings("unchecked")
                 Packet<? super ClientPlayPacketListener> cast = (Packet<? super ClientPlayPacketListener>) r;
@@ -194,7 +195,6 @@ public final class InfoShield {
 
     private static Packet<?> loudSound(ServerPlayerEntity to, PlaySoundS2CPacket sound) {
         // Прятки live by the ear: a sound there says where it comes from, by design.
-        if (to.getEntityWorld().getRegistryKey().getValue().getNamespace().equals("hideseek")) return sound;
         Vec3d src = new Vec3d(sound.getX(), sound.getY(), sound.getZ());
         Vec3d at = towards(to.getEyePos(), src, LOUD_SOUND_KEEP);
         if (at == null) return sound;

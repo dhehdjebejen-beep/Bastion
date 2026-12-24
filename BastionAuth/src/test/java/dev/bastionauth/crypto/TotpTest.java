@@ -55,8 +55,8 @@ class TotpTest {
 
     @Test
     void otpauthUriIsWhatTheAppsExpect() {
-        String uri = Totp.otpauth("MaxCora", "Vasya_Pupkin", "ABCDEFGH");
-        assertEquals("otpauth://totp/MaxCora:Vasya_Pupkin?secret=ABCDEFGH&issuer=MaxCora&algorithm=SHA1&digits=6&period=30", uri);
+        String uri = Totp.otpauth("Example", "Vasya_Pupkin", "ABCDEFGH");
+        assertEquals("otpauth://totp/Example:Vasya_Pupkin?secret=ABCDEFGH&issuer=Example&algorithm=SHA1&digits=6&period=30", uri);
         assertTrue(Totp.otpauth("Max Cora", "x", "A").startsWith("otpauth://totp/Max%20Cora:x?"));
     }
 

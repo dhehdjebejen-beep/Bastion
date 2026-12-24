@@ -37,7 +37,7 @@ public final class TimerBalance {
     /**
      * What an overdraw recovers per client tick, in ms. A settled verdict or a capped stall can
      * leave an honest client a few hundred ms in the red, and at exactly 20 ticks a second nothing
-     * ever paid that back: 04.11 a player sat at -379 ms for minutes and the next small hiccup was
+     * ever paid that back: prior incident a player sat at -379 ms for minutes and the next small hiccup was
      * a second flag. A real timer outruns this: ×1.1 still loses 4 ms a tick.
      */
     static final double RECOVERY_MS = 1.0;
@@ -78,6 +78,13 @@ public final class TimerBalance {
     /** After a verdict: start from neutral, so one episode is one flag, not one per packet. */
     public void settle() {
         balance = 0;
+    }
+
+    /** Netty thread: restore an independently observed clock after a proven lost-wait episode. */
+    void restoreFrom(TimerBalance observed) {
+        lastMs = observed.lastMs;
+        balance = observed.balance;
+        resetRequested = false;
     }
 
     /** Asks the netty thread to start over on its next tick (server thread side). */

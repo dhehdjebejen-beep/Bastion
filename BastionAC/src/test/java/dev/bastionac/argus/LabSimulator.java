@@ -56,6 +56,13 @@ final class LabSimulator {
         HITBOX_EXPAND("Hitbox: расширение области попадания"),
         BACKTRACK("Backtrack: удар в устаревшее положение"),
         SILENT_AIM("SilentAim: удар вне направления взгляда"),
+        RANGE_ATTEMPT("Попытки копки за пределами досягаемости"),
+        BREAK_EARLY("Досрочное окончание копки"),
+        NUKER_WINDOW("Перебор множества блоков за секунду"),
+        CLICK_MOTION("Клики в инвентаре на ходу"),
+        PITCH_OUTSIDE("Взгляд за пределами допустимого наклона"),
+        VERT_TELEPORT("Резкое вертикальное перемещение"),
+        GROUND_SPOOF("Подмена флага земли на твёрдом полу"),
         /** Not a cheat of its own: the others are on only in some fights (level 1 = 30 % of them). */
         TOGGLER("Тогглер: читы включаются на одну драку из нескольких");
 
@@ -93,7 +100,7 @@ final class LabSimulator {
 
     final Profile p;
     final java.util.EnumMap<Cheat, Double> cheats = new java.util.EnumMap<>(Cheat.class);
-    final Random rnd;
+    Random rnd;
     final SessionWriter w;
     /** The rock for X-ray digging: a slab of stone with ore at a fixed rate. */
     final WorldSample rock;
@@ -163,6 +170,12 @@ final class LabSimulator {
     /** Plays the whole session and returns the encoded telemetry. */
     byte[] play() {
         long start = t, end = t + p.minutes * 60_000L;
+        for (Cheat c : cheats.keySet()) {
+            if (TELEMETRY_ROUTES.contains(c) && on(c)) {
+                telemetryRoute(c, level(c));
+                return w.drain();
+            }
+        }
         if(on(Cheat.SPIDER)) {
             wallAscent(p.minutes*1200,level(Cheat.SPIDER));
             return w.drain();
@@ -183,16 +196,26 @@ final class LabSimulator {
         if(on(Cheat.HITBOX_EXPAND)||on(Cheat.BACKTRACK)||on(Cheat.SILENT_AIM)) {
             geometryRoute(1200);return w.drain();
         }
-        if(cheats.isEmpty()) {
-            predictionRoute(160,true);
-            spearRoute(120);
-            transitionRoute(100);
-        }
-        // A deterministic fifth of the ordinary population also rides honestly.
-        // Four distinct surfaces exercise the same sparse STATE format as real rides.
-        if (Math.floorMod(p.seed, 5) == 0 && cheats.isEmpty()) {
-            for (BoatRoute route : List.of(BoatRoute.WATER, BoatRoute.ICE, BoatRoute.SHORE, BoatRoute.LAND))
-                boat(route, 240, 0);
+        if (cheats.isEmpty()) {
+            // Keep new telemetry routes from changing the random stream of the
+            // established movement/combat corpus when features are added.
+            Random coreRandom = rnd;
+            rnd = new Random(p.seed ^ 0x71e4a39bL);
+            try {
+                inventoryPause();
+                predictionRoute(160, true);
+                spearRoute(120);
+                transitionRoute(100);
+                // A deterministic fifth of the ordinary population also rides honestly.
+                // Four distinct surfaces exercise the same sparse STATE format as real rides.
+                if (Math.floorMod(p.seed, 5) == 0) {
+                    for (BoatRoute route : List.of(BoatRoute.WATER, BoatRoute.ICE, BoatRoute.SHORE, BoatRoute.LAND))
+                        boat(route, 240, 0);
+                }
+            } finally {
+                rnd = coreRandom;
+            }
+            end = t + p.minutes * 60_000L;
         }
         Double toggle = cheats.get(Cheat.TOGGLER);
         while (t < end) {
@@ -211,6 +234,69 @@ final class LabSimulator {
             else roam(200 + rnd.nextInt(400));
         }
         return w.drain();
+    }
+
+    static final java.util.Set<Cheat> TELEMETRY_ROUTES = java.util.EnumSet.range(Cheat.RANGE_ATTEMPT, Cheat.GROUND_SPOOF);
+    private static final int FLOOR = ENV_SUPPORT | ENV_GROUND_BELOW | ENV_FLOOR_FACE;
+
+    /** A quiet inventory screen interleaves fresh positions and look-only packets. */
+    private void inventoryPause() {
+        w.env(t, FLOOR);
+        w.input(t, 0);
+        for (int i = 0; i < 120; i++) {
+            advance();
+            w.move(t, i % 10 == 0, x, y, z, true, yaw, i % 2 == 0 ? 90 : -90, true, false);
+            if (i % 3 == 0) w.click(t, 0, i % 36, 0, 0, false);
+            endTick();
+        }
+        w.close(t, 0);
+        w.env(t, ENV_SPRINTING);
+    }
+
+    /** Each route changes one channel of a normal trace. Actions use the actual wire format. */
+    void telemetryRoute(Cheat scenario, double level) {
+        yaw = 13.5f;
+        int index = 0;
+        long target = 0;
+        int finish = -1;
+        w.input(t, 0);
+        w.env(t, FLOOR);
+        for (int i = 0; i < 1200; i++) {
+            advance();
+            int phase = i % 200;
+            boolean active = phase < Math.round(level * 200);
+            boolean walking = scenario == Cheat.CLICK_MOTION && active;
+            if (scenario == Cheat.CLICK_MOTION) {
+                w.env(t, FLOOR | (walking ? ENV_SPRINTING : 0));
+                move(walking, false);
+            }
+            if (scenario == Cheat.VERT_TELEPORT && i >= 200 && i % 100 == 0 && rnd.nextDouble() < level) {
+                y = y > 64 ? 64 : 64 + 8 + rnd.nextInt(93);
+            }
+            boolean reportedGround = !(scenario == Cheat.GROUND_SPOOF && active);
+            float reportedPitch = scenario == Cheat.PITCH_OUTSIDE && rnd.nextDouble() < level
+                    ? (i % 2 == 0 ? -1 : 1) * (91 + rnd.nextInt(75)) : pitch;
+            w.move(t, true, x, y, z, true, yaw, reportedPitch, reportedGround, false);
+            if (scenario == Cheat.CLICK_MOTION && i % 4 == 0) w.click(t, 0, i % 36, 0, 0, false);
+            if (scenario == Cheat.NUKER_WINDOW) {
+                int starts = active ? 2 + rnd.nextInt(2) : (i % 8 == 0 ? 1 : 0);
+                for (int j = 0; j < starts; j++) {
+                    long block = MiningFeatures.pack(index % 5 - 2, 64 + index / 25 % 3, index / 5 % 5 - 2);
+                    w.action(t, 0, block, 1, index++, CTX_STONE, 8, 0, 1);
+                    w.action(t, 1, block, 1, 0, CTX_STONE, 0, 0, 1);
+                }
+            } else if (scenario == Cheat.BREAK_EARLY || scenario == Cheat.RANGE_ATTEMPT) {
+                if (i % 10 == 0) {
+                    int distance = scenario == Cheat.RANGE_ATTEMPT && active ? 5 + rnd.nextInt(6) : 2;
+                    target = MiningFeatures.pack(distance, 65, index % 5 - 2);
+                    w.action(t, 0, target, 1, index++, CTX_STONE, 8, 1, 1);
+                    finish = i + (scenario == Cheat.BREAK_EARLY && active ? 2 : 8);
+                } else if (i == finish) {
+                    w.action(t, 2, target, 1, index, CTX_STONE, 0, 1, 1);
+                }
+            }
+            endTick();
+        }
     }
 
     void wallAscent(int ticks,double strength) {
@@ -296,7 +382,7 @@ final class LabSimulator {
                 var a=new SessionWriter.Attack();a.targetId=7;a.flags=SessionWriter.Attack.F_PLAYER;
                 a.eyeX=x;a.eyeY=y+1.62;a.eyeZ=z;a.cx=cx;a.cy=y+1.62;a.cz=z+2.8;
                 a.halfWidth=.3f;a.height=1.8f;a.yaw=a.pitch=0;a.distance=2.5f;a.ping=p.pingMs;
-                a.aimError=15;w.attack(t,a);
+                a.aimError=15;w.attack(t,a);w.swing(t,0);
             }
             endTick();
         }
@@ -796,6 +882,17 @@ final class LabSimulator {
             roam(blocks * 6);
             return;
         }
+        // Rock coordinates are local to the mine. Record server transfers at both
+        // ends so reach is measured from the tunnel, never from a previous arena.
+        double oldX = x, oldY = y, oldZ = z, oldVx = vx, oldVy = vy, oldVz = vz;
+        float oldYaw = yaw;
+        boolean oldGround = ground;
+        transfer(tunnelX - 1.0, 10, tunnelZ + 0.5);
+        yaw = -90;
+        ground = true;
+        vx = vy = vz = 0;
+        w.env(t, FLOOR);
+        w.speed(t, .1f);
         double xray = level(Cheat.XRAY);
         for (int b = 0; b < blocks && tunnelX < rock.sx - 2; b++) {
             digBlock(tunnelX, 10, tunnelZ);
@@ -813,11 +910,25 @@ final class LabSimulator {
             }
             tunnelX++;
         }
+        transfer(oldX, oldY, oldZ);
+        vx = oldVx; vy = oldVy; vz = oldVz;
+        yaw = oldYaw; ground = oldGround;
+        w.env(t, ENV_SPRINTING);
+        w.speed(t, .13f);
         if (tunnelX >= rock.sx - 2) {
             tunnelX = 0;
             tunnelZ += 8;
             if (tunnelZ > rock.sz - 5) tunnelZ = 4;
         }
+    }
+
+    private void transfer(double destinationX, double destinationY, double destinationZ) {
+        advance();
+        x = destinationX; y = destinationY; z = destinationZ;
+        w.teleportSent(t, tick, x, y, z, 0);
+        w.teleportConfirm(t, tick, true);
+        sendMove();
+        endTick();
     }
 
     private void digBlock(int bx, int by, int bz) {
@@ -826,11 +937,17 @@ final class LabSimulator {
         int cat = rock.get(bx, by, bz);
         for (int k = 0; k < 6; k++) {   // ~0.3 s per block, the player keeps ticking
             advance();
-            move(false, false);
+            boolean walk = x < tunnelX - 0.75;
+            w.input(t, walk ? IN_FORWARD : 0);
+            if (Math.abs(vx) < .003) vx = 0;
+            if (walk) vx += .098;
+            x += vx;
+            vx *= .6 * .91;
             sendMove();
+            if (k == 0) w.action(t, 0, pos, 1, 0, cat, 5f, 0, 1);
+            if (k == 5) w.action(t, 2, pos, 1, 0, cat, 0, 0, 1);
             endTick();
         }
-        w.action(t, 0, pos, 1, 0, cat, 5f, 0, 1);
         w.broken(t + 1, pos, cat, 1);
     }
 

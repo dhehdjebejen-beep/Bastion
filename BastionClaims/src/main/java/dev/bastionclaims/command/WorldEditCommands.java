@@ -9,7 +9,6 @@ import dev.bastionclaims.config.ClaimConfig;
 import dev.bastionclaims.core.BlockNames;
 import dev.bastionclaims.core.Clipboard;
 import dev.bastionclaims.core.Directions;
-import dev.bastionclaims.core.MaxCoreBridge;
 import dev.bastionclaims.core.ProtectionService;
 import dev.bastionclaims.core.Selection;
 import dev.bastionclaims.core.WorldEdit;
@@ -38,7 +37,6 @@ import static com.mojang.brigadier.arguments.IntegerArgumentType.getInteger;
 import static com.mojang.brigadier.arguments.IntegerArgumentType.integer;
 import static com.mojang.brigadier.arguments.StringArgumentType.getString;
 import static com.mojang.brigadier.arguments.StringArgumentType.greedyString;
-import static com.mojang.brigadier.arguments.StringArgumentType.word;
 import static net.minecraft.server.command.CommandManager.argument;
 import static net.minecraft.server.command.CommandManager.literal;
 
@@ -66,11 +64,9 @@ public final class WorldEditCommands {
             (ctx, b) -> CommandSource.suggestMatching(List.of("x", "z", "y"), b);
 
     public static void register(CommandDispatcher<ServerCommandSource> dispatcher) {
-        dispatcher.register(literal("we")
-                // Operators always; builders in MaxCore's build mode too, but
-                // limited to the blocks their creative menu allows.
-                .requires(src -> CommandManager.ADMINS_CHECK.allows(src.getPermissions())
-                        || MaxCoreBridge.isBuilding(src.getPlayer()))
+        var root = dispatcher.register(literal("we")
+                // Operators only in standalone builds.
+                .requires(src -> CommandManager.ADMINS_CHECK.allows(src.getPermissions()))
                 .executes(ctx -> help(ctx.getSource().getPlayerOrThrow()))
 
                 // ---- selection ----
@@ -81,16 +77,17 @@ public final class WorldEditCommands {
                 .then(literal("count").executes(WorldEditCommands::count))
                 .then(literal("expand")
                         .then(literal("vert").executes(WorldEditCommands::expandVert))
+                        .then(literal("высота").executes(WorldEditCommands::expandVert))
                         .then(argument(Lang.arg("блоков"), integer(1, 100_000)).executes(c -> resize(c, 1, false))
-                                .then(argument(Lang.arg("направление"), word()).suggests(DIRS)
+                                .then(argument(Lang.arg("направление"), greedyString()).suggests(DIRS)
                                         .executes(c -> resize(c, 1, false)))))
                 .then(literal("contract")
                         .then(argument(Lang.arg("блоков"), integer(1, 100_000)).executes(c -> resize(c, -1, false))
-                                .then(argument(Lang.arg("направление"), word()).suggests(DIRS)
+                                .then(argument(Lang.arg("направление"), greedyString()).suggests(DIRS)
                                         .executes(c -> resize(c, -1, false)))))
                 .then(literal("shift")
                         .then(argument(Lang.arg("блоков"), integer(1, 100_000)).executes(c -> resize(c, 1, true))
-                                .then(argument(Lang.arg("направление"), word()).suggests(DIRS)
+                                .then(argument(Lang.arg("направление"), greedyString()).suggests(DIRS)
                                         .executes(c -> resize(c, 1, true)))))
 
                 // ---- history ----
@@ -123,16 +120,39 @@ public final class WorldEditCommands {
                         .then(argument(Lang.arg("градусы"), integer(-270, 270)).executes(WorldEditCommands::rotate)))
                 .then(literal("flip")
                         .executes(c -> flip(c, null))
-                        .then(argument(Lang.arg("ось"), word()).suggests(AXES)
+                        .then(argument(Lang.arg("ось"), greedyString()).suggests(AXES)
                                 .executes(c -> flip(c, getString(c, Lang.arg("ось"))))))
                 .then(literal("stack")
                         .then(argument(Lang.arg("раз"), integer(1, 100)).executes(c -> stack(c, null))
-                                .then(argument(Lang.arg("направление"), word()).suggests(DIRS)
+                                .then(argument(Lang.arg("направление"), greedyString()).suggests(DIRS)
                                         .executes(c -> stack(c, getString(c, Lang.arg("направление")))))))
                 .then(literal("move")
                         .then(argument(Lang.arg("блоков"), integer(1, 10_000)).executes(c -> move(c, null))
-                                .then(argument(Lang.arg("направление"), word()).suggests(DIRS)
+                                .then(argument(Lang.arg("направление"), greedyString()).suggests(DIRS)
                                         .executes(c -> move(c, getString(c, Lang.arg("направление"))))))));
+        CommandAliases.add(root, "wand", "топор");
+        CommandAliases.add(root, "pos1", "точка1");
+        CommandAliases.add(root, "pos2", "точка2");
+        CommandAliases.add(root, "desel", "снять");
+        CommandAliases.add(root, "count", "посчитать");
+        CommandAliases.add(root, "expand", "расширить");
+        CommandAliases.add(root, "contract", "сжать");
+        CommandAliases.add(root, "shift", "сдвинуть");
+        CommandAliases.add(root, "undo", "отменить");
+        CommandAliases.add(root, "redo", "повторить");
+        CommandAliases.add(root, "set", "заполнить");
+        CommandAliases.add(root, "walls", "стены");
+        CommandAliases.add(root, "faces", "грани");
+        CommandAliases.add(root, "hollow", "полость");
+        CommandAliases.add(root, "replace", "заменить");
+        CommandAliases.add(root, "copy", "копировать");
+        CommandAliases.add(root, "cut", "вырезать");
+        CommandAliases.add(root, "paste", "вставить");
+        CommandAliases.add(root, "rotate", "повернуть");
+        CommandAliases.add(root, "flip", "отразить");
+        CommandAliases.add(root, "stack", "размножить");
+        CommandAliases.add(root, "move", "переместить");
+        dispatcher.register(literal("редактор").requires(root.getRequirement()).executes(root.getCommand()).redirect(root));
     }
 
     // ================================================================== plumbing
@@ -149,7 +169,7 @@ public final class WorldEditCommands {
     private static Box prep(ServerPlayerEntity p) {
         ClaimConfig cfg = BastionClaims.config();
         if (cfg == null || !cfg.worldEdit.enabled) {
-            p.sendMessage(Fmt.text(Lang.t("&cWorldEdit выключен в конфиге.")), false);
+            p.sendMessage(Fmt.text(Lang.t("&cРедактор мира выключен в конфиге.")), false);
             return null;
         }
         if (WorldEdit.busy(p.getUuid())) {
@@ -176,7 +196,7 @@ public final class WorldEditCommands {
         Claim c = WorldEdit.foreignClaimIn(p, b.dim, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ);
         if (c == null) return true;
         p.sendMessage(Fmt.text(Lang.t("&cОбласть задевает приват &f") + c.name + Lang.t("&c (владелец &f") + c.owner + "&c)."), false);
-        p.sendMessage(Fmt.text(Lang.t("&7Если это осознанно — включи &f/claims bypass&7 и повтори.")), false);
+        p.sendMessage(Fmt.text(Lang.t("&7Если это осознанно — включи &f/приваты обход&7 и повтори.")), false);
         return false;
     }
 
@@ -205,7 +225,7 @@ public final class WorldEditCommands {
     private static int wand(CommandContext<ServerCommandSource> ctx) throws CommandSyntaxException {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         ClaimWand.give(p, BastionClaims.config());
-        p.sendMessage(Fmt.text(Lang.t("&aВыдан топор. &7ЛКМ — точка 1, ПКМ — точка 2, затем &f/we set <блок>")), false);
+        p.sendMessage(Fmt.text(Lang.t("&aВыдан топор. &7ЛКМ — точка 1, ПКМ — точка 2, затем &f/редактор заполнить <блок>")), false);
         return 1;
     }
 
@@ -251,7 +271,7 @@ public final class WorldEditCommands {
         Box b = prep(p);
         if (b == null) return 0;
         int n = getInteger(ctx, Lang.arg("блоков"));
-        String word = hasArg(ctx, Lang.t("направление")) ? getString(ctx, Lang.arg("направление")) : null;
+        String word = hasArg(ctx, Lang.arg("направление")) ? getString(ctx, Lang.arg("направление")) : null;
         Direction d = Directions.parse(p, word);
         if (d == null) {
             p.sendMessage(Fmt.text(Lang.t("&cНеизвестное направление. Можно: &f") + Directions.help()), false);
@@ -364,7 +384,7 @@ public final class WorldEditCommands {
         if (b == null) return 0;
         String[] parts = splitExpr(getString(ctx, Lang.arg("выражение")));
         if (parts == null) {
-            p.sendMessage(Fmt.text(Lang.t("&cФормат: &f/we replace <из> на <в>&c  (или &fиз>в&c). "
+            p.sendMessage(Fmt.text(Lang.t("&cФормат: &f/редактор заменить <из> на <в>&c  (или &fиз>в&c). "
                     + "&8Напр.: &fкамень на воздух")), false);
             return 0;
         }
@@ -405,10 +425,10 @@ public final class WorldEditCommands {
         Clipboard cb = Clipboard.capture(b.world, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, p.getBlockPos());
         Clipboard.put(p.getUuid(), cb);
         p.sendMessage(Fmt.text(Lang.t("&aВ буфер: &f") + cb.sizeX + "×" + cb.sizeY + "×" + cb.sizeZ
-                + " &8(" + cb.volume() + Lang.t(" блоков)&a. Встань куда надо и &f/we paste")), false);
+                + " &8(" + cb.volume() + Lang.t(" блоков)&a. Встань куда надо и &f/редактор вставить")), false);
         p.sendMessage(Fmt.text(cut
-                ? Lang.t("&8Содержимое сундуков в буфер не попадает — оно в истории вырезания (/we undo вернёт). "
-                        + "Перенести постройку вместе с вещами: /we move")
+                ? Lang.t("&8Содержимое сундуков в буфер не попадает — оно в истории вырезания (/редактор отменить вернёт). "
+                        + "Перенести постройку вместе с вещами: /редактор переместить")
                 : Lang.t("&8Содержимое сундуков не копируется.")), false);
 
         if (!cut) return 1;
@@ -420,7 +440,7 @@ public final class WorldEditCommands {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         Clipboard cb = Clipboard.get(p.getUuid());
         if (cb == null) {
-            p.sendMessage(Fmt.text(Lang.t("&cБуфер пуст. Сначала &f/we copy")), false);
+            p.sendMessage(Fmt.text(Lang.t("&cБуфер пуст. Сначала &f/редактор копировать")), false);
             return 0;
         }
         if (WorldEdit.busy(p.getUuid())) {
@@ -449,7 +469,7 @@ public final class WorldEditCommands {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         Clipboard cb = Clipboard.get(p.getUuid());
         if (cb == null) {
-            p.sendMessage(Fmt.text(Lang.t("&cБуфер пуст. Сначала &f/we copy")), false);
+            p.sendMessage(Fmt.text(Lang.t("&cБуфер пуст. Сначала &f/редактор копировать")), false);
             return 0;
         }
         int deg = ((getInteger(ctx, Lang.arg("градусы")) % 360) + 360) % 360;
@@ -464,7 +484,7 @@ public final class WorldEditCommands {
             return 0;
         }
         Clipboard.put(p.getUuid(), cb.rotated(r));
-        p.sendMessage(Fmt.text(Lang.t("&aБуфер повёрнут на &f") + deg + Lang.t("°&a. Вставить: &f/we paste")), false);
+        p.sendMessage(Fmt.text(Lang.t("&aБуфер повёрнут на &f") + deg + Lang.t("°&a. Вставить: &f/редактор вставить")), false);
         return 1;
     }
 
@@ -472,7 +492,7 @@ public final class WorldEditCommands {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         Clipboard cb = Clipboard.get(p.getUuid());
         if (cb == null) {
-            p.sendMessage(Fmt.text(Lang.t("&cБуфер пуст. Сначала &f/we copy")), false);
+            p.sendMessage(Fmt.text(Lang.t("&cБуфер пуст. Сначала &f/редактор копировать")), false);
             return 0;
         }
         String axis = axisWord == null ? null : axisWord.trim().toLowerCase(Locale.ROOT);
@@ -585,25 +605,6 @@ public final class WorldEditCommands {
         // The contents move with the blocks: a base moved three blocks over
         // used to arrive with every chest empty.
         if (!guard(p, b)) return 0;
-        // A builder's move writes the target through the build-mode filter; a
-        // refused block would vanish from the source and never arrive, with
-        // whatever it held. Refuse the whole move up front instead.
-        if (!ProtectionService.isOp(p) && MaxCoreBridge.isBuilding(p)) {
-            BlockPos.Mutable c = new BlockPos.Mutable();
-            for (int y = b.minY; y <= b.maxY; y++) {
-                for (int z = b.minZ; z <= b.maxZ; z++) {
-                    for (int x = b.minX; x <= b.maxX; x++) {
-                        BlockState st = b.world.getBlockState(c.set(x, y, z));
-                        if (!st.isAir() && !MaxCoreBridge.mayUseBlock(p, st)) {
-                            p.sendMessage(Fmt.text(Lang.t("&cВ области есть блок, который в режиме стройки ставить нельзя: &f")
-                                    + BlockNames.name(st.getBlock()) + "&c (" + x + " " + y + " " + z
-                                    + Lang.t("). Перенос отменён — иначе он бы пропал.")), false);
-                            return 0;
-                        }
-                    }
-                }
-            }
-        }
         Clipboard src = Clipboard.capture(b.world, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ,
                 new BlockPos(b.minX, b.minY, b.minZ), true);
         // Its undo carries whatever is in the moved containers then back to where they stood.
@@ -674,14 +675,6 @@ public final class WorldEditCommands {
                     + Lang.t("&c. Примеры: &fкамень&7, &fвоздух&7, &fдинамит&7, &fстекло&7, &fземля")), false);
             return null;
         }
-        // The Russian name has already become a real block by this point, so the
-        // build-mode rules are checked against the block id, not the wording.
-        if (!MaxCoreBridge.mayUseBlock(p, st)) {
-            p.sendMessage(Fmt.text(Lang.t("&cВ режиме стройки этот блок недоступен: &f") + name), false);
-            p.sendMessage(Fmt.text(Lang.t("&7Строительные блоки — можно, руда, механизмы и"
-                    + " хранилища — нет.")), false);
-            return null;
-        }
         return st;
     }
 
@@ -700,21 +693,21 @@ public final class WorldEditCommands {
     }
 
     private static int help(ServerPlayerEntity p) {
-        p.sendMessage(Fmt.text(Lang.t("&6▎ WorldEdit &7— работает с выделением топора &8(только операторы)")), false);
-        p.sendMessage(Fmt.text(Lang.t("&e Выделение: &f/we wand &8· &fpos1 &8· &fpos2 &8· &fdesel &8· &fcount")), false);
-        p.sendMessage(Fmt.text(Lang.t("&f  /we expand <n> [куда] &8· &fcontract &8· &fshift &8· &fexpand vert")), false);
-        p.sendMessage(Fmt.text(Lang.t("&e Заливка: &f/we set <блок> &8· &freplace <из> на <в>")), false);
-        p.sendMessage(Fmt.text(Lang.t("&f  /we walls <блок> &8(4 стены) &8· &ffaces <блок> &8(все 6) &8· &fhollow")), false);
-        p.sendMessage(Fmt.text(Lang.t("&e Буфер: &f/we copy &8· &fcut &8· &fpaste &8(&fpaste все&8 — с воздухом)")), false);
-        p.sendMessage(Fmt.text("&f  /we rotate 90|180|270 &8· &fflip x|z|y"), false);
-        p.sendMessage(Fmt.text(Lang.t("&f  /we stack <раз> [куда] &8· &fmove <блоков> [куда]")), false);
-        p.sendMessage(Fmt.text(Lang.t("&e История: &f/we undo [шагов] &8· &fredo [шагов] &8(помнит ")
+        p.sendMessage(Fmt.text(Lang.t("&6▎ Редактор мира &7— работает с выделением топора &8(только операторы)")), false);
+        p.sendMessage(Fmt.text(Lang.t("&e Выделение: &f/редактор топор &8· &fточка1 &8· &fточка2 &8· &fснять &8· &fпосчитать")), false);
+        p.sendMessage(Fmt.text(Lang.t("&f  /редактор расширить <блоков> [куда] &8· &fсжать &8· &fсдвинуть &8· &fрасширить высота")), false);
+        p.sendMessage(Fmt.text(Lang.t("&e Заливка: &f/редактор заполнить <блок> &8· &fзаменить <из> на <в>")), false);
+        p.sendMessage(Fmt.text(Lang.t("&f  /редактор стены <блок> &8(4 стены) &8· &fграни <блок> &8(все 6) &8· &fполость")), false);
+        p.sendMessage(Fmt.text(Lang.t("&e Буфер: &f/редактор копировать &8· &fвырезать &8· &fвставить &8(&fвставить все&8 — с воздухом)")), false);
+        p.sendMessage(Fmt.text("&f  /редактор повернуть 90|180|270 &8· &fотразить x|z|y"), false);
+        p.sendMessage(Fmt.text(Lang.t("&f  /редактор размножить <раз> [куда] &8· &fпереместить <блоков> [куда]")), false);
+        p.sendMessage(Fmt.text(Lang.t("&e История: &f/редактор отменить [шагов] &8· &fповторить [шагов] &8(помнит ")
                 + BastionClaims.config().worldEdit.undoDepth + Lang.t(" шагов)")), false);
         p.sendMessage(Fmt.text(Lang.t("&8  Содержимое сундуков, текст табличек и спавнеры: при затирании не выпадают,"
-                + " /we undo возвращает их; /we move переносит вместе с блоками. copy/paste/stack их не копируют — это был бы дюп.")), false);
-        p.sendMessage(Fmt.text(Lang.t("&8  &f/we undo 5&8 — откатить пять последних операций разом.")), false);
+                + " /редактор отменить возвращает их; /редактор переместить переносит вместе с блоками. Копирование, вставка и размножение не создают копий содержимого.")), false);
+        p.sendMessage(Fmt.text(Lang.t("&8  &f/редактор отменить 5&8 — откатить пять последних операций разом.")), false);
         p.sendMessage(Fmt.text(Lang.t("&8Направления: ") + Directions.help() + Lang.t(". Без указания — куда смотришь.")), false);
-        p.sendMessage(Fmt.text(Lang.t("&8Блоки — по-русски («камень», «динамит»), английские id тоже работают.")), false);
+        p.sendMessage(Fmt.text(Lang.t("&8Блоки — по-русски («камень», «динамит»), английские обозначения тоже работают.")), false);
         return 1;
     }
 

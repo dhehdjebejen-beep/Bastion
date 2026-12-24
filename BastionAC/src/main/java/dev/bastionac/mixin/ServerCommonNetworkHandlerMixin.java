@@ -1,101 +1,72 @@
 package dev.bastionac.mixin;
 
 import dev.bastionac.BastionAC;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.minecraft.network.ClientConnection;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.network.packet.c2s.common.CommonPongC2SPacket;
-import net.minecraft.network.packet.s2c.play.EntityVelocityUpdateS2CPacket;
-import net.minecraft.network.packet.s2c.play.ExplosionS2CPacket;
 import net.minecraft.server.network.ServerCommonNetworkHandler;
 import net.minecraft.server.network.ServerPlayNetworkHandler;
 import net.minecraft.server.network.ServerPlayerEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Watches outgoing velocity/explosion packets addressed to a player: the
- * knockback they encode becomes a measured movement allowance, so legitimate
- * knockback, TNT, wind charges and fishing-rod pulls never trip Speed/Fly.
+ * Watches outgoing velocity/explosion/respawn packets addressed to a player:
+ * the knockback they encode becomes a measured movement allowance, so
+ * legitimate knockback, TNT, wind charges and fishing-rod pulls never trip
+ * Speed/Fly, and live respawn packets stay synchronized with PlayerData and
+ * Telemetry.
  */
 @Mixin(ServerCommonNetworkHandler.class)
 public abstract class ServerCommonNetworkHandlerMixin {
 
-    /**
-     * The info shield (3.3.1): every outgoing packet passes here once, and what
-     * a client may know of others is trimmed before it leaves — see
-     * {@link dev.bastionac.core.InfoShield}.
-     */
-    @ModifyVariable(method = "send(Lnet/minecraft/network/packet/Packet;Lio/netty/channel/ChannelFutureListener;)V",
-            at = @At("HEAD"), argsOnly = true)
-    private Packet<?> bastionac$shield(Packet<?> packet) {
-        if (!((Object) this instanceof ServerPlayNetworkHandler handler) || handler.player == null) return packet;
-        return dev.bastionac.core.Guard.call("info shield", () -> dev.bastionac.core.InfoShield.rewrite(handler.player, packet), packet);
-    }
-
-    @Inject(method = "sendPacket", at = @At("HEAD"))
-    private void bastionac$onSendPacket(Packet<?> packet, CallbackInfo ci) {
-        if (!((Object) this instanceof ServerPlayNetworkHandler handler)) return;
-        ServerPlayerEntity target = handler.player;
-        if (target == null || !BastionAC.enabled()) return;
-        dev.bastionac.core.Guard.run("outgoing packet", () -> bastionac$sent(target, packet));
-    }
-
-    /**
-     * Both sendPacket and direct send calls reach this overload exactly once. Record the
-     * existing velocity event here, including bundled motion; the checks retain their own
-     * original hooks above/below. This cannot reconstruct motion missing from older files.
-     */
-    @Inject(method = "send(Lnet/minecraft/network/packet/Packet;Lio/netty/channel/ChannelFutureListener;)V",
-            at = @At("HEAD"))
-    private void bastionac$recordSentVelocity(Packet<?> packet, io.netty.channel.ChannelFutureListener listener,
-                                             CallbackInfo ci) {
-        if (!((Object) this instanceof ServerPlayNetworkHandler handler)) return;
-        ServerPlayerEntity target = handler.player;
-        if (target == null || !BastionAC.enabled()) return;
-        dev.bastionac.core.Guard.run("velocity telemetry", () ->
-                dev.bastionac.telemetry.VelocityPackets.visit(packet, target.getId(),
-                        (vec, explosion) -> dev.bastionac.telemetry.Telemetry.velocity(target, vec, explosion)));
-    }
-
-    private static void bastionac$sent(ServerPlayerEntity target, Packet<?> packet) {
-        dev.bastionac.core.EntityKnowledge.onSent(target.getUuid(), packet);
-
-        if (packet instanceof EntityVelocityUpdateS2CPacket velocity) {
-            if (velocity.getEntityId() == target.getId()) {
-                BastionAC.grantVelocity(target, velocity.getVelocity());
-            }
-        } else if (packet instanceof ExplosionS2CPacket explosion) {
-            explosion.playerKnockback().ifPresent(vec -> {
-                BastionAC.grantVelocity(target, vec);
+    /** Observe only the actual send, including replacements from other hooks. */
+    @WrapOperation(method = "send(Lnet/minecraft/network/packet/Packet;Lio/netty/channel/ChannelFutureListener;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/network/ClientConnection;send(Lnet/minecraft/network/packet/Packet;Lio/netty/channel/ChannelFutureListener;Z)V"))
+    private void bastionac$send(ClientConnection connection, Packet<?> packet,
+                                io.netty.channel.ChannelFutureListener listener, boolean flush, Operation<Void> original) {
+        ServerPlayerEntity target = (Object) this instanceof ServerPlayNetworkHandler handler ? handler.player : null;
+        var server = BastionAC.server();
+        if (target == null || server == null || !BastionAC.enabled()) {
+            original.call(connection, packet, listener, flush);
+            return;
+        }
+        // Rewrites can query entities and chunks. Never read a world from an IO worker
+        // or block that worker waiting for the server to complete a send.
+        boolean main = server.isOnThread();
+        Packet<?> wire = main ? dev.bastionac.core.Guard.call("info shield",
+                () -> dev.bastionac.core.InfoShield.rewrite(target, packet), packet) : packet;
+        original.call(connection, wire, listener, flush);
+        if (main) {
+            dev.bastionac.core.OutgoingPackets.sent(target, wire);
+        } else if (!server.isStopping() && dev.bastionac.core.OutgoingPackets.observed(wire)) {
+            server.execute(() -> {
+                if (BastionAC.server() == server && !target.isRemoved() && target.networkHandler == (Object) this
+                        && target.networkHandler.isConnectionOpen()
+                        && server.getPlayerManager().getPlayer(target.getUuid()) == target)
+                    dev.bastionac.core.OutgoingPackets.sent(target, wire);
             });
-            BastionAC.noteExplosion(target);
-        }
-    }
-
-    // Anti-KB transaction (KnockbackVerifier): the ping goes out right behind
-    // the velocity packet it belongs to, never in front of it.
-    @Inject(method = "sendPacket", at = @At("TAIL"))
-    private void bastionac$afterSendPacket(Packet<?> packet, CallbackInfo ci) {
-        if (!((Object) this instanceof ServerPlayNetworkHandler handler)) return;
-        if (handler.player == null || !BastionAC.enabled()) return;
-        if (packet instanceof EntityVelocityUpdateS2CPacket || packet instanceof ExplosionS2CPacket) {
-            dev.bastionac.core.Guard.run("outgoing packet", () -> BastionAC.afterPacketSent(handler.player));
         }
     }
 
     /**
-     * Every brand payload, in both phases (the configuration handler is a
-     * ServerCommonNetworkHandler too): BrandSpoof judges how many arrived and
-     * whether they agree, not only the last string.
+     * Brand and channel-registration payloads during configuration (and any
+     * non-overriding common handler). {@code order = 900} runs before Fabric
+     * Networking API's cancellable handler ({@code order = 1000}) consumes
+     * {@code minecraft:register} / {@code minecraft:unregister} / {@code c:register}.
      */
-    @Inject(method = "onCustomPayload", at = @At("HEAD"))
+    @Inject(method = "onCustomPayload", at = @At("HEAD"), order = 900)
     private void bastionac$onCustomPayload(net.minecraft.network.packet.c2s.common.CustomPayloadC2SPacket packet,
                                            CallbackInfo ci) {
+        Object conn = ((CommonNetworkHandlerAccessor) this).bastionac$connection();
         if (packet.payload() instanceof net.minecraft.network.packet.BrandCustomPayload brand) {
-            dev.bastionac.core.BrandLedger.note(((CommonNetworkHandlerAccessor) this).bastionac$connection(),
-                    brand.brand());
+            dev.bastionac.core.BrandLedger.note(conn, brand.brand());
+        } else {
+            dev.bastionac.core.ChannelLedger.notePayload(conn, packet.payload());
         }
     }
 
@@ -109,7 +80,16 @@ public abstract class ServerCommonNetworkHandlerMixin {
             dev.bastionac.telemetry.Telemetry.pong(handler.player, packet.getParameter());
             return;
         }
-        BastionAC.onPong(handler.player, packet.getParameter());
+        var server = BastionAC.server();
+        var data = BastionAC.data(handler.player);
+        if (server == null || data == null || !data.kbAwaitPong || packet.getParameter() != data.kbPingId) return;
+        // Movement is applied by PacketApplyBatcher, not the general task queue.
+        // Vanilla ignores pongs, so explicitly enqueue this one in the same FIFO.
+        if (!server.isOnThread()) data.arrivals.stamp(packet, System.currentTimeMillis());
+        net.minecraft.network.NetworkThreadUtils.forceMainThread(packet, handler, server.getPacketApplyBatcher());
+        if (handler.player.networkHandler == handler && !handler.player.isRemoved())
+            dev.bastionac.core.KnockbackVerifier.onPong(handler.player, data, packet.getParameter(),
+                    data.arrivals.arrivalOf(packet, System.currentTimeMillis()));
     }
 
     /**

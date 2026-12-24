@@ -7,7 +7,7 @@ import dev.bastionclaims.util.Lang;
 import net.minecraft.server.network.ServerPlayerEntity;
 
 /**
- * Small stable entry point for other mods (e.g. MaxCore's sidebar). Kept
+ * Small stable entry point for external mods. Kept
  * dependency-free on purpose so it can be reached by reflection without a
  * compile-time link:
  * {@code Class.forName("dev.bastionclaims.api.ClaimApi").getMethod("statusLine", ServerPlayerEntity.class)}.
@@ -86,9 +86,8 @@ public final class ClaimApi {
 
     /**
      * Name of the claim covering a raw position, or {@code null} when the block
-     * is unclaimed. Position-based (not player-based) so другие моды can check a
-     * region they care about — e.g. MaxCore verifying that the labour camp is
-     * actually protected.
+     * is unclaimed. Position-based (not player-based) so other mods can check a
+     * region they care about.
      */
     public static String claimNameAt(String dim, int x, int y, int z) {
         Claim c = ClaimManager.claimAt(dim, x, y, z);
@@ -116,7 +115,7 @@ public final class ClaimApi {
         return player == null ? 0L : dev.bastionclaims.core.ClaimService.maxBlocksFor(player);
     }
 
-    /** Opens the claims menu — lets the МАХ app link straight into this mod. */
+    /** Opens the claims menu for a player. */
     public static void openMenu(ServerPlayerEntity player) {
         dev.bastionclaims.gui.ClaimMenu.open(player);
     }

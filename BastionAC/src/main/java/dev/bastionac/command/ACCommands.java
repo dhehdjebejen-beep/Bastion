@@ -1,12 +1,16 @@
 package dev.bastionac.command;
 
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.DoubleArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.LongArgumentType;
 import dev.bastionac.BastionAC;
 import dev.bastionac.core.Alerts;
 import dev.bastionac.core.CheckType;
 import dev.bastionac.core.Lang;
 import dev.bastionac.core.PlayerData;
 import dev.bastionac.gui.ACPanel;
+import dev.bastionac.replay.ReplayManager;
 import net.minecraft.server.command.CommandManager;
 import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.server.network.ServerPlayerEntity;
@@ -15,11 +19,12 @@ import net.minecraft.text.Text;
 import java.util.Map;
 
 import static com.mojang.brigadier.arguments.StringArgumentType.getString;
+import static com.mojang.brigadier.arguments.StringArgumentType.string;
 import static com.mojang.brigadier.arguments.StringArgumentType.word;
 import static net.minecraft.server.command.CommandManager.argument;
 import static net.minecraft.server.command.CommandManager.literal;
 
-/** Admin commands: /bac alerts | shield | status <ник> | reload | version. */
+/** Staff commands under /bac share the same permission check. */
 public final class ACCommands {
 
     public static void register(CommandDispatcher<ServerCommandSource> dispatcher) {
@@ -107,13 +112,37 @@ public final class ACCommands {
                     ctx.getSource().sendFeedback(() -> Text.literal(sb.toString()), false);
                     return 1;
                 }))
+                .then(literal("replay")
+                        .executes(ctx -> {
+                            ctx.getSource().sendFeedback(() -> Text.literal("§b/bac replay <дело | файл.btl.gz> [секунды]"
+                                    + "\n§7Например, /bac replay 5R 10 или /bac argus replay 5C"
+                                    + "\n§7ПКМ по предмету — управление. /bac replay stop — выход и возврат."), false);
+                            return 1;
+                        })
+                        .then(literal("stop").executes(ctx -> {
+                            boolean stopped = ReplayManager.stop(ctx.getSource().getPlayerOrThrow());
+                            ctx.getSource().sendFeedback(() -> Text.literal(stopped
+                                    ? "§a[Повтор] Просмотр завершён" : "§7[Повтор] Просмотр не запущен"), false);
+                            return stopped ? 1 : 0;
+                        }))
+                        .then(literal("jump").then(argument("ms", LongArgumentType.longArg(0)).executes(ctx ->
+                                ReplayManager.jump(ctx.getSource().getPlayerOrThrow(), LongArgumentType.getLong(ctx, "ms")))))
+                        .then(literal("flags").then(argument("page", IntegerArgumentType.integer(1)).executes(ctx ->
+                                ReplayManager.flags(ctx.getSource().getPlayerOrThrow(), IntegerArgumentType.getInteger(ctx, "page")))))
+                        .then(argument("caseIdOrFile", string())
+                                .executes(ctx -> ReplayManager.start(ctx.getSource().getPlayerOrThrow(), getString(ctx, "caseIdOrFile"), 0))
+                                .then(argument("offsetSec", DoubleArgumentType.doubleArg(0)).executes(ctx ->
+                                        ReplayManager.start(ctx.getSource().getPlayerOrThrow(), getString(ctx, "caseIdOrFile"),
+                                                Math.round(DoubleArgumentType.getDouble(ctx, "offsetSec") * 1000))))))
                 .then(literal("argus")
                         .executes(ctx -> {
                             dev.bastionac.gui.ArgusMenu.open(ctx.getSource().getPlayerOrThrow());
                             return 1;
                         })
+                        .then(literal("replay").then(argument("id", string()).executes(ctx ->
+                                ReplayManager.start(ctx.getSource().getPlayerOrThrow(), getString(ctx, "id"), 0))))
                         .then(literal("case").then(argument("id", word()).executes(ctx -> {
-                            dev.bastionac.gui.ArgusMenu.openCase(ctx.getSource().getPlayerOrThrow(), getString(ctx, "id"));
+                            dev.bastionac.gui.ArgusMenu.openCaseFromCommand(ctx.getSource().getPlayerOrThrow(), getString(ctx, "id"));
                             return 1;
                         })))
                         .then(literal("status").executes(ctx -> {

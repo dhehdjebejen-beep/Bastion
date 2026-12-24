@@ -68,19 +68,49 @@ public final class Telemetry {
     private static volatile long lastErrorLogMs;
 
     /** Per-player bookkeeping that is not part of the encoded stream. */
-    private static final class Track {
-        volatile int pingId;
-        volatile long pingSentMs;
+    static final class Track {
+        static final int IN_FLIGHT = 8;
+        final int[] inflightIds = new int[IN_FLIGHT];
+        final long[] inflightSentMs = new long[IN_FLIGHT];
+        int inflightCursor;
+        volatile long lastPingSentMs;
         /** The last three transaction round trips (ms) and when the newest came back; -1 = none yet. */
         final int[] rtt = {-1, -1, -1};
         volatile long rttAtMs;
         boolean mounted;
         /** Recently attacked entities: id → last attack tick. */
         final Map<Integer, Long> targets = new LinkedHashMap<>();
+        /** Last server tick when this player attacked or took damage (adaptive ping). */
+        volatile long lastCombatTick = -10_000L;
         /** Exposure of the block about to be broken (BEFORE event → AFTER event). */
         long pendingBreakPos = Long.MIN_VALUE;
         int pendingBreakExposed;
-        boolean clientSent;
+        int recordedProtocol = Integer.MIN_VALUE;
+
+        synchronized void recordPingSent(int id, long now) {
+            inflightIds[inflightCursor] = id;
+            inflightSentMs[inflightCursor] = now;
+            inflightCursor = (inflightCursor + 1) % IN_FLIGHT;
+            lastPingSentMs = now;
+        }
+
+        synchronized boolean hasInflightPing(int id) {
+            for (int i = 0; i < IN_FLIGHT; i++) {
+                if (inflightIds[i] == id && inflightSentMs[i] > 0L) return true;
+            }
+            return false;
+        }
+
+        synchronized int consumePong(int id, long now) {
+            for (int i = 0; i < IN_FLIGHT; i++) {
+                if (inflightIds[i] == id && inflightSentMs[i] > 0L) {
+                    int measured = (int) Math.min(60_000, Math.max(0, now - inflightSentMs[i]));
+                    inflightSentMs[i] = 0L;
+                    return measured;
+                }
+            }
+            return -1;
+        }
     }
 
     private Telemetry() {}
@@ -107,6 +137,7 @@ public final class Telemetry {
     }
 
     public static void shutdown() {
+        TRACK.clear();
         for (UUID id : new ArrayList<>(OPEN.keySet())) closeWriter(id);
         TelemetryIO.drain(5_000);
     }
@@ -122,9 +153,9 @@ public final class Telemetry {
         } catch (Throwable t) {
             error("attach-ping", t);
         }
+        closeWriter(id);   // a stale writer from a half-finished disconnect
         if (!enabled()) return;
         try {
-            closeWriter(id);   // a stale writer from a half-finished disconnect
             String name = p.getGameProfile().name();
             long now = System.currentTimeMillis();
             String safe = name.replaceAll("[^A-Za-z0-9_]", "_");
@@ -137,7 +168,10 @@ public final class Telemetry {
             h.addProperty("start", now);
             h.addProperty("ac", BastionAC.VERSION);
             h.addProperty("mc", "1.21.11");
-            h.addProperty("protocol", dev.bastionac.core.ClientVersion.protocolOf(id));
+            PlayerData data = BastionAC.data(p);
+            h.addProperty("protocol", data != null ? data.clientProtocol : dev.bastionac.core.ClientVersion.protocolOf(id));
+            h.addProperty("signedProtocol", true);
+            h.addProperty("waterSurface", true);
             w.header(h.toString());
             w.life(now, LIFE_WORLD, worldOf(p), p.getX(), p.getY(), p.getZ());
             OPEN.put(id, w);
@@ -148,8 +182,8 @@ public final class Telemetry {
     }
 
     public static void detach(UUID id) {
-        closeWriter(id);
         TRACK.remove(id);
+        closeWriter(id);
     }
 
     private static void closeWriter(UUID id) {
@@ -186,25 +220,45 @@ public final class Telemetry {
 
     // ---------------------------------------------------------------- per tick
 
+    /** Marks that the player engaged in any combat (PvP or PvE, dealing or taking damage). */
+    public static void markCombat(ServerPlayerEntity p, long serverTick) {
+        if (p == null) return;
+        Track tr = TRACK.get(p.getUuid());
+        if (tr != null) tr.lastCombatTick = serverTick;
+    }
+
+    /** Adaptive ping interval: base in calm play, halved (2x rate) for 5s after any combat. */
+    static int adaptivePingInterval(int baseTicks, long serverTick, long lastCombatTick) {
+        if (baseTicks <= 0) return 0;
+        boolean inCombat = (serverTick - lastCombatTick) <= 100L;
+        return inCombat ? Math.max(5, baseTicks / 2) : baseTicks;
+    }
+
     public static void tick(MinecraftServer srv, long tick) {
-        if (OPEN.isEmpty()) return;
+        if (TRACK.isEmpty()) return;
         ACConfig.TelemetryCfg cfg = BastionAC.config().telemetry;
         long now = System.currentTimeMillis();
         for (ServerPlayerEntity p : srv.getPlayerManager().getPlayerList()) {
             SessionWriter w = OPEN.get(p.getUuid());
-            if (w == null) continue;
             try {
-                w.serverTick(now);
                 Track tr = TRACK.get(p.getUuid());
+                if (tr != null && cfg.pingIntervalTicks > 0) {
+                    int interval = adaptivePingInterval(cfg.pingIntervalTicks, tick, tr.lastCombatTick);
+                    if (interval > 0
+                            && (tick + (p.getUuid().hashCode() & 0x7FFF)) % interval == 0
+                            && (now - tr.lastPingSentMs >= 200L)) {
+                        var data = BastionAC.data(p);
+                        if (w != null || data != null && dev.bastionac.core.ClientVersion.legacy(data.clientProtocol))
+                            ping(p, tr, now);
+                    }
+                }
+                if (w == null) continue;
+                w.serverTick(now);
                 int phase = (int) ((tick + (p.getUuid().hashCode() & 0x7FFF)) % 20);
                 if (phase == 0) state(srv, p, w, tick, now);
                 if (tr != null) {
                     vehicle(p, w, tr, now);
                     if (cfg.recordTargets && !tr.targets.isEmpty()) targets(p, w, tr, tick, now);
-                    if (cfg.pingIntervalTicks > 0
-                            && (tick + (p.getUuid().hashCode() & 0x7FFF)) % cfg.pingIntervalTicks == 0) {
-                        ping(p, tr, now);
-                    }
                 }
                 if ((tick + (p.getUuid().hashCode() & 0x7FFF)) % 100 == 0 || w.pending() > 256 * 1024) {
                     TelemetryIO.append(w, w.drain());
@@ -213,7 +267,7 @@ public final class Telemetry {
                 error("tick", t);
             }
         }
-        if (tick % (20 * 60 * 15) == 0) runJanitor();
+        if (!OPEN.isEmpty() && tick % (20 * 60 * 15) == 0) runJanitor();
     }
 
     private static void state(MinecraftServer srv, ServerPlayerEntity p, SessionWriter w, long tick, long now) {
@@ -313,15 +367,14 @@ public final class Telemetry {
         // Random, like the knockback pings (3.5 beta): a fixed prefix let a
         // cheat answer these at once and hold everything else back.
         int id = java.util.concurrent.ThreadLocalRandom.current().nextInt();
-        tr.pingId = id;
-        tr.pingSentMs = now;
+        tr.recordPingSent(id, now);
         p.networkHandler.sendPacket(new CommonPingS2CPacket(id));
     }
 
-    /** True when this is the ping the telemetry last sent this player. */
+    /** True when this is one of our recent in-flight telemetry pings for this player. */
     public static boolean isOurPing(ServerPlayerEntity p, int id) {
         Track tr = p == null ? null : TRACK.get(p.getUuid());
-        return tr != null && tr.pingId == id && tr.pingSentMs > 0;
+        return tr != null && tr.hasInflightPing(id);
     }
 
     // ---------------------------------------------------------------- movement hooks
@@ -374,10 +427,11 @@ public final class Telemetry {
         if (w != null) w.teleportConfirm(arrivalMs, id, valid);
     }
 
-    public static void correction(ServerPlayerEntity p, int reason, double cx, double cy, double cz, int blockAtFeet) {
+    public static void correction(ServerPlayerEntity p, int reason, double cx, double cy, double cz,
+                                  double sx, double sy, double sz, int blockAtFeet) {
         SessionWriter w = w(p);
         if (w != null) {
-            w.correction(System.currentTimeMillis(), reason, cx, cy, cz, p.getX(), p.getY(), p.getZ(), blockAtFeet);
+            w.correction(System.currentTimeMillis(), reason, cx, cy, cz, sx, sy, sz, blockAtFeet);
         }
     }
 
@@ -572,6 +626,7 @@ public final class Telemetry {
     }
 
     public static void damage(ServerPlayerEntity p, float amount, String type, int attackerId) {
+        if (p != null && amount > 0) markCombat(p, BastionAC.serverTick());
         SessionWriter w = w(p);
         if (w != null) w.damage(System.currentTimeMillis(), amount, type, attackerId);
     }
@@ -599,12 +654,13 @@ public final class Telemetry {
     /** Sends an on-demand ping probe when no transaction RTT sample has arrived yet. */
     public static void probePing(ServerPlayerEntity p) {
         if (p == null || p.networkHandler == null) return;
-        Track tr = TRACK.computeIfAbsent(p.getUuid(), k -> new Track());
+        Track tr = TRACK.get(p.getUuid());
+        if (tr == null) return;
         synchronized (tr.rtt) {
             if (tr.rtt[0] >= 0) return;
         }
         long now = System.currentTimeMillis();
-        if (tr.pingSentMs <= 0L || now - tr.pingSentMs > 2_000L) {
+        if (tr.lastPingSentMs <= 0L || now - tr.lastPingSentMs > 2_000L) {
             ping(p, tr, now);
         }
     }
@@ -613,10 +669,12 @@ public final class Telemetry {
 
     public static void pong(ServerPlayerEntity p, int id) {
         Track tr = p == null ? null : TRACK.get(p.getUuid());
-        if (tr == null || id != tr.pingId || tr.pingSentMs <= 0L) return;
+        if (tr == null) return;
         long now = System.currentTimeMillis();
-        int rtt = (int) Math.min(60_000, Math.max(0, now - tr.pingSentMs));
-        tr.pingSentMs = 0L;
+        int rtt = tr.consumePong(id, now);
+        if (rtt < 0) return;
+        PlayerData d = BastionAC.data(p);
+        if (d != null) d.noteProbe(now, rtt);
         SessionWriter w = w(p);
         if (w != null) w.pong(now, rtt);
         synchronized (tr.rtt) {
@@ -677,29 +735,39 @@ public final class Telemetry {
     }
 
     public static void keepAlive(ServerPlayerEntity p, int rttMs) {
+        long now = System.currentTimeMillis();
+        PlayerData d = p == null ? null : BastionAC.data(p);
+        if (d != null) d.noteNetworkRtt(now, rttMs);
         SessionWriter w = w(p);
-        if (w != null) w.keepAlive(System.currentTimeMillis(), rttMs);
+        if (w != null) w.keepAlive(now, rttMs);
     }
 
     /** Brand known (a few seconds in): the identity record. */
     public static void clientInfo(ServerPlayerEntity p, String brand) {
         SessionWriter w = w(p);
         Track tr = p == null ? null : TRACK.get(p.getUuid());
-        if (w == null || tr == null || tr.clientSent) return;
-        tr.clientSent = true;
+        if (w == null || tr == null) return;
+        var data = BastionAC.data(p);
+        int protocol = data != null ? data.clientProtocol : dev.bastionac.core.ClientVersion.protocolOf(p.getUuid());
+        if (tr.recordedProtocol == protocol) return;
         try {
             var o = p.getClientOptions();
-            List<String> channels = new ArrayList<>();
+            Object conn = null;
             try {
-                var ids = net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.getSendable(p);
-                if (ids != null) for (var c : ids) channels.add(c.toString());
+                conn = ((dev.bastionac.mixin.CommonNetworkHandlerAccessor) p.networkHandler).bastionac$connection();
             } catch (Throwable ignored) {
             }
-            w.client(System.currentTimeMillis(), brand == null ? "?" : brand,
-                    dev.bastionac.core.ClientVersion.protocolOf(p.getUuid()),
+            java.util.Collection<net.minecraft.util.Identifier> ids = null;
+            try {
+                ids = net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.getSendable(p);
+            } catch (Throwable ignored) {
+            }
+            List<String> channels = new ArrayList<>(dev.bastionac.core.ChannelLedger.merged(conn, ids, false));
+            w.client(System.currentTimeMillis(), brand == null ? "?" : brand, protocol,
                     o == null ? "" : o.language(), o == null ? 0 : o.viewDistance(),
                     o == null ? 0 : o.mainArm().ordinal(), o == null ? 0 : o.playerModelParts(),
                     o == null ? 0 : o.particleStatus().ordinal(), channels);
+            tr.recordedProtocol = protocol;
         } catch (Throwable t) {
             error("client", t);
         }
@@ -707,9 +775,43 @@ public final class Telemetry {
 
     // ---------------------------------------------------------------- anti-cheat hooks
 
+    public static void interactCtx(ServerPlayerEntity p, long arrivalMs, int mask) {
+        if (mask == 0) return;
+        SessionWriter w = w(p);
+        if (w != null) w.interactCtx(arrivalMs > 0 ? arrivalMs : System.currentTimeMillis(), mask);
+    }
+
     public static void flag(ServerPlayerEntity p, String check, double vl, String details) {
         SessionWriter w = w(p);
-        if (w != null) w.flag(System.currentTimeMillis(), check, vl, details);
+        if (w == null) return;
+        long now = System.currentTimeMillis();
+        var world = p.getEntityWorld();
+        if (!world.getServer().isOnThread()) {
+            w.flag(now, check, vl, details);
+            return;
+        }
+        BlockPos center = p.getBlockPos();
+        try {
+            w.flag(now, check, vl, details, center.asLong(), () -> terrain(world, center));
+        } catch (RuntimeException e) {
+            error("terrain", e);
+        }
+    }
+
+    private static int[] terrain(World world, BlockPos center) {
+        int[] cells = new int[TERRAIN_CELLS];
+        BlockPos.Mutable pos = new BlockPos.Mutable();
+        int i = 0;
+        for (int x = -TERRAIN_RADIUS; x <= TERRAIN_RADIUS; x++) {
+            for (int y = -TERRAIN_RADIUS; y <= TERRAIN_RADIUS; y++) {
+                for (int z = -TERRAIN_RADIUS; z <= TERRAIN_RADIUS; z++) {
+                    pos.set(center.getX() + x, center.getY() + y, center.getZ() + z);
+                    cells[i++] = world.isChunkLoaded(pos.getX() >> 4, pos.getZ() >> 4)
+                            ? Block.getRawIdFromState(world.getBlockState(pos)) : -1;
+                }
+            }
+        }
+        return cells;
     }
 
     public static void acAction(UUID id, int kind, String text) {

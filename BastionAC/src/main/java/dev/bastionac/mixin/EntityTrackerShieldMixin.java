@@ -1,6 +1,7 @@
 package dev.bastionac.mixin;
 
 import dev.bastionac.core.EspShield;
+import dev.bastionac.replay.ReplayManager;
 import net.minecraft.entity.Entity;
 import net.minecraft.server.network.ServerPlayerEntity;
 import org.spongepowered.asm.mixin.Final;
@@ -28,6 +29,12 @@ public abstract class EntityTrackerShieldMixin implements EspShield.Recheck {
     @Inject(method = "updateTrackedStatus(Lnet/minecraft/server/network/ServerPlayerEntity;)V",
             at = @At("HEAD"), cancellable = true)
     private void bastionac$espShield(ServerPlayerEntity player, CallbackInfo ci) {
+        // Other spectators can normally follow a spectator across the world.
+        if (this.entity instanceof ServerPlayerEntity viewer && viewer != player && ReplayManager.watching(viewer)) {
+            this.stopTracking(player);
+            ci.cancel();
+            return;
+        }
         if (this.entity == player || !dev.bastionac.core.Guard.call("esp shield", () -> EspShield.judges(this.entity), false)) return;
         // On a failure the viewer is let through: vanilla tracking, as without the shield.
         if (!dev.bastionac.core.Guard.call("esp shield", () -> EspShield.allowed(player, this.entity), true)) {

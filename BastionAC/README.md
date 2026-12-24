@@ -7,6 +7,36 @@ mod. It started as a targeted answer to **Meteor** and its forks and grew into a
 general engine; version 2.24 added a full pass over **Wurst 7**, built from that
 client's own source and defaults.
 
+## Publication policy from January 1
+
+Starting **January 1**, public releases of Bastion on GitHub will gradually be trimmed in selected server-side checks, features, and model accuracy for security reasons. Public updates will also become less frequent and published with a longer delay. For full-build installation or commercial server inquiries, contact the author: [@dhehdjebejen-beep](https://github.com/dhehdjebejen-beep).
+
+## New in 4.4
+
+- **Refactored Argus engines (`lab-4.4`, `98` features + `sig`):**
+  - added `AimKinematics`, `ClickDynamics`, `CombatBursts`, and `Physical` shared geometric/physics analyzers;
+  - paired holdout comparison vs `4.2` across two independent worlds: `ordinary` alerts **`1 358 → 1 463 / 1 536`**, `TOGGLER` **`65 → 156 / 192`**, **`0 / 1 192` false positives** (max honest score `0.226` with norms, `0.320` cold);
+  - background `Analysis.run` throughput improved by **`-61.2%`** (`123.37 ms → 47.87 ms` mean across 50 sessions / `4.73M` records).
+- **Live detection & network hardening:**
+  - `HitboxHistory.trackMob` adds lightweight lag-compensation tracking for recently attacked mobs (PvE reach) using internal tick clocks;
+  - adaptive `CommonPing` interval (`20` ticks calm / `10` ticks in combat) with an **8-slot in-flight ring buffer** in `Telemetry.Track` so high-ping players never drop overlapping pongs;
+  - expanded `PacketFeatures.pingGap` median window buffer (`32 → 128`) for combat-rate pings;
+  - universal phase-coherent periodic clicker detection in `RhythmTracker` (remains observe-only by default);
+  - live `detect_matrix` benchmark (16 bots, 2 cores): **`12/12` live detection, `0/4` FP, `P99 57.47 ms`** vs `7/12` and `149.71 ms` for Grim 2.3.74 ([report](BENCHMARK.md)).
+
+## New in 4.2
+
+- **Private packet-only 3D replay (`/bac replay`):**
+  - `/bac replay <caseId | file> [sec]` and the `[▶ 3D-повтор]` button inside `/bac argus case <id>` let staff inspect recorded sessions directly in-world on a vanilla client without modifying the real world;
+  - renders a private viewer-only scene (`MannequinEntity` with poses and swings, look ray, target hitbox outline, virtual block updates from `R_TERRAIN_SNAP`/`R_PLACE`/`R_BROKEN`, color-coded trail, BossBar, ActionBar, and a 9-slot playback/flag-jump/camera hotbar) with clean inventory and block rollback on exit.
+- **Telemetry v2 (`TelemetryFormat.VERSION = 2`):**
+  - full backward compatibility with v1 `.btl.gz` streams;
+  - `R_INTERACT_CTX` (3 bytes on non-zero masks, `0` bytes on normal ticks) records `WALLS`, `INTERACT_WALLS`, `AIR_PLACE`, `ENTITY_PREDICT`, and `CRIT_NO_FALL` context bits;
+  - `R_TERRAIN_SNAP` records a compact RLE `9×9×9` block snapshot around the player on `R_FLAG` with a `10` s per-player cooldown.
+- **Argus expansion & `lab-4.2.0` calibration (`73` weights, `0/705` holdout false alerts):**
+  - added behavioral and context features (`pkt.order_dups`, `world.place_bridge`, `world.place_center_hit`, `world.fast_place`, `world.auto_action`, `move.step_up`, `move.water_walk`, `inv.auto_totem`, `cmb.no_swing`, `cmb.use_attack`, `cmb.multi_target`, `cmb.walls`, `world.interact_walls`, `world.air_place`, `cmb.entity_predict`, `cmb.criticals_fake`);
+  - hardened `move.air_turn` against post-stall packet bursts, gated uncorroborated `cmb.reach` when target track history is absent, and fixed bed-sleep displacement and tool-swap mining timing (`mine.break_early`).
+
 ## New in 4.1
 
 - **Argus 4.1 movement & anti-hunger detectors (`Features.ALL`: 64 features, 7 hard):**

@@ -56,6 +56,7 @@ public final class LinkCommands {
 
         // The verdict verbs, each in the spellings staff actually type.
         verdict(root, LinkVerdict.TRUSTED, "доверять", "доверить", "trust");
+        verdict(root, LinkVerdict.FAMILY, "семья", "family");
         verdict(root, LinkVerdict.WATCH, "наблюдать", "watch");
         verdict(root, LinkVerdict.ALT, "мульти", "alt");
         verdict(root, LinkVerdict.NEW, "сброс", "reset");
@@ -68,6 +69,12 @@ public final class LinkCommands {
                     .executes(ctx -> bulk(ctx, LinkVerdict.TRUSTED, ""))
                     .then(argument(Lang.arg("заметка"), greedyString())
                             .executes(ctx -> bulk(ctx, LinkVerdict.TRUSTED, getString(ctx, Lang.arg("заметка")))))));
+        }
+        for (String word : new String[]{"семья-все", "семья-всё", "family-all"}) {
+            root.then(literal(word).then(argument(Lang.arg("ник"), word())
+                    .executes(ctx -> bulk(ctx, LinkVerdict.FAMILY, ""))
+                    .then(argument(Lang.arg("заметка"), greedyString())
+                            .executes(ctx -> bulk(ctx, LinkVerdict.FAMILY, getString(ctx, Lang.arg("заметка")))))));
         }
 
         for (String word : new String[]{"удалить", "delete", "remove"}) {

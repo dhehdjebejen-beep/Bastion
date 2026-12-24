@@ -59,7 +59,7 @@ public final class BastionAuth implements DedicatedServerModInitializer {
 
     /**
      * Whether the twin analysis links these two accounts at LIKELY or above.
-     * Exposed for MaxCore's economy (alt-funnelling guard); false whenever
+     * Exposed for optional external economy checks; false whenever
      * authentication is not running, so an absent mod never blocks a payment.
      */
     public static boolean accountsLinked(java.util.UUID a, java.util.UUID b) {
@@ -190,7 +190,7 @@ public final class BastionAuth implements DedicatedServerModInitializer {
     }
 
     // ------------------------------------------------------------------
-    // 1.15: the staff dossier and address bans, for BastionAC's panel and MaxCore
+    // 1.15: the staff dossier and address bans, for BastionAC's panel
     // ------------------------------------------------------------------
 
     /** Dossier lines with legacy colour codes: registration, logins, every address (full from 1.15), bans. */
@@ -272,7 +272,7 @@ public final class BastionAuth implements DedicatedServerModInitializer {
      * The account's recent authentication history as flat strings, newest
      * first: {@code "<epochMillis>|<event>|<masked ip>|<detail>"}.
      *
-     * <p>Exposed for MaxCore's moderation screens, which show an operator one
+     * <p>Exposed for optional moderation screens, showing an operator one
      * player profile rather than making them read two mods' commands. The IP
      * is already masked the way the log masks it, so nothing here is more
      * revealing than what the console prints.
@@ -367,8 +367,7 @@ public final class BastionAuth implements DedicatedServerModInitializer {
                 Path dir = FabricLoader.getInstance().getConfigDir().resolve(MOD_ID);
                 Files.createDirectories(dir);
                 Path configFile = dir.resolve("config.json");
-                dev.bastionauth.core.AgreementManager.load();
-                AuthConfig cfg = AuthConfig.loadOrCreate(configFile, warning -> LOGGER.warn("{}", warning));
+                    AuthConfig cfg = AuthConfig.loadOrCreate(configFile, warning -> LOGGER.warn("{}", warning));
                 if (!Lang.use(cfg.language, w -> LOGGER.warn("{}", w))) cfg.language = Lang.code();
                 Secrets secrets = Secrets.loadOrCreate(dir.resolve("secret.key"));
                 Database db = new Database(dir.resolve("auth.db"));
@@ -423,8 +422,7 @@ public final class BastionAuth implements DedicatedServerModInitializer {
                 player instanceof ServerPlayerEntity p && isBlocked(p) ? ActionResult.FAIL : ActionResult.PASS);
         UseItemCallback.EVENT.register((player, world, hand) ->
                 player instanceof ServerPlayerEntity p && isBlocked(p)
-                        && !dev.bastionauth.core.PacketFirewall.isAgreementBookUse(p, hand)
-                        ? ActionResult.FAIL : ActionResult.PASS);
+                                ? ActionResult.FAIL : ActionResult.PASS);
         // A respawn replaces the player entity: the freeze anchor and the
         // invisibility effect must move to the new one.
         net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents.AFTER_RESPAWN.register(

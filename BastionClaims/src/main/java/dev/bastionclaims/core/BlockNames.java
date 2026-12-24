@@ -49,13 +49,13 @@ public final class BlockNames {
         Map<String, String> lang;
         try (InputStream in = BlockNames.class.getResourceAsStream("/bastionclaims/blocks_ru.json")) {
             if (in == null) {
-                BastionClaims.LOGGER.warn("blocks_ru.json not found; Russian block names disabled");
+                BastionClaims.LOGGER.warn("Файл blocks_ru.json не найден. Русские названия блоков отключены");
                 return;
             }
             Type type = new TypeToken<Map<String, String>>() {}.getType();
             lang = new Gson().fromJson(new InputStreamReader(in, StandardCharsets.UTF_8), type);
         } catch (Exception e) {
-            BastionClaims.LOGGER.error("Failed to load blocks_ru.json", e);
+            BastionClaims.LOGGER.error("Не удалось загрузить blocks_ru.json", e);
             return;
         }
         if (lang == null) return;
@@ -68,7 +68,7 @@ public final class BlockNames {
             }
         }
         DISPLAY.sort(String.CASE_INSENSITIVE_ORDER);
-        BastionClaims.LOGGER.info("BastionClaims: {} Russian block names loaded", BY_RU.size());
+        BastionClaims.LOGGER.info("Загружено русских названий блоков — {}", BY_RU.size());
     }
 
     /** Russian name, or English id/identifier, to a default block state; {@code null} if unknown. */

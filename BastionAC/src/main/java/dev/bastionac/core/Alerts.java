@@ -52,13 +52,15 @@ public final class Alerts {
         // down (kick, ban, timeout) — never let the alert itself throw.
         int ping = suspect.networkHandler == null ? 0 : suspect.networkHandler.getLatency();
 
-        BastionAC.LOGGER.warn("[ALERT] {} failed {} (VL {}): {}",
-                name, type.key, String.format("%.1f", vl), details);
+        PlayerData data = BastionAC.data(suspect);
+        String visibility = ClientVersion.observation(data != null && ClientVersion.legacy(data.clientProtocol));
+        BastionAC.LOGGER.warn("[ALERT] {}: проверка {} (VL {}): {}{}",
+                name, type.key, String.format("%.1f", vl), details, visibility);
 
         // The coordinates in the line itself, not only on hover (3.3.2).
         MutableText line = TextFmt.literal(alertPrefix + " &e" + name
                 + " &7» &f" + type.key + " &8VL &f" + String.format("%.1f", vl)
-                + " &8(" + pos.getX() + " " + pos.getY() + " " + pos.getZ() + ") &8[&bTP&8]");
+                + " &8(" + pos.getX() + " " + pos.getY() + " " + pos.getZ() + ") &8[&bTP&8]&e" + visibility);
 
         MutableText hover = TextFmt.literal(
                 Lang.t("&7Проверка: &f") + type.key + Lang.t("\n"

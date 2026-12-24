@@ -104,7 +104,7 @@ public final class Lang {
                 if (m != null) next.putAll(m);
             }
         } catch (Exception e) {
-            warn.accept("lang/" + c + ".json (bundled) could not be read: " + e.getMessage());
+            warn.accept("Не удалось прочитать встроенный словарь lang/" + c + ".json. Причина — " + e.getMessage());
         }
         Path d = dir;
         Path file = d == null ? null : d.resolve(c + ".json");
@@ -117,11 +117,11 @@ public final class Lang {
                 }
                 found = true;
             } catch (Exception e) {
-                warn.accept(file + " is not valid JSON, ignored: " + e.getMessage());
+                warn.accept("Словарь " + file + " пропущен из-за ошибки в данных. Причина — " + e.getMessage());
             }
         }
         if (!found) {
-            warn.accept("No language \"" + c + "\" (neither bundled nor in " + (d == null ? "lang/" : d) + "); keeping \"" + code + "\"");
+            warn.accept("Словарь для языка «" + c + "» не найден. Сохранён язык «" + code + "»");
             return false;
         }
         table = Map.copyOf(next);

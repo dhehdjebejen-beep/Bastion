@@ -3,6 +3,7 @@ package dev.bastionac.checks;
 import dev.bastionac.BastionAC;
 import dev.bastionac.core.Action;
 import dev.bastionac.core.CheckType;
+import dev.bastionac.core.ClientVersion;
 import dev.bastionac.core.Lang;
 import dev.bastionac.core.MathUtil;
 import dev.bastionac.core.PlayerData;
@@ -47,6 +48,7 @@ public final class MovementChecks {
      * with a wide margin (3.4): see the FOOT TELEPORT note in the move check.
      */
     static final double FOOT_TELEPORT_H = 2.0;
+    private static final net.minecraft.util.Identifier POWDER_SLOW = net.minecraft.util.Identifier.ofVanilla("powder_snow");
 
     /** Environment of the claimed position, from real collision shapes. */
     private static final class Env {
@@ -62,6 +64,7 @@ public final class MovementChecks {
         /** The feet sit exactly on a block's top face (within {@link #FACE_EPS}). */
         boolean floorFace;
         boolean liquid;
+        boolean waterSurface;
         boolean climbable;
         boolean web;
         boolean powder;
@@ -120,7 +123,7 @@ public final class MovementChecks {
 
     /**
      * A step up onto a block's edge: from the ground, or, as vanilla also steps when a fall meets
-     * a collision, in the middle of coming down. 03.11 a jump across jungle slabs came down at
+     * a collision, in the middle of coming down. prior incident a jump across jungle slabs came down at
      * 76,30, stepped onto a slab's top at 76,5, and the next jump was measured from 75,5 (HighJump 1,75).
      * Pure.
      */
@@ -135,7 +138,7 @@ public final class MovementChecks {
 
     /**
      * Whether a rise is the server's own doing: it threw the player upward since the last landing
-     * (or just before it). The throw outlasts the velocity grace: 03.11 a fall's damage echoed a
+     * (or just before it). The throw outlasts the velocity grace: prior incident a fall's damage echoed a
      * jump's 0.42 back to the client, a second 0.42 on top of the first (Spider 1.67), and an
      * explosion carried a player 2.82 up (HighJump), both a few ticks after the grace ran out. Pure.
      */
@@ -193,19 +196,21 @@ public final class MovementChecks {
         d.pendingFallDescent = 0;
         d.fallDamageRaw = 0;
         if (d.isFullyExempt(tick) || BastionAC.isServerLagging(tick) || player.isCreative() || player.isSpectator()
-                || player.isInvulnerable() || !player.isAlive()) {
+                || player.isInvulnerable() || !player.isAlive()
+                || player.hasVehicle() || player.isClimbing() || player.isTouchingWater()
+                || tick < d.vehicleGraceUntil) {
             return;
         }
         // Water put down at the last moment and scooped back up: the fall ended in water, and by the
-        // time this is settled the water is gone. Every NoFall alert of 07.11-08.11 was this clutch.
+        // time this is settled the water is gone. Every NoFall alert of prior incident was this clutch.
         if (tick - d.lastWaterBucketTick <= 20) {
             return;
         }
         // Still falling four ticks after the "landing": it was a shaft wall the
         // wide support box brushed on the way down, not a floor. Vanilla rightly
         // charged nothing, and this used to bill the player for it in mid-air
-        // (26.10: 3 HP on a drop that ended in water further down).
-        // 03.11: the wall touched every other tick kept airTicks at 1, and 8.5 blocks were billed
+        // (prior incident: 3 HP on a drop that ended in water further down).
+        // prior incident: the wall touched every other tick kept airTicks at 1, and 8.5 blocks were billed
         // in mid-air at 1.25 a tick. Moving down that fast is falling, whatever the box brushed.
         if (stillFalling(d.lastDy)) {
             return;
@@ -213,7 +218,7 @@ public final class MovementChecks {
         double safe = player.getAttributeValue(EntityAttributes.SAFE_FALL_DISTANCE);
         double mult = player.getAttributeValue(EntityAttributes.FALL_DAMAGE_MULTIPLIER);
         // Our descent and vanilla's fall distance start from different points
-        // when the fall begins at a water surface or a block edge; 26.10 one
+        // when the fall begins at a water surface or a block edge; prior incident one
         // landing measured 7.5 here against vanilla's 6.7 and was billed a
         // fourth heart. Judge the drop one block short of what we measured: a
         // NoFall still saves whole hearts on any fall worth cheating on.
@@ -400,7 +405,7 @@ public final class MovementChecks {
                 d.resetMovement(packet.getX(player.getX()), packet.getY(player.getY()), packet.getZ(player.getZ()));
                 return Action.NONE;
             }
-            if (tick - d.lastFreezeResyncTick >= 2) {
+            if (player.networkHandler != null && tick - d.lastFreezeResyncTick >= 2) {
                 d.lastFreezeResyncTick = tick;
                 player.networkHandler.requestTeleport(d.freezeX, d.freezeY, d.freezeZ, player.getYaw(), player.getPitch());
             }
@@ -433,7 +438,7 @@ public final class MovementChecks {
                     d.resetMovement(packet.getX(player.getX()), packet.getY(player.getY()), packet.getZ(player.getZ()));
                     return Action.NONE;
                 }
-                if (tick - d.lastFreezeResyncTick >= 5) {
+                if (player.networkHandler != null && tick - d.lastFreezeResyncTick >= 5) {
                     d.lastFreezeResyncTick = tick;
                     d.internalSetbackTeleport = true;
                     try {
@@ -499,7 +504,7 @@ public final class MovementChecks {
                 double iatStd = d.burstIatStd(general.blinkBurstOverdraw + 4);
                 d.resetBurst();
                 d.blinkTokens = 0; // restart the bucket after a verdict
-                // 08.11: all 261 alerts of the week came after the tick ends had stopped for as long
+                // prior incident: all 261 alerts of the week came after the tick ends had stopped for as long
                 // as the moves — a stalled connection whose backlog TCP hands over in one piece.
                 if (iatStd < general.blinkMaxIatStdMs && !d.netStalledNear(arrived)) {
                     d.blinkStreak++;
@@ -518,10 +523,12 @@ public final class MovementChecks {
         }
 
         if (!packet.changesPosition()) {
+            stationaryGround(d, packet.isOnGround());
             // A look-only packet is a tick spent standing where the last one ended:
             // a client cannot hide from the knockback replay by not reporting position.
-            dev.bastionac.core.KnockbackVerifier.onMove(player, d, player.getX(), player.getY(), player.getZ(),
-                    packet.isOnGround() && d.lastEnvSupport);
+            if (movementExempt) d.clearKbVerify();
+            else dev.bastionac.core.KnockbackVerifier.onMove(player, d, player.getX(), player.getY(), player.getZ(),
+                    d.lastGroundBacked);
             // A packet with no position that claims the ground while the player
             // is visibly falling. A vanilla client in a fall moves every tick,
             // so its packets always carry a position; "OnGroundOnly(true)" in
@@ -627,7 +634,7 @@ public final class MovementChecks {
         boolean footTeleport = onFoot && hDist > footLimit;
         if (hDist > bigMoveLimit || dy > bigMoveLimit || -dy > descentAllow || footTeleport) {
             // The server is waiting for a teleport to be confirmed: vanilla throws this position
-            // away and the player has not moved at all. 04.11 a client fell 9 blocks in chunks that
+            // away and the player has not moved at all. prior incident a client fell 9 blocks in chunks that
             // had not arrived, the way back was stuck in the network for 18 s, and each packet of it
             // standing there read as a nine-block jump. A cheat gains nothing from this window.
             if (d.outstandingTeleports() > 0) return finish(player, d, Action.NONE, tick);
@@ -718,11 +725,11 @@ public final class MovementChecks {
         // support box reaches half a block down: landing on a wall's 1.5-high
         // arm or a snow layer from the corner of the start box left support
         // set by the floor underneath and the landing unrecognised (HighJump
-        // 1,75 at a desert village wall and on a snowy slope, 02.11 12:13/12:41).
+        // 1,75 at a desert village wall and on a snowy slope, prior incident).
         if ((!env.support || !env.groundBelow) && packet.isOnGround() && newY <= d.lastY) {
             // Vanilla resolves the vertical collision with the box where the tick
             // started, then slides sideways: a landing on a block's corner can end
-            // the tick a few centimetres past the edge, on the ground. 02.11 a sprint
+            // the tick a few centimetres past the edge, on the ground. prior incident a sprint
             // jump up a slope landed on a cobblestone corner and drifted 6 cm off it;
             // the end position alone had no floor, so the landing did not count and
             // the next jump was measured from the step before (HighJump 1,88, setback).
@@ -752,6 +759,13 @@ public final class MovementChecks {
         if (general.shadowTelemetryEnabled) {
             ShadowTelemetry.recordEnvironmentScanNanos(System.nanoTime() - scanStartNanos);
         }
+        if (ClientVersion.legacy(d.clientProtocol) && !env.support && packet.isOnGround()) {
+            BlockPos below = BlockPos.ofFloored(newX, newY - .2, newZ);
+            var fluid = world.getFluidState(below);
+            env.waterSurface = fluid.isIn(net.minecraft.registry.tag.FluidTags.WATER)
+                    && world.getFluidState(below.up()).isEmpty()
+                    && Math.abs(newY - below.getY() - fluid.getHeight(world, below)) <= .15;
+        }
         if (dev.bastionac.telemetry.Telemetry.of(player.getUuid()) != null) {
             recordEnv(player, world, env, newX, newY, newZ);
         }
@@ -764,7 +778,7 @@ public final class MovementChecks {
         }
         // Anti-KB replay: one tick of the knockback, with the ground state the
         // client claimed only where the server's own scan agrees.
-        dev.bastionac.core.KnockbackVerifier.onMove(player, d, newX, newY, newZ,
+        if (!movementExempt) dev.bastionac.core.KnockbackVerifier.onMove(player, d, newX, newY, newZ,
                 packet.isOnGround() && env.support);
         d.lastGroundBacked = packet.isOnGround() && env.support;
 
@@ -772,6 +786,9 @@ public final class MovementChecks {
         d.lastGroundedOnFace = d.lastOnFloorFace && packet.isOnGround();
 
         if (movementExempt) {
+            d.lastPacketGround = packet.isOnGround();
+            d.surfaceRun = 0;
+            d.lastSurfaceMoveMs = 0;
             d.clearKbVerify();
             // Riding, gliding and riptide carry the player anywhere without a
             // footing tick, so the take-off height measured before them means
@@ -873,10 +890,10 @@ public final class MovementChecks {
         boolean speedDropGrace = tick < d.speedLimitDropGraceUntil;
 
         double avgSpeed = d.pushSpeedSampleAndAvg(hDist);
-        // КСК (13.11): its arena freezes players through the speed attribute in the duel cell and
+        // scripted arena : its arena freezes players through the speed attribute in the duel cell and
         // moves them itself (dashes, leaps, cell teleports) — the attribute-based limit means
         // nothing there and flagged the owner at 0,27 bl/tick against 0,26.
-        boolean scriptedArena = player.getEntityWorld().getRegistryKey().getValue().getNamespace().equals("ksk");
+        boolean scriptedArena = false;
         if (!scriptedArena && !speedDropGrace && !env.web && !env.powder && avgSpeed > avgLimit && hDist > groundMax * 1.1) {
             d.speedBuffer += 1;
             if (d.speedBuffer > 4) {
@@ -898,7 +915,7 @@ public final class MovementChecks {
         // are exempted so legit momentum never flags.
         // The support box reaches half a block down, so it also holds a player hopping 0,2 blocks
         // under a 2-high ceiling — sprint-jumping in a tunnel, where vanilla carries jump momentum
-        // to ~0,40 bl/tick (Speed 0,40 > 0,39, 02.11). The client must also say it stood on the
+        // to ~0,40 bl/tick (Speed 0,40 > 0,39, prior incident). The client must also say it stood on the
         // ground for both moves; a hack that lies "on ground" is still measured here.
         boolean groundStable = env.support && d.lastSupport && packet.isOnGround() && d.lastPacketGround
                 && !env.liquid && !env.entitySupport;
@@ -983,7 +1000,7 @@ public final class MovementChecks {
                             player.isSprinting(), player.getPlayerInput().sprint(), canSprintUsing);
                     double step = noSlowStep(base, d.noSlowGroundBefore, d.noSlowLastGround, dy,
                             // The jump boost follows the client's sprint; the
-                            // server's flag can lag behind it (19.10: a sprint-hop
+                            // server's flag can lag behind it (prior incident: a sprint-hop
                             // with an item, the key held, the flag off).
                             sprintingNow,
                             useSpeedAttr,
@@ -1097,7 +1114,7 @@ public final class MovementChecks {
         // the outcome NoFall did since 2.22) always gave 0, so that detector
         // never once fired.
         double dropBeforeLanding = d.fallPeakY - newY;
-        // The client stands on its own copy of a block the server refused (the spawn guard): 07.11 a
+        // The client stands on its own copy of a block the server refused (the spawn guard): prior incident a
         // player bridging by the spawn was "in the air for 26 ticks", a Spider and a NoFall.
         boolean ghostLanding = packet.isOnGround() && d.ghostUnder(tick, newX, newY, newZ) && Math.abs(newY - d.ghostTopY) < 0.05;
         boolean resting = env.support || env.liquid || env.climbable || env.web || env.powder || env.bubble || ghostLanding;
@@ -1110,7 +1127,7 @@ public final class MovementChecks {
         } else if (packet.isOnGround() && floorWithin(player, world, newX, newY, newZ, 1.0)) {
             // A sprint-hop down a slope lands for a single tick on a block edge the
             // support box misses, and the fall origin used to ride over every hop:
-            // 02.11 a run of one-block hops was billed as a 5,2-block fall (and
+            // prior incident a run of one-block hops was billed as a 5,2-block fall (and
             // charged as damage). A claimed landing with a floor within a block
             // under the feet ends the fall, as it does for vanilla. A NoFall that
             // claims the ground high in the air has no floor there and is still
@@ -1140,9 +1157,12 @@ public final class MovementChecks {
                 || tick - d.lastLevitationTick <= LEVITATION_TAIL_TICKS;
         if (player.isGliding() || player.isUsingRiptide()
                 || levitatingNow
-                || player.hasStatusEffect(StatusEffects.SLOW_FALLING)) {
+                || player.hasStatusEffect(StatusEffects.SLOW_FALLING)
+                || env.climbable || env.liquid || env.web || env.powder || env.bubble
+                || player.hasVehicle()) {
             d.fallPeakY = newY;
             d.pendingFallTick = -1;
+            d.pendingFallDescent = 0;
         }
         if (levitatingNow) {
             d.climbBaseY = Math.max(d.climbBaseY, newY);
@@ -1181,7 +1201,7 @@ public final class MovementChecks {
             d.fallTicks = Math.max(d.fallTicks + (int) Math.min(moveGap, 10), ticksForFallSpeed(-dy));
         } else if (!resting && dy < 0) {
             // A fall that began before anything was counted (a login in mid-air, the end of a grace):
-            // it is as old as its speed says. 07.11 one at 2.8 bl/tick was held to an eighth tick.
+            // it is as old as its speed says. prior incident one at 2.8 bl/tick was held to an eighth tick.
             if (d.fallTicks == 0 && d.lastDy < -0.1) d.fallTicks = ticksForFallSpeed(-d.lastDy);
             d.fallTicks += (int) Math.min(moveGap, 10);
             if (moveGap == 1 && d.fallTicks >= 3) {
@@ -1211,7 +1231,7 @@ public final class MovementChecks {
             // dropping out of. The fall is real and keeps its speed; restarting
             // the curve at zero held two players falling down a water-topped
             // shaft to the eighth tick's 0.77 while vanilla had them at the
-            // twelfth (0.84, to the hundredth) — FastFall 26.10, and a setback.
+            // twelfth (0.84, to the hundredth) — FastFall prior incident, and a setback.
             d.fallTicks = ticksForFallSpeed(-dy);
             d.fastFallBuffer = Math.max(0, d.fastFallBuffer - 0.5);
         } else {
@@ -1320,13 +1340,13 @@ public final class MovementChecks {
         // the take-off height is latched after the first report.
         // Not in Прятки worlds: props are blocks sent to the clients only, so a
         // player who hops onto a disguised hider stands on air for the server.
-        boolean propWorld = player.getEntityWorld().getRegistryKey().getValue().getNamespace().equals("hideseek");
+        boolean propWorld = false;
         if (!footing && dy > 0.0 && !player.isGliding() && !player.isUsingRiptide() && !propWorld) {
             double maxGain = 1.35;
             StatusEffectInstance jb = player.getStatusEffect(StatusEffects.JUMP_BOOST);
             if (jb != null) maxGain += (jb.getAmplifier() + 1) * 2.0;
             // The client stands on a floor right under its feet (a slab, a stair): that is where this
-            // jump starts, whatever the footing scan read (06.11: walking up a slab staircase, "2,00").
+            // jump starts, whatever the footing scan read (prior incident: walking up a slab staircase, "2,00").
             if (packet.isOnGround() && floorWithin(player, world, newX, newY, newZ, 0.6)) d.climbBaseY = newY;
             double base = d.climbBaseY;
             // Towering into a refused cell (someone's claim, a spawn guard):
@@ -1455,19 +1475,24 @@ public final class MovementChecks {
         // Floating at the surface a vanilla client is IN the water (env.liquid)
         // and never on the ground; lily pads, boats and frost-walker ice are
         // solid support. What is left is the module.
+        boolean surface = ClientVersion.legacy(d.clientProtocol) && claimedGround && env.waterSurface && env.liquid
+                && !packet.horizontalCollision() && now >= arrivedAt && now - arrivedAt <= 150
+                && !env.support && !env.groundBelow && !env.floorFace && !env.entitySupport && !env.iceBelow
+                && !env.climbable && !env.web && !env.powder && !env.bubble && !player.isSwimming()
+                && !player.hasVehicle() && !player.isUsingItem() && !ghostLanding && !velocityActive
+                && tick >= d.bounceGraceUntil && tick >= d.serverMoveGraceUntil && glidePingMs <= 250;
+        boolean surfaceConfirmed = surfaceRun(d, arrivedAt, surface, hDist, dy);
         if (claimedGround && !env.support && !env.liquid && !player.hasVehicle()
                 && fluidBelow(world, newX, newY, newZ)) {
             d.jesusBuffer += 1;
-            if (d.jesusBuffer > 5) {
-                d.jesusBuffer = 2;
-                boolean mitigate = BastionAC.flag(player, d, CheckType.JESUS,
-                        String.format(Lang.t("стоит на воде (onGround над жидкостью, dy=%.2f)"), dy));
-                if (mitigate || BastionAC.instantSetback(d)) {
-                    action = Action.max(action, Action.SETBACK);
-                }
-            }
         } else {
             d.jesusBuffer = Math.max(0, d.jesusBuffer - 0.5);
+        }
+        if (surfaceConfirmed || d.jesusBuffer > 5) {
+            if (!surfaceConfirmed) d.jesusBuffer = 2;
+            boolean mitigate = BastionAC.flag(player, d, CheckType.JESUS,
+                    String.format(Lang.t("стоит на воде (onGround над жидкостью, dy=%.2f)"), dy));
+            if (mitigate || BastionAC.instantSetback(d)) action = Action.max(action, Action.SETBACK);
         }
 
         // ---------------- ANTIHUNGER (reverse ground spoof) ----------------
@@ -1516,6 +1541,7 @@ public final class MovementChecks {
         if (env.groundBelow) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_GROUND_BELOW;
         if (env.floorFace) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_FLOOR_FACE;
         if (env.liquid) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_LIQUID;
+        if (env.waterSurface) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_WATER_SURFACE;
         if (env.climbable) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_CLIMBABLE;
         if (env.web) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_WEB;
         if (env.powder) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_POWDER;
@@ -1538,6 +1564,17 @@ public final class MovementChecks {
         if (player.hasStatusEffect(StatusEffects.LEVITATION)) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_LEVITATION;
         if (player.hasStatusEffect(StatusEffects.SLOW_FALLING)) b |= dev.bastionac.telemetry.TelemetryFormat.ENV_SLOW_FALLING;
         BlockState ground = world.getBlockState(BlockPos.ofFloored(x, y - 0.5000001, z));
+        if (player.getFrozenTicks() > 0 && !player.inPowderSnow && !env.powder && !ground.isAir() && env.support) {
+            var speed = player.getAttributeInstance(EntityAttributes.MOVEMENT_SPEED);
+            if (speed != null && !speed.hasModifier(POWDER_SLOW)) {
+                double additive = speed.getBaseValue();
+                for (var mod : speed.getModifiers()) {
+                    if (mod.operation() == net.minecraft.entity.attribute.EntityAttributeModifier.Operation.ADD_VALUE)
+                        additive += mod.value();
+                }
+                b |= dev.bastionac.telemetry.TelemetryFormat.frostBits(player.getFreezingScale(), additive);
+            }
+        }
         BlockState feet = world.getBlockState(BlockPos.ofFloored(x, y, z));
         if (ground.getBlock().getVelocityMultiplier() < 1.0f || feet.getBlock().getVelocityMultiplier() < 1.0f
                 || ground.getBlock().getJumpVelocityMultiplier() < 1.0f) {
@@ -1548,7 +1585,7 @@ public final class MovementChecks {
         // Anything that can shove the player (other players, mobs, boats) — on
         // the ground too: in a dense flock the sheep push a player standing
         // still, and Argus read those ticks as "speeding up with no keys held"
-        // (10.6 % on an honest session of 19.10, 3.5 beta). The probe is the
+        // (10.6 % on an honest session of prior incident, 3.5 beta). The probe is the
         // player's own box widened by 0.3 on the ground, where shoving needs contact.
         double reach = env.support ? 0.3 : 0.6;
         if (!world.getOtherEntities(player, player.getBoundingBox().expand(reach, 0.3, reach),
@@ -1664,28 +1701,29 @@ public final class MovementChecks {
     }
 
     public static void timerArrival(ServerPlayerEntity player, PlayerData d, long nowMs, boolean tickEnd) {
-        if (d.authFrozen || d.isFullyExempt(BastionAC.serverTick())) {
-            d.timer.requestReset();
-            d.timerBuffer = 0;
-            return;
-        }
-        if (tickEnd) d.noteTickEnd(nowMs);
-        int kind = d.tickEndKind;
         // Tick ends from the first one on, before the client's version is known as well: the switch
         // of clocks used to start the balance from zero right after the login, and a slow connection
-        // still delivering the ticks of the queue read as a timer (08.11, five of six alerts).
-        boolean tickClock = kind != 2;
-        if (tickEnd != tickClock) return;
+        // still delivering the ticks of the queue read as a timer (prior incident, five of six alerts).
         var g = BastionAC.config().general;
-        double balance = d.timer.onTick(nowMs, g.timerLagBankMs);
+        double ahead = timerOverdraw(d, nowMs, tickEnd, d.isFullyExempt(BastionAC.serverTick()), g);
+        if (ahead <= 0) return;
+        var srv = BastionAC.server();
+        if (srv != null) srv.execute(() -> timerVerdict(player, d, ahead, tickEnd, nowMs));
+    }
+
+    /** Arrival-thread decision, also usable by offline replay without a Minecraft server. */
+    public static double timerOverdraw(PlayerData d, long nowMs, boolean tickEnd, boolean fullyExempt,
+                                       dev.bastionac.config.ACConfig.General g) {
+        if (!d.recordTimerArrival(nowMs, tickEnd, fullyExempt, g.timerLagBankMs)) return 0;
+        double balance = d.timer.balance();
         if (balance >= -g.timerMaxAheadMs) {
             if (balance >= 0) d.timerBuffer = Math.max(0, d.timerBuffer - 0.01);
-            return;
+            return 0;
         }
+        if (tickEnd && d.recoverTimerLag(nowMs)) return 0;
         double ahead = -balance;
         d.timer.settle();
-        var srv = BastionAC.server();
-        if (srv != null) srv.execute(() -> timerVerdict(player, d, ahead, tickClock));
+        return ahead;
     }
 
     /** Pure decision helper for player timer bursts: single moderate spikes buffer, heavy or repeated ones flag. */
@@ -1696,7 +1734,16 @@ public final class MovementChecks {
         return true;
     }
 
-    private static void timerVerdict(ServerPlayerEntity player, PlayerData d, double aheadMs, boolean tickClock) {
+    /** The server may receive the validated RTT response after the overdraw was queued. */
+    public static boolean shouldFlagTimer(PlayerData d, double aheadMs, long arrivedMs) {
+        if (d.provenTimerLag(arrivedMs)) {
+            d.timerBuffer = 0;
+            return false;
+        }
+        return shouldFlagTimer(d, aheadMs);
+    }
+
+    private static void timerVerdict(ServerPlayerEntity player, PlayerData d, double aheadMs, boolean tickClock, long arrivedMs) {
         if (player.isRemoved() || BastionAC.data(player) != d) return;
         long tick = BastionAC.serverTick();
         if (player.isCreative() || player.isSpectator() || BastionAC.isAuthFrozen(player)) {
@@ -1709,7 +1756,7 @@ public final class MovementChecks {
             d.timerBuffer = 0;
             return;
         }
-        if (!shouldFlagTimer(d, aheadMs)) return;
+        if (!shouldFlagTimer(d, aheadMs, arrivedMs)) return;
         if (BastionAC.flag(player, d, CheckType.TIMER, String.format(java.util.Locale.ROOT,
                 Lang.t("клиент обогнал реальное время на %.0f мс (%s)"), aheadMs,
                 tickClock ? Lang.t("по концам тиков") : Lang.t("по пакетам движения")))) {
@@ -1799,6 +1846,28 @@ public final class MovementChecks {
         final double toleranceBelow = 0.0625; // packet rounding / vanilla ground epsilon
         final double toleranceAbove = 0.03125;
         return collision.maxY >= feetY - toleranceBelow && collision.maxY <= feetY + toleranceAbove;
+    }
+
+    /** Rotation and ground-only updates change the claim but cannot create a supporting surface. */
+    static void stationaryGround(PlayerData d, boolean claimed) {
+        d.surfaceRun = 0;
+        d.lastSurfaceMoveMs = 0;
+        d.lastGroundBacked = claimed && d.lastEnvSupport;
+        d.lastGroundedOnFace = claimed && d.lastOnFloorFace;
+        d.lastPacketGround = claimed;
+    }
+
+    /** Separate wet-contact path; a broken run never feeds the dry signature. */
+    static boolean surfaceRun(PlayerData d, long arrived, boolean eligible, double horizontal, double dy) {
+        long dt = arrived - d.lastSurfaceMoveMs;
+        d.lastSurfaceMoveMs = eligible ? arrived : 0;
+        if (!eligible || !d.timelyProbe(arrived) || !dev.bastionac.core.PacketCadence.surfaceStride(dt, horizontal, dy)) {
+            d.surfaceRun = 0;
+            return false;
+        }
+        if (++d.surfaceRun < 10) return false;
+        d.surfaceRun = 0;
+        return true;
     }
 
     /** A liquid right under the feet (JESUS): the block the player would be standing on, or the one below. */

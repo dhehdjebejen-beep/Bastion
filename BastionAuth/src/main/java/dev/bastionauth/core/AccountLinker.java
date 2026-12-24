@@ -34,7 +34,7 @@ import java.util.Map;
  *       mod channels: 20 points. Same mod set, likely same install.</li>
  *   <li><b>Same IP (HMAC)</b> — 25 points. A CGNAT tower shares an IP across
  *       hundreds of households, so an IP alone must never convict.</li>
- *   <li><b>Same typed address</b> — no points (08.11): 126 of 130 sightings typed the
+ *   <li><b>Same typed address</b> — no points : 126 of 130 sightings typed the
  *       same address, so it was five points for nearly every pair.</li>
  *   <li><b>Name similarity</b> — Levenshtein ≤ 2 on a 3+ char stem (the
  *       "builder / builderr" pattern): 15 points.</li>
@@ -45,7 +45,7 @@ import java.util.Map;
  *       joiner's fingerprint exists): +40.</li>
  * </ul>
  *
- * <p>08.11, after the review of the ledger: a profile that three or more accounts share is
+ * <p>prior incident, after the review of the ledger: a profile that three or more accounts share is
  * nobody's in particular and counts for nothing; "registered right after" counts only next to a
  * device or a launcher; an address surfaces candidates on its own, and the same address with a
  * near-identical name, or with a registration right after the other account's last visit from it,
@@ -68,7 +68,7 @@ public final class AccountLinker {
         }
 
         public static Weights defaults() {
-            // 22.11: clientUuid lowered 70 -> 45 so a static non-nil UUID bundled
+            // prior incident: clientUuid lowered 70 -> 45 so a static non-nil UUID bundled
             // in a cracked launcher never creates a link on its own without a second signal.
             return new Weights(60, 25, 15, 20, 40, 35, 45, 20, 0);
         }
@@ -135,7 +135,7 @@ public final class AccountLinker {
     static final int MASS_CLIENT_UUID = 6;
 
     /**
-     * A launcher id that is no id at all (1.15, 12.11). Pirate launchers send the nil UUID
+     * A launcher id that is no id at all (1.15, prior incident). Pirate launchers send the nil UUID
      * {@code 00000000-0000-0000-0000-000000000000} for everybody: worth 70 points, it linked three
      * strangers as "likely" alts of one another.
      */
@@ -224,7 +224,7 @@ public final class AccountLinker {
     }
 
     /**
-     * The same decision for the referral bonus the state pays (MaxCore's
+     * The same decision for the referral bonus the state pays (external
      * microloan limit used to ask this too; it now respects trust).
      * {@link LinkVerdict#TRUSTED} is deliberately ignored here:
      * it says the two accounts may deal with <em>each other</em> (pay, trade,
@@ -391,7 +391,7 @@ public final class AccountLinker {
                 boolean sameDevice = deviceSeen.containsKey(cand);
                 boolean sameProfile = profileSeen.containsKey(cand);
                 boolean sameClientUuid = clientUuidSeen.containsKey(cand);
-                // 22.11: if both accounts carry a real (non-placeholder) launcher UUID
+                // prior incident: if both accounts carry a real (non-placeholder) launcher UUID
                 // and none of the candidate's launcher UUIDs match ours, they are two
                 // distinct installs/PCs — a shared /24 + identical client options
                 // (e.g. fabric + ru_ru + 20 chunks) must not link them as the same device.
@@ -431,7 +431,7 @@ public final class AccountLinker {
                 }
                 long timingAnchor = lastSeenOnDevice > 0 ? lastSeenOnDevice : row.createdAt();
                 // "Registered right after" only means something next to a machine in common: next to a
-                // shared everyday profile it was true of nearly any two players (08.11).
+                // shared everyday profile it was true of nearly any two players .
 
                 String candidateName = row.username() == null
                         ? "?" + row.uuid().substring(0, 8) : row.username();

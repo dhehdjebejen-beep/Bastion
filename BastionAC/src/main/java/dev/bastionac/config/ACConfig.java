@@ -79,7 +79,8 @@ public final class ACConfig {
     /** Movement exploits and packets no client can send: mitigated at once even in proactive mode. */
     public static final java.util.List<String> ALWAYS_MITIGATE_DEFAULT = java.util.List.of(
             "speed", "fly", "spider", "timer", "bigmove", "nofall", "jesus", "step", "fastfall",
-            "vehicle", "blink", "packetorder", "badrotation", "entitypredict", "airplace", "interactwalls");
+            "vehicle", "blink", "packetorder", "badrotation", "entitypredict", "airplace", "interactwalls",
+            "scaffold", "cps");
 
     public static final class General {
         /** Ops receive in-game alerts by default (each admin can /bac alerts off). */
@@ -135,8 +136,8 @@ public final class ACConfig {
          * Timer by balance: the most credit a pause can buy. A network stall
          * of up to this long followed by its burst is never a flag; a longer
          * one is simply capped. Three seconds used to be enough, until a mobile
-         * connection stalled for 4,3 s on 04.11: the 1,7 s the cap took away
-         * came out as a timer, and as a ban. 08.11 two stalls of 10,5 s did the same
+         * connection stalled for 4,3 s on prior incident: the 1,7 s the cap took away
+         * came out as a timer, and as a ban. prior incident two stalls of 10,5 s did the same
          * to the 10 s bank: now as long as the game itself waits before a time-out.
          */
         public int timerLagBankMs = 30_000;
@@ -153,7 +154,7 @@ public final class ACConfig {
          * clamp reflects that. 14 draws the line just past what a hand does
          * without a butterfly/drag technique.
          */
-        public int maxCps = 14;
+        public int maxCps = 15;
         /** Ticks of full exemption after join / respawn / dimension change. */
         public int joinGraceTicks = 60;
         /**
@@ -207,7 +208,7 @@ public final class ACConfig {
          * bump lets a release re-apply the defaults for the checks it retuned.
          * Never edit by hand: lowering it re-runs the migration.
          */
-        public int configVersion = 0;
+        public int configVersion;
         /**
          * Logs the raw geometry behind every block placement and every NoSlow
          * sample. Use it to tune a check against what a client actually sends
@@ -315,7 +316,7 @@ public final class ACConfig {
     }
 
     /** Current schema revision — see {@link General#configVersion}. */
-    public static final int CONFIG_VERSION = 20;
+    public static final int CONFIG_VERSION = 22;
 
     /** Telemetry v2: the per-session recording the analyzer and the owner read. */
     public static final class TelemetryCfg {
@@ -327,7 +328,7 @@ public final class ACConfig {
         /** One session never grows past this (a runaway client); movement stops being recorded. */
         public int maxSessionMb = 200;
         /** Our own ping every this many ticks (compared with keep-alives: ping spoof). 0 = off. */
-        public int pingIntervalTicks = 40;
+        public int pingIntervalTicks = 20;
         /** Positions of whatever the player recently hit, every tick (aim analysis). */
         public boolean recordTargets = true;
         /** 5×5×5 blocks around every valuable ore broken (X-ray analysis). */
@@ -495,7 +496,7 @@ public final class ACConfig {
          *  72h window let a banned player's ladder fully reset inside a week. */
         public int banHistoryHours = 336;
         /**
-         * The ladder, in minutes (04.11, the owner's word): almost every alert is read by a person
+         * The ladder, in minutes (prior incident, policy): almost every alert is read by a person
          * anyway, and a first automatic ban may be a bad connection.
          */
         public java.util.List<Integer> banStepsMinutes = new java.util.ArrayList<>(java.util.List.of(15, 60, 360, 1440));
@@ -504,7 +505,7 @@ public final class ACConfig {
         /** Checks whose alerts never count toward the auto-tempban (FP-prone / mod-sensitive). */
         public java.util.List<String> banExcludedChecks = new java.util.ArrayList<>(BAN_EXCLUDED_DEFAULT);
         public boolean broadcastBan = true;
-        /** A case the owner marks "cheater" bans for this long (08.11: three weeks). */
+        /** A case the owner marks "cheater" bans for this long (prior incident: three weeks). */
         public int confirmedCheatBanDays = 21;
         public String banReason = Lang.k("&cАвтоблокировка BastionAC за читы. Если это ошибка — напишите администрации.");
 
@@ -824,8 +825,21 @@ public final class ACConfig {
                     punishment.banExcludedChecks.add(key);
                 }
             }
+            if (general.configVersion < 22) {
+                // v22: double baseline CommonPing frequency (40 -> 20 ticks); Telemetry halves it again in combat.
+                if (telemetry.pingIntervalTicks == 40) telemetry.pingIntervalTicks = 20;
+            }
+            if (general.configVersion < 21) {
+                // v21 : enable immediate mitigation/auto-kick for cps and scaffold in proactive mode
+                // and align default CPS ceiling to 15.
+                if (proactive != null) {
+                    if (!proactive.alwaysMitigate.contains("cps")) proactive.alwaysMitigate.add("cps");
+                    if (!proactive.alwaysMitigate.contains("scaffold")) proactive.alwaysMitigate.add("scaffold");
+                }
+                if (general.maxCps == 14) general.maxCps = 15;
+            }
             if (general.configVersion < 20) {
-                // v20 (26.11.2026): tighten Argus reaction timers, enable PROBE burst intake,
+                // v20 : tighten Argus reaction timers, enable PROBE burst intake,
                 // confident GUILTY heavy ban steps, and anti-evasion defaults.
                 if (argus.deadlineMinutes == 15) argus.deadlineMinutes = 7;
                 if (Math.abs(proactive.banMinMinutes - 3.0) < 1e-6) proactive.banMinMinutes = 1.5;
@@ -840,15 +854,15 @@ public final class ACConfig {
                 }
             }
             if (general.configVersion < 18) {
-                // v18 (08.11.2026): a stall longer than 10 s still read as a timer.
+                // v18 : a stall longer than 10 s still read as a timer.
                 if (general.timerLagBankMs == 10_000 || general.timerLagBankMs == 3000) general.timerLagBankMs = 30_000;
             }
             if (general.configVersion < 17) {
-                // v17 (04.11.2026): a stall longer than the old 3 s bank read as a timer.
+                // v17 : a stall longer than the old 3 s bank read as a timer.
                 if (general.timerLagBankMs == 3000) general.timerLagBankMs = 10_000;
             }
             if (general.configVersion < 16) {
-                // v16 (02.11.2026): instant setbacks off again, on the owner's word. With them on,
+                // v16 : instant setbacks off again, on policy. With them on,
                 // every movement check in proactive.alwaysMitigate set a player back on its first
                 // flag, VL 1 — one false flag was enough. Now a setback waits for the check's
                 // mitigateVl, as v12 intended; thresholds and the alwaysMitigate list stay as set.
@@ -1013,7 +1027,7 @@ public final class ACConfig {
         // Never above vanilla's 50ms, or every legit player flags forever.
         general.timerMinIntervalMs = clampInt(general.timerMinIntervalMs, 10, 49);
         // 0 means the key was absent from an older config — restore the default.
-        if (general.maxCps <= 0) general.maxCps = 14;
+        if (general.maxCps <= 0) general.maxCps = 15;
         // Floor 10: below that ordinary players are flagged. Ceiling 20: the
         // vanilla client sends at most one attack per tick, so a higher limit
         // silently disables the check instead of relaxing it.

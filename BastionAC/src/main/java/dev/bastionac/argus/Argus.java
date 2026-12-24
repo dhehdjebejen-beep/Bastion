@@ -237,6 +237,12 @@ public final class Argus {
             // alert is read within seconds, not after two minutes of collecting.
             c.dueAt = Math.min(c.dueAt, now + BastionAC.config().proactive.firstLookSeconds * 1000L);
         }
+        if (!fresh && c.status == CaseFile.Status.ANALYZED
+                && (s.kind() == Signal.Kind.CHAIN_BURNED || s.kind() == Signal.Kind.AC_KICK
+                || distinctAlertChecks(c) >= 3)
+                && now - c.lastAnalyzedAt >= 5_000L) {
+            CaseLifecycle.requestNow(c, now);
+        }
         if (s.kind() == Signal.Kind.MANUAL || s.kind() == Signal.Kind.SESSION_SCAN) {
             // Asked for now: an already decided case is read again at once, not
             // in a quarter of an hour — and one being read right now is read
@@ -321,42 +327,127 @@ public final class Argus {
         return new long[]{fullFrom, now};
     }
 
+    private static final Signal.Kind[] SIGNAL_KINDS = Signal.Kind.values();
+
+    /** Numerical evidence only. A summary involving cadence cannot establish
+     * that the other checks would have generated a summary on their own.
+     * Keep the underlying alerts; never infer discarded check keys from a count. */
+    private static int independentCount(CaseFile c, Signal.Kind kind) {
+        int lifetime = c.count(kind);
+        if (lifetime <= 0) return 0;
+        boolean kick = kind == Signal.Kind.AC_KICK;
+        if (!kick && kind != Signal.Kind.PROBE_BURST && kind != Signal.Kind.CHAIN_WATCH
+                && kind != Signal.Kind.CHAIN_BURNED) return lifetime;
+        if (c.signals == null) return 0;
+        int retained = 0;
+        for (int i = Math.max(0, c.signals.size() - 60); i < c.signals.size(); i++) {
+            var e = c.signals.get(i);
+            if (e == null || !kind.name().equals(e.kind) || e.detail == null) continue;
+            if (kick ? independentKick(e.detail) : independentSummary(e.detail)) retained++;
+        }
+        return Math.min(lifetime, retained);
+    }
+
+    // These fields are compact check keys, not the translated alert description.
+    // The limit covers all check keys in a single summary, even for old case files.
+    private static boolean independentSummary(String detail) {
+        if (detail.isEmpty() || detail.length() > 1024) return false;
+        int start = 0;
+        for (int i = 0; i <= detail.length(); i++) {
+            if (i < detail.length() && detail.charAt(i) != '+') continue;
+            int end = i;
+            while (start < end && detail.charAt(start) <= ' ') start++;
+            while (end > start && detail.charAt(end - 1) <= ' ') end--;
+            if (start == end || cadenceKey(detail, start, end)) return false;
+            start = i + 1;
+        }
+        return true;
+    }
+
+    private static final dev.bastionac.core.CheckType[] CHECK_TYPES = dev.bastionac.core.CheckType.values();
+
+    static boolean independentKick(String key) {
+        if (key == null || cadenceAlert(key)) return false;
+        for (var check : CHECK_TYPES) if (check.key.equalsIgnoreCase(key)) return true;
+        return false;
+    }
+
     /** What the signals are worth before the telemetry says anything (per kind, separating distinct alert checks). */
     static double signalEvidence(CaseFile c) {
         if (c == null) return 0;
         double sum = 0;
-        for (Signal.Kind k : Signal.Kind.values()) {
+        boolean hasChain = false;
+        for (Signal.Kind k : SIGNAL_KINDS) {
             if (k == Signal.Kind.ALERT) continue;
-            int n = c.count(k);
+            int n = independentCount(c, k);
             if (n <= 0 || k.prior <= 0) continue;
+            if (k == Signal.Kind.CHAIN_WATCH || k == Signal.Kind.CHAIN_BURNED) hasChain = true;
             sum += k.prior * Math.min(3.0, 1 + Math.log(n));
         }
         int totalAlerts = c.count(Signal.Kind.ALERT);
         if (totalAlerts > 0) {
-            java.util.Map<String, Integer> alertsByCheck = new java.util.LinkedHashMap<>();
+            String[] keys = null;
+            int[] counts = null;
+            int distinct = 0;
             int keyedAlerts = 0;
+            int cadenceAlerts = 0;
             if (c.signals != null) {
-                for (CaseFile.SignalEntry e : c.signals) {
+                for (int i = Math.max(0, c.signals.size() - 60); i < c.signals.size(); i++) {
+                    var e = c.signals.get(i);
                     if (e == null || !Signal.Kind.ALERT.name().equals(e.kind)) continue;
-                    String key = checkKeyFromDetail(e.detail);
-                    if (!key.isEmpty()) {
-                        alertsByCheck.merge(key, 1, Integer::sum);
-                        keyedAlerts++;
+                    String detail = e.detail;
+                    if (detail == null) continue;
+                    int limit = Math.min(64, detail.length()), start = 0;
+                    while (start < limit && detail.charAt(start) <= ' ') start++;
+                    int end = start;
+                    while (end < limit && detail.charAt(end) > ' ' && detail.charAt(end) != ':') end++;
+                    if (start == end || end == limit && detail.length() > limit) continue;
+                    // The same cadence has its own bounded channel in the scorer.
+                    if (cadenceKey(detail, start, end)) {
+                        cadenceAlerts++;
+                        continue;
                     }
+                    // Published headers use lower-case keys. Match a repeated header
+                    // in place; preserve first-seen order for the floating-point sum.
+                    int j = 0;
+                    while (j < distinct && (keys[j].length() != end - start || !detail.startsWith(keys[j], start))) j++;
+                    if (j == distinct) {
+                        String key = detail.substring(start, end).toLowerCase(Locale.ROOT);
+                        if (cadenceAlert(key)) {
+                            cadenceAlerts++;
+                            continue;
+                        }
+                        if (keys == null) {
+                            keys = new String[6];
+                            counts = new int[6];
+                        }
+                        j = 0;
+                        while (j < distinct && !keys[j].equals(key)) j++;
+                        if (j == distinct) {
+                            keys[distinct++] = key;
+                            // Even the smaller chain bonus saturates the existing
+                            // ceiling at six keys: 6 * 0.25 + 4 * 0.30 > 2.5.
+                            if (distinct == keys.length) return 2.5;
+                        }
+                    }
+                    counts[j]++;
+                    keyedAlerts++;
                 }
             }
-            if (alertsByCheck.isEmpty()) {
+            // CaseFile keeps only the latest 60 details. Once a cadence burst has
+            // displaced entries, the lifetime count cannot identify another check.
+            if (cadenceAlerts > 0 || c.signals != null && c.signals.size() >= 60) totalAlerts = keyedAlerts;
+            if (totalAlerts <= 0) return Math.min(2.5, sum);
+            if (distinct == 0) {
                 sum += Signal.Kind.ALERT.prior * Math.min(3.0, 1 + Math.log(totalAlerts));
             } else {
-                for (int count : alertsByCheck.values()) {
-                    sum += Signal.Kind.ALERT.prior * Math.min(2.5, 1 + Math.log(count));
+                for (int j = 0; j < distinct; j++) {
+                    sum += Signal.Kind.ALERT.prior * Math.min(2.5, 1 + Math.log(counts[j]));
                 }
                 int unkeyed = totalAlerts - keyedAlerts;
                 if (unkeyed > 0) {
                     sum += Signal.Kind.ALERT.prior * Math.min(1.5, Math.log(1 + unkeyed));
                 }
-                int distinct = alertsByCheck.size();
-                boolean hasChain = c.count(Signal.Kind.CHAIN_WATCH) > 0 || c.count(Signal.Kind.CHAIN_BURNED) > 0;
                 int extra = hasChain ? Math.max(0, distinct - 2) : Math.max(0, distinct - 1);
                 sum += Math.min(1.2, 0.30 * extra);
             }
@@ -364,12 +455,16 @@ public final class Argus {
         return Math.min(2.5, sum);
     }
 
-    private static String checkKeyFromDetail(String detail) {
-        if (detail == null || detail.isBlank()) return "";
-        int sp = detail.indexOf(' ');
-        String raw = (sp > 0 ? detail.substring(0, sp) : detail).trim();
-        if (raw.endsWith(":")) raw = raw.substring(0, raw.length() - 1).trim();
-        return raw.toLowerCase(Locale.ROOT);
+    static boolean cadenceAlert(String key) {
+        return key != null && cadenceKey(key, 0, key.length());
+    }
+
+    private static boolean cadenceKey(String text, int start, int end) {
+        return switch (end - start) {
+            case 3 -> text.regionMatches(true, start, "cps", 0, 3);
+            case 9 -> text.regionMatches(true, start, "autoclick", 0, 9);
+            default -> false;
+        };
     }
 
     // ---------------------------------------------------------------- results
@@ -392,6 +487,7 @@ public final class Argus {
         c.worldSampled = out.sampled;
         c.lastError = out.error;
         c.sessionFiles = new ArrayList<>(out.files);
+        c.reducedObservation = !out.reducedFiles.isEmpty();
         c.categories.clear();
         r.categories().forEach((k, v) -> c.categories.put(k.label(), v));
         c.evidenceByKey = r.evidenceByKey();
@@ -414,7 +510,7 @@ public final class Argus {
             c.features.add(f);
         }
         c.findings = Report.findings(r, out);
-        c.verdict = verdictOf(r, cfg);
+        c.verdict = verdictOf(r, c, cfg);
         writeReport(c, out, r);
         AcJournal.write("argus-verdict", c.name, c.uuid, "argus", 0, String.format(Locale.ROOT,
                 Lang.t("дело #%s: %s, оценка %.3f — %s"), c.id, c.verdict.label(), c.score,
@@ -485,9 +581,14 @@ public final class Argus {
     }
 
     static CaseFile.Verdict verdictOf(Scorer.Result r, ACConfig.ArgusCfg cfg) {
+        return verdictOf(r, null, cfg);
+    }
+
+    static CaseFile.Verdict verdictOf(Scorer.Result r, CaseFile c, ACConfig.ArgusCfg cfg) {
         if (!r.enoughData() && r.signalEvidence() < 1.0) return CaseFile.Verdict.INSUFFICIENT;
-        if (r.score() >= cfg.guiltyScore && (r.strong() >= 2 || r.hardHit())) return CaseFile.Verdict.GUILTY;
-        if (r.score() >= cfg.suspectScore && !onlyWeakPingGapSuspect(r)) return CaseFile.Verdict.SUSPECT;
+        boolean multi = c != null && r.strong() >= 1 && multiAlertGround(r, c, cfg);
+        if (r.score() >= cfg.guiltyScore && (r.strong() >= 2 || r.hardHit() || multi)) return CaseFile.Verdict.GUILTY;
+        if (r.score() >= cfg.suspectScore && !onlyWeakPingGapSuspect(r) && !onlyWeakGcdSuspect(r)) return CaseFile.Verdict.SUSPECT;
         return r.enoughData() ? CaseFile.Verdict.CLEAN : CaseFile.Verdict.INSUFFICIENT;
     }
 
@@ -505,7 +606,8 @@ public final class Argus {
         if (!"SHADOW".equals(m) && (worse || c.action == CaseFile.Action.NONE)) {
             c.action = CaseFile.Action.NOTIFIED;
             c.actionAt = System.currentTimeMillis();
-            dev.bastionac.core.Alerts.sendArgus(c.name, UUID.fromString(c.uuid), c.id, c.verdict.label(),
+            dev.bastionac.core.Alerts.sendArgus(c.name, UUID.fromString(c.uuid), c.id,
+                    c.verdict.label() + dev.bastionac.core.ClientVersion.observation(c.reducedObservation),
                     c.verdict == CaseFile.Verdict.GUILTY, c.score, c.findings);
         }
     }
@@ -773,7 +875,7 @@ public final class Argus {
     }
 
     /**
-     * The owner's review of a case (08.11): it is read again over its whole span with the features
+     * The owner's review of a case : it is read again over its whole span with the features
      * as they are now — a label on numbers from a feature since fixed would teach the model the bug —
      * and then labelled. A confirmed cheater is banned for {@code confirmedCheatBanDays}.
      */

@@ -88,6 +88,8 @@ public final class Features {
                 "непринятый импульс при уроне", "%", 100));
         add(new Spec("cmb.hitbox_miss", Category.COMBAT, Agg.RATE, 1, 0, .05, .05, 50, 30, 1.2, false,
                 "промах луча мимо видимого хитбокса", "%", 100));
+        add(new Spec("cmb.trailing_view", Category.COMBAT, Agg.RATE, 1, .08, .055, .055, 20, 30, 1.5, false,
+                Lang.k("совпадение луча только с давним положением цели"), "%", 100));
         add(new Spec("cmb.backtrack", Category.COMBAT, Agg.RATE, 1, 0, .04, .04, 40, 20, 1.2, false,
                 "попадание только в устаревший хитбокс", "%", 100));
         add(new Spec("cmb.snap_back", Category.COMBAT, Agg.RATE, 1, 0, .02, .02, 300, 100, 1, false,
@@ -128,6 +130,26 @@ public final class Features {
                 Lang.k("аномально высокий прыжок с земли (HighJump)"), Lang.k("/ч"), 1));
         add(new Spec("move.wall_climb", Category.MOVEMENT, Agg.RATE, 1, 0, .02, .02, 6, 6, 1.2, false,
                 Lang.k("устойчивый подъём вдоль стены без лестницы и опоры"), "%", 100));
+        add(new Spec("move.water_walk", Category.MOVEMENT, Agg.RATE, 1, 0, .04, .04, 12, 8, 1, false,
+                Lang.k("движение по жидкости с флагом земли без опоры"), "%", 100));
+        add(new Spec("move.step_up", Category.MOVEMENT, Agg.PER_HOUR, 1, 0, .5, .5, .3, 0, 1, false,
+                Lang.k("подъём на блок за один тик без промежуточного движения"), Lang.k("/ч"), 1));
+        add(new Spec("world.fast_place", Category.MOVEMENT, Agg.RATE, 1, 0, .04, .04, 15, 12, 1, false,
+                Lang.k("слишком быстрая постановка разных блоков"), "%", 100));
+        add(new Spec("world.auto_action", Category.MOVEMENT, Agg.RATE, 1, 0, .025, .025, 20, 20, 1, false,
+                Lang.k("равномерный ритм добычи и постановки блоков"), "%", 100));
+        add(new Spec("world.interact_walls", Category.MOVEMENT, Agg.PER_HOUR, 1, 0, .5, .5, .3, 0, 1, false,
+                Lang.k("серии взаимодействий сквозь препятствия"), Lang.k("/ч"), 1));
+        add(new Spec("world.air_place", Category.MOVEMENT, Agg.PER_HOUR, 1, 0, .5, .5, .3, 0, 1, false,
+                Lang.k("серии попыток поставить блок без опоры"), Lang.k("/ч"), 1));
+        add(new Spec("world.place_center_hit", Category.MOVEMENT, Agg.RATE, 1, 0, .03, .03, 8, 5, 1, false,
+                Lang.k("серия попаданий точно в центр грани блока"), "%", 100));
+        add(new Spec("world.place_inside", Category.MOVEMENT, Agg.RATE, 1, 0.0, 0.005, 0.004, 15, 5, 1.6, true,
+                Lang.k("постановка блока изнутри грани (Scaffold)"), "%", 100));
+        add(new Spec("world.place_off_aim", Category.MOVEMENT, Agg.RATE, 1, 0.01, 0.03, 0.02, 30, 10, 1.2, false,
+                Lang.k("постановка блока мимо взгляда (Scaffold)"), "%", 100));
+        add(new Spec("world.place_bridge", Category.MOVEMENT, Agg.RATE, 1, 0.0, 0.05, 0.04, 3, 2, 1.3, false,
+                Lang.k("быстрая постановка блоков под ногами за невидимой гранью"), "%", 100));
 
         // Vehicles have their own server STATE stream; these supports are seconds,
         // not passenger movement packets. All remain soft because hull geometry is absent.
@@ -149,14 +171,40 @@ public final class Features {
                 Lang.k("выходы вперёд реального времени (таймер)"), Lang.k("/ч"), 1));
         add(new Spec("pkt.extra_moves", Category.PACKETS, Agg.RATE, 1, 0.0003, 0.002, 0.001, 2000, 600, 1.0, false,
                 Lang.k("лишние пакеты движения в тике"), "%", 100));
+        add(new Spec("pkt.order_dups", Category.PACKETS, Agg.RATE, 1, 0, .0005, .0005, 20, 5, 1, false,
+                Lang.k("повтор одинакового пакета взгляда в одном тике"), "%", 100));
         add(new Spec("pkt.blind_stall", Category.PACKETS, Agg.PER_HOUR, 1, 0.3, 1.0, 0.5, 0.5, 0.1, 1.0, false,
                 Lang.k("паузы движения при живом соединении (Blink)"), Lang.k("/ч"), 1));
         add(new Spec("pkt.ping_gap", Category.PACKETS, Agg.MEDIAN, 1, 0, 40, 25, 6, 3, 1.0, false,
                 Lang.k("keep-alive медленнее нашего пинга (подмена пинга)"), Lang.k(" мс"), 1));
         add(new Spec("pkt.phase_loops", Category.PACKETS, Agg.PER_HOUR, 1, 0.0, 0.5, 0.5, 0.5, 0.05, 1.2, false,
                 Lang.k("уход в блоки после пересылки блоков (Phase)"), Lang.k("/ч"), 1));
+        add(new Spec("pkt.overtakes", Category.PACKETS, Agg.MAX, 1, 0, .18, .18, 1, 1, 1.8, false,
+                Lang.k("разнесённые обгоны задержанных ответов при устойчивых часах"), "", 1));
+        add(new Spec("inv.drive_series", Category.MOVEMENT, Agg.MAX, 1, 0, 3.5, 3.5, 1, 1, 1.8, false,
+                Lang.k("подтверждённая тяга между кликами в личном инвентаре"), Lang.k(" т"), 1));
+        add(new Spec("mine.short_series", Category.MINING, Agg.MAX, 1, 0, 1, 1, 1, 1, 1.8, false,
+                Lang.k("серия досрочных завершений копки по двум часам"), "", 1));
+        add(new Spec("inv.click_motion", Category.MOVEMENT, Agg.RATE, 1, 0.02, 0.08, 0.06, 40, 12, 0.7, false,
+                Lang.k("клики по слотам инвентаря во время движения"), "%", 100));
+        add(new Spec("inv.auto_totem", Category.PACKETS, Agg.RATE, 1, 0, .055, .055, 5, 3, .9, false,
+                Lang.k("быстрая смена предмета во второй руке после урона"), "%", 100));
+        add(new Spec("rot.pitch_outside", Category.PACKETS, Agg.RATE, 1, 0.0, 0.005, 0.005, 100, 20, 0.9, false,
+                Lang.k("пакеты взгляда с наклоном за пределами ±90°"), "%", 100));
 
         // ---------------------------------------------------------- combat
+        add(new Spec("cmb.walls", Category.COMBAT, Agg.PER_HOUR, 1, 0, .5, .5, .3, 0, 1, false,
+                Lang.k("серии ударов сквозь стены"), Lang.k("/ч"), 1));
+        add(new Spec("cmb.entity_predict", Category.COMBAT, Agg.PER_HOUR, 1, 0, .5, .5, .3, 0, 1, false,
+                Lang.k("удары по целям до их появления у клиента"), Lang.k("/ч"), 1));
+        add(new Spec("cmb.criticals_fake", Category.COMBAT, Agg.PER_HOUR, 1, 0, .5, .5, .3, 0, 1, false,
+                Lang.k("серии критических ударов без падения"), Lang.k("/ч"), 1));
+        add(new Spec("cmb.no_swing", Category.COMBAT, Agg.RATE, 1, 0, .05, .05, 12, 6, 1, false,
+                Lang.k("серия ударов без взмаха руки"), "%", 100));
+        add(new Spec("cmb.use_attack", Category.COMBAT, Agg.RATE, 1, 0, .05, .05, 12, 6, 1, false,
+                Lang.k("удары во время использования предмета"), "%", 100));
+        add(new Spec("cmb.multi_target", Category.COMBAT, Agg.RATE, 1, 0, .04, .04, 10, 5, 1, false,
+                Lang.k("удары по разным целям за один тик"), "%", 100));
         add(new Spec("cmb.aim_center", Category.COMBAT, Agg.RATE, 1, 0.05, 0.06, 0.04, 40, 15, 1.2, false,
                 Lang.k("удары точно в центр хитбокса"), "%", 100));
         add(new Spec("cmb.aim_error", Category.COMBAT, Agg.MEDIAN, -1, 9, 4, 2, 40, 15, 0.8, false,
@@ -167,6 +215,10 @@ public final class Features {
                 Lang.k("удары точно в цель, какой игрок её видел (с учётом лага)"), "%", 100));
         add(new Spec("cmb.aim_lc_error", Category.COMBAT, Agg.MEDIAN, -1, 6, 3, 1.5, 30, 15, 0.8, false,
                 Lang.k("медианный промах с учётом лага"), "°", 1));
+        add(new Spec(AimKinematics.KEY, Category.COMBAT, Agg.RATE, 1, 0, .008, .008, 16, AimKinematics.MIN_BLOCKS, 1.2, false,
+                Lang.k("ранний отклик прицела на движение цели"), "", 1));
+        add(new Spec("enc.pursuit", Category.COMBAT, Agg.MAX, 1, 0, .005, .005, 1, 1, 1.8, false,
+                Lang.k("серия ранних откликов камеры в одном бою"), "", 1));
         add(new Spec("cmb.track_lag", Category.COMBAT, Agg.MEDIAN, -1, 3.5, 1.0, 0.7, 3, 2, 0.8, false,
                 Lang.k("реакция прицела на рывки цели (за вычетом пинга)"), Lang.k(" т"), 1));
         add(new Spec("cmb.track_instant", Category.COMBAT, Agg.MEDIAN, 1, 0.05, 0.08, 0.05, 3, 2, 0.8, false,
@@ -182,12 +234,22 @@ public final class Features {
                 Lang.k("худшая стычка: удары точно в центр хитбокса"), "%", 100));
         add(new Spec("enc.reach_over", Category.COMBAT, Agg.MAX, 1, 0.01, 0.05, 0.04, 1, 1, 1.0, false,
                 Lang.k("худшая стычка: удары дальше 3,1 блока"), "%", 100));
+        add(new Spec("enc.reach_tail", Category.COMBAT, Agg.MAX, 1, .015, .004, .004, 1, 1, 1.8, false,
+                Lang.k("верхний квантиль превышения дистанции по истории цели"), Lang.k("бл"), 1));
+        add(new Spec("enc.reach_series", Category.COMBAT, Agg.MAX, 1, 0, .0005, .0005, 1, 1, 1.8, false,
+                Lang.k("серия ударов за границей траектории хитбокса"), "%", 100));
+        add(new Spec("enc.aim_lock", Category.COMBAT, Agg.MAX, 1, .06, .035, .035, 1, 1, 1.8, false,
+                Lang.k("серия точных попаданий по движущейся цели"), "%", 100));
         add(new Spec("cmb.snap", Category.COMBAT, Agg.RATE, 1, 0.03, 0.05, 0.03, 40, 15, 1.0, false,
                 Lang.k("рывок прицела к цели перед ударом"), "%", 100));
         add(new Spec("cmb.rot_const", Category.COMBAT, Agg.RATE, 1, 0.02, 0.03, 0.02, 300, 100, 1.0, false,
                 Lang.k("одинаковые шаги поворота подряд (интерполяция)"), "%", 100));
         add(new Spec("cmb.gcd_off", Category.COMBAT, Agg.RATE, 1, 0.15, 0.12, 0.08, 200, 80, 0.8, false,
                 Lang.k("повороты мимо сетки чувствительности"), "%", 100));
+        add(new Spec("cmb.oscillator", Category.COMBAT, Agg.MAX, 1, 0, .08, .08, 1, 2, 1.4, false,
+                Lang.k("повторяемый ритм кликов в соседних окнах"), "", 1));
+        add(new Spec("cmb.farm_rate", Category.COMBAT, Agg.MAX, 1, 0, 1.4, 1.4, 1, 2, 1.4, false,
+                Lang.k("серия частых атак при неподвижном прицеле"), Lang.k("/с"), 1));
         // The rhythm without its pauses, on a log scale (3.3): near zero a
         // plain scale squeezes 0.04 (a machine) and 0.13 (a steady hand)
         // together. Honest hands sit around ln 0.3 ≈ −1.2. A new key, so norms
@@ -214,6 +276,12 @@ public final class Features {
                 Lang.k("взгляд ровно по 45° (бот, Baritone)"), "%", 100));
 
         // ---------------------------------------------------------- mining
+        add(new Spec("mine.range_attempt", Category.MINING, Agg.RATE, 1, 0.0, 0.03, 0.02, 50, 15, 0.8, false,
+                Lang.k("попытки добычи за пределами досягаемости"), "%", 100));
+        add(new Spec("mine.break_early", Category.MINING, Agg.RATE, 1, 0.01, 0.05, 0.04, 40, 12, 0.8, false,
+                Lang.k("завершение добычи раньше расчётного минимума"), "%", 100));
+        add(new Spec("mine.nuker_window", Category.MINING, Agg.RATE, 1, 0.0, 0.02, 0.02, 60, 23, 0.8, false,
+                Lang.k("слишком много разных блоков за секунду (Nuker)"), "%", 100));
         add(new Spec("mine.wall_breaks", Category.MINING, Agg.RATE, 1, 0.0, 0.004, 0.003, 150, 30, 1.6, true,
                 Lang.k("ломание блоков, закрытых со всех сторон"), "%", 100));
         add(new Spec("mine.hidden_probe", Category.MINING, Agg.RATE, 1, 0, .01, .01, 20, 15, 1.2, false,

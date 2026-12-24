@@ -31,7 +31,7 @@ import java.util.UUID;
  * pepper store BastionAuth already keeps in {@code secrets.bin}), producing a
  * stable {@code DeviceHash}. Equal hashes across different UUIDs mean the
  * same installation profile — a strong twin signal, reported to staff as
- * {@code LinkedAccountDetected} without auto-punishing (per the agreement,
+ * {@code LinkedAccountDetected} without auto-punishing (
  * a technical link alone is grounds for a decision, not a verdict).
  */
 public final class DeviceFingerprint {
@@ -64,7 +64,7 @@ public final class DeviceFingerprint {
 
     /** Called by the packet mixin when a brand payload arrives (any phase). */
     public static void noteBrandPayload(Object connection, String brand) {
-        if (connection == null || brand == null || brand.isBlank()) return;
+        if (connection == null || brand == null || brand.length() > 128 || brand.isBlank()) return;
         PENDING_BRANDS.put(connection, brand);
     }
 
@@ -99,8 +99,8 @@ public final class DeviceFingerprint {
      */
     public record PreLogin(String host, int port, int protocol, String helloName, UUID helloUuid, long atMillis) {}
 
-    private static final java.util.concurrent.ConcurrentHashMap<Object, PreLogin> PENDING_PRELOGIN =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<Object, PreLogin> PENDING_PRELOGIN =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
     /** Claimed pre-login material per online uuid. */
     private static final java.util.concurrent.ConcurrentHashMap<UUID, PreLogin> PRELOGIN =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -114,14 +114,12 @@ public final class DeviceFingerprint {
         if (nul >= 0) host = host.substring(0, nul);
         if (host.length() > 255) host = host.substring(0, 255);
         PENDING_PRELOGIN.put(connection, new PreLogin(host, port, protocol, null, null, System.currentTimeMillis()));
-        pruneStalePreLogin();
     }
 
     /** Login-hello tap (netty thread). */
     public static void noteHello(Object connection, String name, UUID profileId) {
         if (connection == null) return;
-        PreLogin prev = PENDING_PRELOGIN.get(connection);
-        PENDING_PRELOGIN.put(connection, new PreLogin(
+        PENDING_PRELOGIN.compute(connection, (key, prev) -> new PreLogin(
                 prev == null ? "" : prev.host(), prev == null ? 0 : prev.port(),
                 prev == null ? 0 : prev.protocol(), name, profileId, System.currentTimeMillis()));
     }
@@ -138,17 +136,41 @@ public final class DeviceFingerprint {
         return PRELOGIN.get(uuid);
     }
 
-    /** Connections that never reached play (status pings, refused logins) must not pile up. */
-    private static void pruneStalePreLogin() {
-        if (PENDING_PRELOGIN.size() < 256) return;
-        long cutoff = System.currentTimeMillis() - 5 * 60_000L;
-        PENDING_PRELOGIN.entrySet().removeIf(e -> e.getValue().atMillis() < cutoff);
+    public static void forgetConnection(Object connection) {
+        PENDING_PRELOGIN.remove(connection);
+        PENDING_BRANDS.remove(connection);
+        PENDING_CHANNELS.remove(connection);
+    }
+
+    /** Via may already have rewritten the handshake to the server protocol. Its API is optional. */
+    static Integer clientProtocol(UUID uuid, PreLogin pre) {
+        try {
+            Class<?> via = Class.forName("com.viaversion.viaversion.api.Via");
+            Object api = via.getMethod("getAPI").invoke(null);
+            Class<?> type = Class.forName("com.viaversion.viaversion.api.ViaAPI");
+            int value = viaProtocol(type, api, uuid);
+            if (value > 0) return value;
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
+        }
+        return pre != null && pre.protocol() > 0 ? pre.protocol() : null;
+    }
+
+    static int viaProtocol(Class<?> type, Object api, UUID uuid) throws ReflectiveOperationException {
+        try {
+            Object version = type.getMethod("getPlayerProtocolVersion", UUID.class).invoke(api, uuid);
+            if (version == null) return -1;
+            return (int) version.getClass().getMethod("getVersion").invoke(version);
+        } catch (NoSuchMethodException olderApi) {
+            return (int) type.getMethod("getPlayerVersion", UUID.class).invoke(api, uuid);
+        }
     }
 
     /**
      * The launcher-claimed UUID, or null when it carries no information: the
-     * client sent nothing, or it sent exactly the name-derived offline UUID
-     * (which every vanilla-faithful launcher does — no identity in that).
+     * client sent nothing, sent the name-derived offline UUID (which every
+     * vanilla-faithful launcher does — no identity in that), or sent a
+     * placeholder UUID (nil {@code 00000000-...} or any single repeated hex
+     * digit such as {@code 11111111-...} or {@code ffffffff-...}).
      */
     public static String informativeClientUuid(UUID playerUuid, PreLogin p) {
         if (p == null || p.helloUuid() == null) return null;
@@ -157,42 +179,395 @@ public final class DeviceFingerprint {
                 UUID.nameUUIDFromBytes(("OfflinePlayer:" + p.helloName()).getBytes(StandardCharsets.UTF_8)))) {
             return null;
         }
-        return p.helloUuid().toString();
+        String raw = p.helloUuid().toString();
+        if (isPlaceholderUuid(raw)) return null;
+        return raw;
+    }
+
+    /**
+     * True when a UUID string is null, empty, nil ({@code 00000000-0000-0000-0000-000000000000}),
+     * or consists entirely of one repeated hex digit (e.g. {@code 11111111-...}, {@code ffffffff-...}).
+     */
+    public static boolean isPlaceholderUuid(String clientUuid) {
+        if (clientUuid == null) return true;
+        String hex = clientUuid.trim().replace("-", "").toLowerCase(Locale.ROOT);
+        if (hex.isEmpty()) return true;
+        char first = hex.charAt(0);
+        for (int i = 1; i < hex.length(); i++) {
+            if (hex.charAt(i) != first) return false;
+        }
+        return true;
     }
 
     // ------------------------------------------------------------------ channel fingerprint
 
+    /** Hard per-connection/player DoS bounds for raw {@code minecraft:register}/{@code minecraft:unregister} capture. */
+    public static final int MAX_CHANNELS = 256;
+    public static final int MAX_CHANNEL_LEN = 128;
+    public static final int MAX_RAW_BYTES = 32_768;
+    public static final int MAX_PER_PACKET = 256;
+
+    private static final String REGISTER_ID = "minecraft:register";
+    private static final String UNREGISTER_ID = "minecraft:unregister";
+    private static final String COMMON_REGISTER_ID = "c:register";
+
+    private static final class ChannelEntry {
+        final java.util.LinkedHashSet<String> declared = new java.util.LinkedHashSet<>();
+        final java.util.LinkedHashSet<String> active = new java.util.LinkedHashSet<>();
+        boolean overflow;
+        ChannelSnapshot snapshot;
+    }
+
+    /** Channels parked during Configuration (before a player UUID exists), keyed weakly by connection. */
+    private static final java.util.Map<Object, ChannelEntry> PENDING_CHANNELS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** Raw channels declared by each online player across Configuration and Play phases. */
+    private static final java.util.concurrent.ConcurrentHashMap<UUID, ChannelEntry> CHANNELS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Cached reflective accessor for Fabric's {@code RegistrationPayload}/{@code CommonRegisterPayload#channels()}. */
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, java.util.Optional<java.lang.reflect.Method>> CHANNELS_ACCESSOR =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     /**
-     * The plugin channels the client declared it can receive (Fabric API's
-     * {@code minecraft:register}): a list of the client's networked mods.
-     * Two installs with the same mod set produce the same list. Returned
-     * sorted and joined, bounded, or null when nothing beyond the bare
-     * Fabric/vanilla baseline was declared (no signal in that).
+     * Captures a Configuration-phase (or pre-join) {@code minecraft:register},
+     * {@code minecraft:unregister} or {@code c:register} custom payload keyed
+     * by the underlying connection object before Fabric Networking API consumes it.
      */
-    public static String channelsOf(ServerPlayerEntity player) {
-        try {
-            java.util.Set<net.minecraft.util.Identifier> ids =
-                    net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.getSendable(player);
-            if (ids == null || ids.isEmpty()) return null;
-            java.util.TreeSet<String> sorted = new java.util.TreeSet<>();
-            for (net.minecraft.util.Identifier id : ids) {
-                String s = id.toString();
-                if (s.startsWith("minecraft:")) continue;
-                sorted.add(s);
+    public static void noteChannelPayload(Object connection, net.minecraft.network.packet.CustomPayload payload) {
+        if (connection == null || payload == null) return;
+        int kind = classifyChannelPayload(payload);
+        if (kind == 0) return;
+        java.util.List<String> channels = extractPayloadChannels(payload);
+        if (channels == null) {
+            if (kind > 0) markOverflow(PENDING_CHANNELS.computeIfAbsent(connection, k -> new ChannelEntry()));
+            return;
+        }
+        if (channels.isEmpty()) return;
+        if (kind > 0) {
+            notePendingRegister(connection, channels);
+        } else {
+            notePendingUnregister(connection, channels);
+        }
+    }
+
+    /**
+     * Captures a Play-phase {@code minecraft:register}, {@code minecraft:unregister}
+     * or {@code c:register} custom payload directly against the player's UUID
+     * before Fabric Networking API consumes it.
+     */
+    public static void notePlayerChannelPayload(UUID uuid, net.minecraft.network.packet.CustomPayload payload) {
+        if (uuid == null || payload == null) return;
+        int kind = classifyChannelPayload(payload);
+        if (kind == 0) return;
+        java.util.List<String> channels = extractPayloadChannels(payload);
+        if (channels == null) {
+            if (kind > 0) markOverflow(CHANNELS.computeIfAbsent(uuid, k -> new ChannelEntry()));
+            return;
+        }
+        if (channels.isEmpty()) return;
+        if (kind > 0) {
+            notePlayerRegister(uuid, channels);
+        } else {
+            notePlayerUnregister(uuid, channels);
+        }
+    }
+
+    /** Records NUL-separated raw {@code minecraft:register} bytes against a pre-join connection. */
+    public static void noteRawRegister(Object connection, byte[] raw) {
+        if (connection == null || raw == null || raw.length == 0) return;
+        var channels = parseBounded(raw, true);
+        if (channels == null) markOverflow(PENDING_CHANNELS.computeIfAbsent(connection, k -> new ChannelEntry()));
+        else notePendingRegister(connection, channels);
+    }
+
+    /** Records NUL-separated raw {@code minecraft:unregister} bytes against a pre-join connection. */
+    public static void noteRawUnregister(Object connection, byte[] raw) {
+        if (connection == null || raw == null || raw.length == 0) return;
+        notePendingUnregister(connection, parseRawChannels(raw));
+    }
+
+    /** Records NUL-separated raw {@code minecraft:register} bytes against an online player UUID. */
+    public static void noteRawPlayerRegister(UUID uuid, byte[] raw) {
+        if (uuid == null || raw == null || raw.length == 0) return;
+        var channels = parseBounded(raw, true);
+        if (channels == null) markOverflow(CHANNELS.computeIfAbsent(uuid, k -> new ChannelEntry()));
+        else notePlayerRegister(uuid, channels);
+    }
+
+    private static void markOverflow(ChannelEntry entry) {
+        synchronized (entry) { entry.overflow = true; }
+    }
+
+    /** Records NUL-separated raw {@code minecraft:unregister} bytes against an online player UUID. */
+    public static void noteRawPlayerUnregister(UUID uuid, byte[] raw) {
+        if (uuid == null || raw == null || raw.length == 0) return;
+        notePlayerUnregister(uuid, parseRawChannels(raw));
+    }
+
+    /** Records registered channel names against a pre-join connection under DoS bounds. */
+    public static void notePendingRegister(Object connection, java.util.Collection<String> channels) {
+        if (connection == null || channels == null || channels.isEmpty()) return;
+        synchronized (PENDING_CHANNELS) {
+            ChannelEntry e = PENDING_CHANNELS.computeIfAbsent(connection, k -> new ChannelEntry());
+            synchronized (e) { applyRegister(e, channels); }
+        }
+    }
+
+    /** Removes unregistered channels from a pre-join connection's active set (retaining monotonic declared set). */
+    public static void notePendingUnregister(Object connection, java.util.Collection<String> channels) {
+        if (connection == null || channels == null || channels.isEmpty()) return;
+        synchronized (PENDING_CHANNELS) {
+            ChannelEntry e = PENDING_CHANNELS.get(connection);
+            if (e != null) synchronized (e) { applyUnregister(e, channels); }
+        }
+    }
+
+    /** Records registered channel names against an online player UUID under DoS bounds. */
+    public static void notePlayerRegister(UUID uuid, java.util.Collection<String> channels) {
+        if (uuid == null || channels == null || channels.isEmpty()) return;
+        ChannelEntry e = CHANNELS.computeIfAbsent(uuid, k -> new ChannelEntry());
+        synchronized (e) {
+            applyRegister(e, channels);
+        }
+    }
+
+    /** Removes unregistered channels from an online player's active set (retaining monotonic declared set). */
+    public static void notePlayerUnregister(UUID uuid, java.util.Collection<String> channels) {
+        if (uuid == null || channels == null || channels.isEmpty()) return;
+        ChannelEntry e = CHANNELS.get(uuid);
+        if (e == null) return;
+        synchronized (e) {
+            applyUnregister(e, channels);
+        }
+    }
+
+    /**
+     * Attaches any channels parked for {@code connection} during the
+     * configuration phase to {@code uuid} on join. Merges into any existing
+     * per-UUID entry so Play-phase registrations are never clobbered.
+     */
+    public static void claimPendingChannels(Object connection, UUID uuid) {
+        if (connection == null || uuid == null) return;
+        synchronized (PENDING_CHANNELS) {
+            // Keep a single ledger attached to the socket, including late Play packets.
+            // A retired handler can never repopulate another connection's UUID cache.
+            ChannelEntry pending = PENDING_CHANNELS.computeIfAbsent(connection, k -> new ChannelEntry());
+            ChannelEntry target = CHANNELS.putIfAbsent(uuid, pending);
+            if (target != null && target != pending) {
+                synchronized (target) {
+                    applyRegister(target, pending.declared);
+                    target.overflow |= pending.overflow;
+                    for (String ch : pending.declared) if (!pending.active.contains(ch)) target.active.remove(ch);
+                }
+                PENDING_CHANNELS.put(connection, target);
             }
-            if (sorted.isEmpty()) return null;
-            String joined = String.join(",", sorted);
-            return joined.length() > 4000 ? joined.substring(0, 4000) : joined;
-        } catch (Throwable t) {
+        }
+    }
+
+    /** Monotonic set of valid channels declared by {@code uuid} across Config and Play (defensive copy). */
+    public static java.util.Set<String> declaredChannelsOf(UUID uuid) {
+        if (uuid == null) return java.util.Set.of();
+        ChannelEntry e = CHANNELS.get(uuid);
+        if (e == null) return java.util.Set.of();
+        synchronized (e) {
+            return new java.util.LinkedHashSet<>(e.declared);
+        }
+    }
+
+    /** Currently active (not unregistered) raw channels for {@code uuid} (defensive copy). */
+    public static java.util.Set<String> activeChannelsOf(UUID uuid) {
+        if (uuid == null) return java.util.Set.of();
+        ChannelEntry e = CHANNELS.get(uuid);
+        if (e == null) return java.util.Set.of();
+        synchronized (e) {
+            return new java.util.LinkedHashSet<>(e.active);
+        }
+    }
+
+    /**
+     * Parses NUL-separated ASCII channel identifiers from a raw
+     * {@code minecraft:register} or {@code minecraft:unregister} byte payload
+     * under strict byte, channel-count and string-length bounds.
+     */
+    public static java.util.List<String> parseRawChannels(byte[] raw) {
+        if (raw == null || raw.length == 0) return java.util.List.of();
+        var channels = parseBounded(raw, false);
+        return channels == null ? java.util.List.of() : channels;
+    }
+
+    private static java.util.List<String> parseBounded(byte[] raw, boolean requireCompleteSet) {
+        if (raw.length > MAX_RAW_BYTES) return null;
+        int limit = raw.length;
+        java.util.List<String> out = new java.util.ArrayList<>();
+        int start = 0;
+        int tokens = 0;
+        for (int i = 0; i <= limit; i++) {
+            if (i == limit || raw[i] == 0) {
+                if (start == limit) break;
+                if (++tokens > MAX_PER_PACKET) return null;
+                int len = i - start;
+                String norm = len > 0 && len <= MAX_CHANNEL_LEN
+                        ? normalizeChannel(new String(raw, start, len, StandardCharsets.US_ASCII)) : null;
+                if (norm != null) out.add(norm);
+                else if (requireCompleteSet) return null;
+                start = i + 1;
+            }
+        }
+        return out;
+    }
+
+    /** Validates and normalizes a Minecraft channel identifier within {@link #MAX_CHANNEL_LEN}. */
+    public static String normalizeChannel(String raw) {
+        if (raw == null || raw.isEmpty() || raw.length() > MAX_CHANNEL_LEN) return null;
+        if (raw.startsWith(":") || raw.endsWith(":")) return null;
+        net.minecraft.util.Identifier id = net.minecraft.util.Identifier.tryParse(raw);
+        if (id == null) return null;
+        String norm = id.toString();
+        return norm.length() <= MAX_CHANNEL_LEN ? norm : null;
+    }
+
+    private static void applyRegister(ChannelEntry e, java.util.Collection<String> channels) {
+        int processed = 0;
+        for (String raw : channels) {
+            if (++processed > MAX_PER_PACKET) { e.overflow = true; break; }
+            String norm = normalizeChannel(raw);
+            if (norm == null) { e.overflow = true; continue; }
+            if (e.declared.size() < MAX_CHANNELS && e.declared.add(norm)) e.snapshot = null;
+            if (e.declared.contains(norm)) e.active.add(norm);
+            else e.overflow = true;
+        }
+    }
+
+    private static void applyUnregister(ChannelEntry e, java.util.Collection<String> channels) {
+        int processed = 0;
+        for (String raw : channels) {
+            if (++processed > MAX_PER_PACKET) break;
+            String norm = normalizeChannel(raw);
+            if (norm != null) e.active.remove(norm);
+        }
+    }
+
+    /** Returns +1 for register/c:register, -1 for unregister, 0 for any other payload. */
+    private static int classifyChannelPayload(net.minecraft.network.packet.CustomPayload payload) {
+        var pid = payload.getId();
+        if (pid == null || pid.id() == null) return 0;
+        String id = pid.id().toString();
+        if (REGISTER_ID.equals(id) || COMMON_REGISTER_ID.equals(id)) return 1;
+        if (UNREGISTER_ID.equals(id)) return -1;
+        return 0;
+    }
+
+    private static java.util.List<String> extractPayloadChannels(net.minecraft.network.packet.CustomPayload payload) {
+        var accessor = CHANNELS_ACCESSOR.computeIfAbsent(payload.getClass(), DeviceFingerprint::findChannelsMethod);
+        if (accessor.isEmpty()) return null;
+        try {
+            Object val = accessor.get().invoke(payload);
+            if (!(val instanceof Iterable<?> iterable)) return null;
+            java.util.List<String> out = new java.util.ArrayList<>();
+            int visited = 0, bytes = 0;
+            for (Object item : iterable) {
+                if (++visited > MAX_PER_PACKET) return null;
+                if (!(item instanceof net.minecraft.util.Identifier || item instanceof String)) return null;
+                if (item instanceof net.minecraft.util.Identifier id
+                        && id.getNamespace().length() + 1 + id.getPath().length() > MAX_CHANNEL_LEN) return null;
+                String value = item.toString();
+                bytes += value.length() + (visited == 1 ? 0 : 1);
+                if (value.length() > MAX_CHANNEL_LEN || bytes > MAX_RAW_BYTES) return null;
+                String norm = normalizeChannel(value);
+                if (norm == null) return null;
+                out.add(norm);
+            }
+            return out;
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
             return null;
         }
+    }
+
+    private static java.util.Optional<java.lang.reflect.Method> findChannelsMethod(Class<?> cls) {
+        try {
+            java.lang.reflect.Method m = cls.getMethod("channels");
+            if (Iterable.class.isAssignableFrom(m.getReturnType())) {
+                return java.util.Optional.of(m);
+            }
+        } catch (NoSuchMethodException ignored) {
+        }
+        return java.util.Optional.empty();
+    }
+
+    record ChannelSnapshot(int rawCount, String mods) {}
+    private static final ChannelSnapshot NO_CHANNELS = new ChannelSnapshot(0, null);
+
+    /** Count and content are from one socket snapshot. Never hash a truncated set. */
+    static ChannelSnapshot snapshotChannels(UUID uuid) {
+        ChannelEntry e = CHANNELS.get(uuid);
+        if (e == null) return NO_CHANNELS;
+        synchronized (e) {
+            if (e.overflow) return new ChannelSnapshot(e.declared.size(), null);
+            if (e.snapshot == null) {
+                java.util.TreeSet<String> sorted = new java.util.TreeSet<>();
+                for (String ch : e.declared) if (!channelsAreBaseline(ch)) sorted.add(ch);
+                e.snapshot = new ChannelSnapshot(e.declared.size(), joinBoundedChannels(sorted));
+            }
+            return e.snapshot;
+        }
+    }
+
+    public static String channelsOf(ServerPlayerEntity player) {
+        return player == null ? null : snapshotChannels(player.getUuid()).mods();
+    }
+
+    /** Merges raw declared channel strings with Fabric {@code getSendable()} identifiers. */
+    static String formatChannels(java.util.Collection<String> declared,
+                                 java.util.Collection<net.minecraft.util.Identifier> sendable) {
+        java.util.TreeSet<String> sorted = new java.util.TreeSet<>();
+        addFilteredChannels(sorted, declared);
+        if (sendable != null) {
+            int visited = 0;
+            for (net.minecraft.util.Identifier id : sendable) {
+                if (++visited > MAX_CHANNELS || sorted.size() >= MAX_CHANNELS) break;
+                if (id == null) continue;
+                String norm = normalizeChannel(id.toString());
+                if (norm == null || norm.startsWith("minecraft:")) continue;
+                sorted.add(norm);
+            }
+        }
+        return joinBoundedChannels(sorted);
+    }
+
+    /** Pure string overload of {@link #formatChannels}, for unit tests. */
+    static String formatChannelsStrings(java.util.Collection<String> declared,
+                                        java.util.Collection<String> sendable) {
+        java.util.TreeSet<String> sorted = new java.util.TreeSet<>();
+        addFilteredChannels(sorted, declared);
+        addFilteredChannels(sorted, sendable);
+        return joinBoundedChannels(sorted);
+    }
+
+    private static void addFilteredChannels(java.util.Set<String> out, java.util.Collection<String> source) {
+        if (source == null) return;
+        int visited = 0;
+        for (String raw : source) {
+            if (++visited > MAX_CHANNELS || out.size() >= MAX_CHANNELS) break;
+            String norm = normalizeChannel(raw);
+            if (norm == null || norm.startsWith("minecraft:")) continue;
+            out.add(norm);
+        }
+    }
+
+    private static String joinBoundedChannels(java.util.TreeSet<String> sorted) {
+        if (sorted.isEmpty()) return null;
+        String joined = String.join(",", sorted);
+        // A truncated prefix would turn many distinct packs into one supposedly exact match.
+        return joined.length() > 4000 ? null : joined;
     }
 
     /** True when the channel list is only Fabric API's own channels — every Fabric client has those. */
     public static boolean channelsAreBaseline(String channels) {
         if (channels == null || channels.isEmpty()) return true;
         for (String c : channels.split(",")) {
-            if (!c.startsWith("fabric") && !c.startsWith("c:")) return false;
+            if (!c.startsWith("minecraft:") && !c.startsWith("fabric") && !c.startsWith("c:")) return false;
         }
         return true;
     }
@@ -300,10 +675,25 @@ public final class DeviceFingerprint {
                 && "ALL".equals(v.particleStatus());
     }
 
+    /** Pure form of {@link #sessionProfile(ServerPlayerEntity, Secrets)} using claimed brand/pre-login state for {@code uuid}. */
+    static String sessionProfile(UUID uuid, SyncedClientOptionsView view, Secrets secrets) {
+        if (uuid == null || view == null || secrets == null) return null;
+        String launcher = informativeClientUuid(uuid, preLoginOf(uuid));
+        return sessionProfile(brandOf(uuid), view, launcher, m -> secrets.deviceHmac("session|" + m));
+    }
+
     /** Computes and caches the player's device hash. Call on join (server thread). */
     public static String record(ServerPlayerEntity player, Secrets secrets) {
         String hash = compute(player, secrets);
         if (hash != null) HASHES.put(player.getUuid(), hash);
+        return hash;
+    }
+
+    /** Pure form of {@link #record(ServerPlayerEntity, Secrets)} using claimed brand state for {@code uuid}. */
+    static String record(UUID uuid, SyncedClientOptionsView view, String subnet, Secrets secrets) {
+        if (uuid == null || view == null || subnet == null || secrets == null) return null;
+        String hash = secrets.deviceHmac(describe(brandOf(uuid), view) + "|" + subnet);
+        if (hash != null) HASHES.put(uuid, hash);
         return hash;
     }
 
@@ -315,13 +705,17 @@ public final class DeviceFingerprint {
         HASHES.remove(uuid);
         BRANDS.remove(uuid);
         PRELOGIN.remove(uuid);
+        CHANNELS.remove(uuid);
     }
 
     /** The composite fingerprint string (pre-hash), for audit logs. */
     public static String describe(ServerPlayerEntity player) {
+        return describe(brandOf(player), optionsOf(player));
+    }
+
+    static String describe(String brand, SyncedClientOptionsView view) {
         StringBuilder sb = new StringBuilder();
-        sb.append(brandOf(player));
-        SyncedClientOptionsView view = optionsOf(player);
+        sb.append(brand == null || brand.isBlank() ? "unknown" : brand.toLowerCase(Locale.ROOT));
         sb.append('|').append(view.language())
           .append('|').append(view.viewDistance())
           .append('|').append(view.chatVisibility())
@@ -353,7 +747,12 @@ public final class DeviceFingerprint {
     /** The client brand string ("vanilla" for an untouched client), as
      *  captured from the brand plugin message. */
     public static String brandOf(ServerPlayerEntity player) {
-        String brand = BRANDS.get(player.getUuid());
+        return player == null ? "unknown" : brandOf(player.getUuid());
+    }
+
+    /** The client brand string claimed for an online uuid, or {@code "unknown"}. */
+    public static String brandOf(UUID uuid) {
+        String brand = uuid == null ? null : BRANDS.get(uuid);
         if (brand == null || brand.isBlank()) return "unknown";
         return brand.toLowerCase(Locale.ROOT);
     }

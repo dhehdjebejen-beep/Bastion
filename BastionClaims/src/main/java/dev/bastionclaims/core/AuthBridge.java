@@ -41,9 +41,9 @@ public final class AuthBridge {
     private static void broken(Throwable t) {
         if (warned) return;
         warned = true;
-        dev.bastionclaims.BastionClaims.LOGGER.error("BastionAuth is installed but its codeword bridge is broken ({}); "
-                + "claim transfer and deletion now require the codeword for everyone until the mods are "
-                + "updated together. Operators can still use /claims.", t.toString());
+        dev.bastionclaims.BastionClaims.LOGGER.error("Недоступна проверка кодового слова в BastionAuth ({}). "
+                + "Передача и удаление приватов требуют кодового слова, пока версии модов не согласованы. "
+                + "Операторам по-прежнему доступна команда /приваты.", t.toString());
     }
 
     /** True when the account has a codeword that has not been spoken lately. */

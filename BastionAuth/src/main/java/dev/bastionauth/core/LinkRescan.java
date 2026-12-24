@@ -1,6 +1,7 @@
 package dev.bastionauth.core;
 
 import dev.bastionauth.db.Database;
+import java.sql.SQLException;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -10,16 +11,8 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * The re-check of the link ledger (08.11; a full recount since 12.11), pure apart from reading the
- * database: every registered account is analysed with what is stored for it, both directions of a
- * pair are kept at their stronger score, and the result says what to rewrite, what to add and what
- * to take off the ledger. {@link AuthManager#rescanLinks} applies it, at start and once a day.
- *
- * <p>12.11: the ledger kept pairs the corrected model had long stopped linking —
- * pairs scored at 0 points or strangers sharing a pirate launcher's nil id —
- * because a lower score was only accepted for the few signals discredited on 08.11, and a reviewed
- * pair (WATCH) was never looked at again. Now every open pair (NEW, WATCH) is what the model says
- * today; below "possible" it is archived. TRUSTED and ALT are a human's decision and stay as they are.
+ * Recompute v2 scores for all registered pairs without changing staff decisions. The legacy
+ * calculation is kept for the comparison audit; its archival proposals are never applied by v2.
  *
  * <p>Two signals describe a moment that the stored data cannot show again: "registered right after
  * the other was last on this machine" ({@code timing}) and "… last at this address"
@@ -49,24 +42,105 @@ public final class LinkRescan {
     /** Below this a pair is not a link ("possible" starts here). */
     static final int KEEP_FROM = 50;
 
+    public record Summary(int accounts, int updated, int added, int compared) {}
+
+    /** Compare the same authenticated observation with v1, including pairs seen only by v1. */
+    static void compareLive(Database db, AccountLinker legacy, Database.LinkRow me, Database.SightingRow s,
+                            String ip, List<LinkScorerV2.Match> matches, long now, boolean shadow) {
+        if (me == null) return;
+        var material = new AccountLinker.Material(s.deviceHash(), s.profileHash(), s.clientUuid(), s.hostUsed(),
+                s.channelsHash(), DeviceFingerprint.channelsAreBaseline(s.channels()), ip, me.pwFp(),
+                Boolean.TRUE.equals(s.commonProfile()));
+        Map<String, Integer> scores = new HashMap<>();
+        for (var c : legacy.analyse(me.uuid(), me.username(), material, now, db, me.createdAt(), 0)) {
+            scores.put(c.uuid, c.score());
+        }
+        for (var match : matches) {
+            String other = match.other().uuid();
+            compare(db, now, me, other, scores.getOrDefault(other, 0), match.score(), shadow, "live");
+            scores.remove(other);
+        }
+        scores.forEach((id, score) -> {
+            if (score >= KEEP_FROM) compare(db, now, me, id, score, LinkScorerV2.Score.ZERO, shadow, "live");
+        });
+    }
+
+    private static void compare(Database db, long now, Database.LinkRow a, String other, int v1,
+                                LinkScorerV2.Score score, boolean shadow, String phase) {
+        db.audit(now, "LINK_V2_COMPARE", a.uuid(), a.username(), null, "other=" + other
+                + " v1=" + v1 + " v2=" + score.total() + " client=" + score.client() + " net=" + score.net()
+                + " shadow=" + shadow + " phase=" + phase + " signals=" + score.signals());
+    }
+
+    /** Recompute both sides from coherent sightings. Shadow only emits a comparison audit. */
+    static Summary runV2(Database db, LinkScorerV2 scorer, AccountLinker legacy, long now,
+                         boolean shadow, boolean audit) throws SQLException {
+        Map<String, Integer> v1 = new HashMap<>();
+        scorer.refresh(null, now);
+        // An invalidation during the legacy pass must still cancel this run's writes.
+        if (audit || shadow) compute(db, legacy, now, v1);
+        List<Database.LinkRow> users = new ArrayList<>(scorer.accounts());
+        Map<String, Database.LinkLedgerRow> ledger = new HashMap<>();
+        for (var row : db.allLinks()) ledger.put(Database.pairKey(row.uuidA(), row.uuidB()), row);
+        int updated = 0, added = 0, compared = 0;
+        for (int i = 0; i < users.size(); i++) {
+            var a = users.get(i);
+            for (int j = i + 1; j < users.size(); j++) {
+                if (Thread.currentThread().isInterrupted() || scorer.invalidated())
+                    return new Summary(users.size(), updated, added, compared);
+                var b = users.get(j);
+                String key = Database.pairKey(a.uuid(), b.uuid());
+                var old = ledger.get(key);
+                var score = scorer.stored(a, b);
+                if (old == null && !score.recordable() && v1.getOrDefault(key, 0) < KEEP_FROM) continue;
+                if (audit || shadow) {
+                    compare(db, now, a, b.uuid(), v1.getOrDefault(key, 0), score, shadow, "rescan");
+                    compared++;
+                }
+                if (shadow || old == null && !score.recordable()) continue;
+                if (old != null && old.scorerVersion() == 2 && old.bestScore() == score.total() && old.lastScore() == score.total()
+                        && old.clientScore() == score.client() && old.netScore() == score.net()
+                        && score.signals().equals(old.bestSignals()) && score.signals().equals(old.lastSignals())) continue;
+                db.storeLinkV2(a.uuid(), a.username(), b.uuid(), b.username(), score.client(), score.net(),
+                        score.grade().name(), score.signals(), now, true);
+                db.audit(now, old == null ? "LINKED_ACCOUNT" : "LINK_RESCORED", a.uuid(), a.username(), null,
+                        "other=" + b.uuid() + " v2=" + score.total() + " signals=" + score.signals());
+                if (old == null) added++; else updated++;
+            }
+        }
+        return new Summary(users.size(), updated, added, compared);
+    }
+
+    /** Legacy calculation retained for reproducible comparisons, never applied by the scheduled task. */
     public static Result compute(Database db, AccountLinker linker, long now) {
+        return compute(db, linker, now, new HashMap<>());
+    }
+
+    private static Result compute(Database db, AccountLinker linker, long now, Map<String, Integer> v1) {
         Map<String, AccountLinker.Candidate> best = new HashMap<>();
         Map<String, String[]> sides = new HashMap<>();
         Set<String> registered = new HashSet<>();
         List<Database.LinkRow> all = db.allLinkRows();
+        Set<String> commonProfiles = db.commonProfileHashes(AccountLinker.COMMON_PROFILE_SHARERS + 1);
         for (Database.LinkRow me : all) registered.add(me.uuid());
         for (Database.LinkRow me : all) {
+            if (Thread.currentThread().isInterrupted()) break;
             // Every machine the account was seen on, not only the last one.
             List<Database.SightingRow> seen = new ArrayList<>(db.sightingsOfUuid(me.uuid()));
             if (seen.isEmpty()) seen.add(null);
             String name = me.username() == null ? "?" : me.username();
             for (Database.SightingRow sight : seen) {
+                String channelsHash = sight == null ? null : sight.channelsHash();
+                boolean channelsBaseline = sight == null || DeviceFingerprint.channelsAreBaseline(sight.channels());
+                boolean commonProfile = sight != null && (sight.commonProfile() != null
+                        ? sight.commonProfile()
+                        : (sight.profileHash() != null && commonProfiles.contains(sight.profileHash())));
                 for (String ip : new String[]{me.lastIpHmac(), me.regIpHmac()}) {
                     if (ip == null && sight == null && me.pwFp() == null) continue;
                     AccountLinker.Material m = new AccountLinker.Material(
                             sight == null ? null : sight.deviceHash(), sight == null ? null : sight.profileHash(),
                             sight == null ? null : sight.clientUuid(), sight == null ? null : sight.hostUsed(),
-                            null, true, ip, me.pwFp(), false);
+                            channelsHash, channelsBaseline, ip, me.pwFp(), commonProfile);
                     for (AccountLinker.Candidate c : linker.analyse(me.uuid(), name, m, now, db, me.createdAt(), 0)) {
                         String key = Database.pairKey(me.uuid(), c.uuid);
                         AccountLinker.Candidate prev = best.get(key);
@@ -78,6 +152,7 @@ public final class LinkRescan {
                 }
             }
         }
+        best.forEach((key, c) -> v1.put(key, c.score()));
         List<Rescore> rescores = new ArrayList<>();
         List<Cleared> cleared = new ArrayList<>();
         Set<String> inLedger = new HashSet<>();
@@ -107,6 +182,7 @@ public final class LinkRescan {
                 }
             }
             String signals = String.join("+", order(now2));
+            v1.put(key, score);
             if (score < KEEP_FROM) {
                 cleared.add(new Cleared(row.uuidA(), row.uuidB(), row.nameA(), row.nameB(), row.verdict(),
                         row.bestScore(), row.bestSignals(), score, signals));
@@ -129,9 +205,9 @@ public final class LinkRescan {
         return new Result(all.size(), rescores, added, cleared);
     }
 
-    /** A pair nobody decided for good: unreviewed, or reviewed and kept under watch. */
+    /** Only undecided rows are eligible for legacy archival proposals. */
     static boolean open(String verdict) {
-        return verdict == null || verdict.isBlank() || "NEW".equals(verdict) || "WATCH".equals(verdict);
+        return verdict == null || verdict.isBlank() || "NEW".equals(verdict);
     }
 
     private static Set<String> parts(String signals) {
@@ -152,7 +228,7 @@ public final class LinkRescan {
         return out;
     }
 
-    /** Whether a link's signals were nothing but the ones the 08.11 review discredited. */
+    /** Whether a link's signals were nothing but the ones the prior incident review discredited. */
     static boolean onlyDiscredited(String signals) {
         if (signals == null || signals.isBlank()) return true;
         for (String part : signals.split("[+]")) {

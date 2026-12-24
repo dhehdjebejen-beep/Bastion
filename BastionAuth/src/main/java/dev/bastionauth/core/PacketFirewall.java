@@ -19,7 +19,6 @@ import net.minecraft.network.packet.c2s.play.ClientTickEndC2SPacket;
 import net.minecraft.network.packet.c2s.play.CloseHandledScreenC2SPacket;
 import net.minecraft.network.packet.c2s.play.CommandExecutionC2SPacket;
 import net.minecraft.network.packet.c2s.play.MessageAcknowledgmentC2SPacket;
-import net.minecraft.network.packet.c2s.play.PlayerInteractItemC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerLoadedC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerSessionC2SPacket;
 import net.minecraft.network.packet.c2s.play.RecipeBookDataC2SPacket;
@@ -27,7 +26,6 @@ import net.minecraft.network.packet.c2s.play.RecipeCategoryOptionsC2SPacket;
 import net.minecraft.network.packet.c2s.play.TeleportConfirmC2SPacket;
 import net.minecraft.network.packet.c2s.play.UpdateSelectedSlotC2SPacket;
 import net.minecraft.server.network.ServerPlayerEntity;
-import net.minecraft.util.Hand;
 
 import java.util.Set;
 
@@ -56,7 +54,6 @@ import java.util.Set;
  *       knows nothing of the password: before 1.13 they all got through. Now
  *       they are held and handed to their handlers after the login
  *       ({@link AuthManager#holdPayload});</li>
- *   <li>custom click action — the agreement dialog's buttons;</li>
  *   <li>selected slot / close screen / recipe book / advancement tab —
  *       pure client-side UI state with no world effect;</li>
  *   <li>client status — the "Respawn" button and the statistics request. A
@@ -64,10 +61,6 @@ import java.util.Set;
  *       dropped the button did nothing, and the death screen has no chat,
  *       so {@code /login} could never be typed: a lockout that only ended
  *       when an IP session happened to resume;</li>
- *   <li>use-item, but only while an agreement volume is in that hand — the
- *       written-book screen is opened by the server in reply to this packet,
- *       so dropping it made the agreement unreadable before registration
- *       (the very thing it asks players to do).</li>
  * </ul>
  * Movement is deliberately absent: the move packet is dropped AND the player
  * is snapped back to the join anchor by the caller.
@@ -132,24 +125,6 @@ public final class PacketFirewall {
             if (manager != null && player != null) manager.holdPayload(player.getUuid(), custom);
             return false;
         }
-        if (packet instanceof PlayerInteractItemC2SPacket use) {
-            // While the agreement is owed, the volumes exist only in the client's
-            // view (see InventoryMask). "Open the book in this hand" makes the
-            // client open its own stack — the volume it is holding — so nothing
-            // real needs to be in the hand. An empty hand opens nothing.
-            var manager = dev.bastionauth.BastionAuth.manager();
-            if (manager != null && player != null && manager.showsAgreementBooks(player.getUuid())) {
-                player.networkHandler.sendPacket(
-                        new net.minecraft.network.packet.s2c.play.OpenWrittenBookS2CPacket(use.getHand()));
-                return false;
-            }
-            return isAgreementBookUse(player, use.getHand());
-        }
         return false;
-    }
-
-    /** Right-clicking one of the agreement volumes: the one item a frozen player may use. */
-    public static boolean isAgreementBookUse(ServerPlayerEntity player, Hand hand) {
-        return player != null && hand != null && AgreementManager.isAgreementBook(player.getStackInHand(hand));
     }
 }

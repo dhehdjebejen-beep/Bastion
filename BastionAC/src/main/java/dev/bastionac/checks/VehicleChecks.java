@@ -81,6 +81,7 @@ public final class VehicleChecks {
             d.vehicleAirTicks = 0;
             d.vehicleBuffer = 0;
             d.vehicleAirBuffer = 0;
+            d.vehicleHoverBuffer = 0;
             d.lastVehHDist = 0;
         }
 
@@ -151,7 +152,7 @@ public final class VehicleChecks {
             // tick and keeps only the block's slipperiness of its speed, so on
             // grass, stone or sand it tops out near 0.06 a tick. The flat 0.65
             // above is the water ceiling; on land it let BoatSpeed drive across
-            // fields at ten blocks a second untouched (13.11, owner's test).
+            // fields at ten blocks a second untouched (prior incident, controlled test).
             // Momentum from water or ice decays by that same slipperiness each
             // tick, so the previous packet's speed carries over, decayed.
             if (vehicle instanceof AbstractBoatEntity && env.support && !env.liquid && !env.ice
@@ -164,12 +165,18 @@ public final class VehicleChecks {
             if (velocityActive) limit += Math.max(0, d.velocityBudget);
             limit *= Math.max(0.9, BastionAC.config().general.speedToleranceMultiplier);
 
-            if (hDist > limit) {
+            // A Happy Ghast is free to hover. Apply a separate powered-flight
+            // ceiling to sustained ascent, never the boat gravity test.
+            boolean excessRise = vehicle instanceof net.minecraft.entity.passive.HappyGhastEntity ghast
+                    && !velocityActive && !env.bubble && tick >= d.vehicleGraceUntil
+                    && dy > ghastRiseLimit(ghast.getAttributeValue(net.minecraft.entity.attribute.EntityAttributes.FLYING_SPEED));
+            if (hDist > limit || excessRise) {
                 d.vehicleBuffer += 1;
                 if (d.vehicleBuffer > 4) {
                     d.vehicleBuffer = 2;
-                    if (BastionAC.flag(player, d, CheckType.VEHICLE, String.format(
-                            Lang.t("%s %.2f бл/пакет (лимит %.2f)"), nameOf(vehicle), hDist, limit))) {
+                    String detail = excessRise ? String.format("Счастливый гаст: подъём %.2f бл/пакет", dy)
+                            : String.format(Lang.t("%s %.2f бл/пакет (лимит %.2f)"), nameOf(vehicle), hDist, limit);
+                    if (BastionAC.flag(player, d, CheckType.VEHICLE, detail)) {
                         action = Action.max(action, Action.SETBACK);
                     }
                 }
@@ -181,14 +188,14 @@ public final class VehicleChecks {
 
         // ---------------- ASCENT (BoatFly) ----------------
         boolean supported = env.support || env.liquid || env.climbable || env.rail;
-        if (supported || settling || velocityActive || camelDash || vehicle.hasPassenger(e -> false)) {
+        if (supported || settling || velocityActive || camelDash) {
             d.vehicleAirTicks = 0;
         } else {
             d.vehicleAirTicks++;
         }
         // A rideable entity that can genuinely fly under its own power is exempt:
         // the happy ghast is a mount, not an exploit.
-        boolean canFlyItself = canFly(vehicle);
+        boolean canFlyItself = canFly(nameOf(vehicle));
         boolean free = !canFlyItself && !supported && !env.slowing && !settling && !velocityActive && !camelDash;
         if (free && dy > 0.02) {
             if (d.vehicleAirTicks > ASCENT_PACKETS) {
@@ -271,9 +278,13 @@ public final class VehicleChecks {
         }
     }
 
+    /** Full normalized input, acceleration 5/3 of flying speed and air drag 0.91. */
+    static double ghastRiseLimit(double flyingSpeed) {
+        return Math.max(1.0, flyingSpeed * (5.0 / 3.0) / (1 - .91) + .15);
+    }
+
     /** Entities that legitimately move under their own power in the air. */
-    private static boolean canFly(Entity vehicle) {
-        String id = net.minecraft.registry.Registries.ENTITY_TYPE.getId(vehicle.getType()).getPath();
+    static boolean canFly(String id) {
         return id.contains("ghast") || id.contains("dragon") || id.contains("allay")
                 || id.contains("bee") || id.contains("phantom") || id.contains("parrot");
     }

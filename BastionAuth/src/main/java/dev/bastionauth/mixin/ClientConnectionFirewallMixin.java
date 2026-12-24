@@ -2,6 +2,7 @@ package dev.bastionauth.mixin;
 
 import dev.bastionauth.BastionAuth;
 import dev.bastionauth.core.AuthManager;
+import dev.bastionauth.core.DeviceFingerprint;
 import dev.bastionauth.core.PacketFirewall;
 import net.minecraft.network.ClientConnection;
 import net.minecraft.network.listener.PacketListener;
@@ -29,6 +30,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(ClientConnection.class)
 public abstract class ClientConnectionFirewallMixin {
+
+    @Inject(method = "channelInactive", at = @At("HEAD"))
+    private void bastionauth$releaseCapture(io.netty.channel.ChannelHandlerContext context, CallbackInfo ci) {
+        DeviceFingerprint.forgetConnection(this);
+    }
 
     @Inject(method = "handlePacket", at = @At("HEAD"), cancellable = true)
     private static void bastionauth$firewall(Packet<?> packet, PacketListener listener, CallbackInfo ci) {

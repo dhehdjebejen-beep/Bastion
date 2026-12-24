@@ -14,7 +14,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Server-authoritative firework boost tracker for {@link ElytraChecks} and
- * session telemetry. Uses {@code @Inject} only (never {@code @Redirect}).
+ * session telemetry. Hooks use {@code @Inject}.
  */
 @Mixin(FireworkRocketEntity.class)
 public abstract class FireworkRocketEntityMixin {

@@ -23,7 +23,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * The staff dossier of one player, online or not (3.7.0 b21, owner 12.11): everything the
+ * The staff dossier of one player, online or not (3.7.0 b21, owner prior incident): everything the
  * anticheat and the authentication know about the account on one screen.
  *
  * <ul>
@@ -82,8 +82,8 @@ public final class ACDossierMenu {
                     ? liveData.clientVersionLabel : dev.bastionac.core.ClientVersion.versionLabel(uuid);
             String brand = liveData != null && liveData.brand != null ? liveData.brand : "?";
             head.add(Lang.t("&7Клиент: &f") + ver + Lang.t(" &8· бренд: &f") + brand);
-            head.add(Lang.t("&7Пинг: &f") + live.networkHandler.getLatency() + Lang.t(" мс"));
-        } else if (lastProto[0] > 0) {
+            if (live.networkHandler != null) head.add(Lang.t("&7Пинг: &f") + live.networkHandler.getLatency() + Lang.t(" мс"));
+        } else if (lastProto[0] >= 0) {
             head.add(Lang.t("&7Последний клиент: &f") + dev.bastionac.core.ClientVersion.versionLabel(lastProto[0]));
         }
         head.add("&8" + uuid);
@@ -129,6 +129,7 @@ public final class ACDossierMenu {
             CaseFile c = cases.get(i);
             argusLore.add("&7#" + c.id + " " + c.verdict.colour + c.verdict.label()
                     + (c.label != CaseFile.Label.NONE ? " &8(" + c.label.label() + ")" : ""));
+            if (c.reducedObservation) argusLore.add("&e" + dev.bastionac.core.ClientVersion.REDUCED);
         }
         argusLore.add(Lang.t("&8➜ дела Аргуса"));
         gui.button(20, GuiItems.item(Items.ENDER_EYE, Lang.t("&5👁 Аргус &8(") + cases.size() + ")", argusLore),
@@ -202,7 +203,7 @@ public final class ACDossierMenu {
     private static final int LINKS_PER_PAGE = 28;
 
     /**
-     * The account's links as heads (12.11, owner): left click opens the other player's dossier —
+     * The account's links as heads (prior incident, owner): left click opens the other player's dossier —
      * online or not — so a chain of accounts can be walked from one to the next; right click opens
      * the pair's card with the rulings.
      */
@@ -281,29 +282,11 @@ public final class ACDossierMenu {
                 }
             }
             if (newestFile != null) {
-                lastProto[0] = readHeaderProtocol(newestFile);
+                lastProto[0] = dev.bastionac.telemetry.TelemetryReader.readProtocol(newestFile);
             }
         } catch (Exception ignored) {
             // No folder yet, or a file vanished under the janitor: the count is what it is.
         }
-    }
-
-    private static int readHeaderProtocol(Path btlGz) {
-        try (var in = new java.util.zip.GZIPInputStream(Files.newInputStream(btlGz))) {
-            byte[] buf = in.readNBytes(512);
-            String head = new String(buf, StandardCharsets.UTF_8);
-            int idx = head.indexOf("\"protocol\":");
-            if (idx >= 0) {
-                int i = idx + "\"protocol\":".length();
-                while (i < head.length() && (head.charAt(i) == ' ' || head.charAt(i) == '\t')) i++;
-                int start = i;
-                if (i < head.length() && head.charAt(i) == '-') i++;
-                while (i < head.length() && Character.isDigit(head.charAt(i))) i++;
-                if (i > start) return Integer.parseInt(head.substring(start, i));
-            }
-        } catch (Exception ignored) {
-        }
-        return -1;
     }
 
     private static String at(long ms) {

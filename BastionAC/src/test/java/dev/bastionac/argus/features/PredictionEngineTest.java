@@ -147,4 +147,24 @@ class PredictionEngineTest {
         assertEquals(123,crop.priorUseItem);assertEquals(1010,crop.priorUseT);assertEquals(all.moveX.a[0],crop.moveX.a[0]);
         assertFalse(all.truncated);assertEquals(all.records,crop.records);
     }
+    @Test void snapBackAfterIdlePauseAndSameTickIsDetected() {
+        var s=new SessionData();s.protocol=769;
+        // 8 episodes: pause -> snap +95 deg -> snap back -95 deg next tick, with an attack in window.
+        long t=1000;
+        for(int ep=0;ep<8;ep++) {
+            t+=600;
+            int tick=(int)(t/50);
+            s.moveT.add(t);s.moveTick.add(tick);s.moveFlags.add(MV_LOOK);s.moveYaw.add(0f);s.movePitch.add(0f);
+            t+=50;tick++;
+            s.moveT.add(t);s.moveTick.add(tick);s.moveFlags.add(MV_LOOK);s.moveYaw.add(95f);s.movePitch.add(0f);
+            var a=new SessionData.Attack();a.t=t;a.targetId=1;s.attacks.add(a);
+            t+=50;tick++;
+            s.moveT.add(t);s.moveTick.add(tick);s.moveFlags.add(MV_LOOK);s.moveYaw.add(0f);s.movePitch.add(0f);
+        }
+        var fs=new FeatureSet();
+        CombatPredictionEngine.analyze(s,fs);
+        var sb=fs.raw().get("cmb.snap_back");
+        assertNotNull(sb);
+        assertTrue(sb.num>=7,"Expected snap-backs after idle pauses to be detected, got "+sb.num);
+    }
 }

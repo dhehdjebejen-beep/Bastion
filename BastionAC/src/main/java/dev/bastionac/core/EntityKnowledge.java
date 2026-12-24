@@ -22,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * bundles included); an attack on one it was never sent is a guess, and a
  * guess is not something a mouse can make.
  *
- * <p>Ids are not compared with the server's counter: other mods (Herobrine,
+ * <p>Ids are not compared with the server's counter: other mods (custom NPCs,
  * Polymer) give their packet-only entities ids from their own ranges, and
  * those reach the client through the same spawn packets, so they are known
  * here like any other.
@@ -55,8 +55,16 @@ public final class EntityKnowledge {
         KNOWN.remove(player);
     }
 
+    public static void shutdown() {
+        KNOWN.clear();
+    }
+
     /** Any packet on its way to the player (from the send hook). */
     public static void onSent(UUID player, Packet<?> packet) {
+        onSent(player, packet, 0);
+    }
+
+    private static void onSent(UUID player, Packet<?> packet, int depth) {
         if (packet instanceof EntitySpawnS2CPacket spawn) {
             Known k = of(player);
             synchronized (k) {
@@ -69,8 +77,8 @@ public final class EntityKnowledge {
             synchronized (k) {
                 for (int id : destroy.getEntityIds()) k.destroyedAt.put(id, now);
             }
-        } else if (packet instanceof BundleS2CPacket bundle) {
-            for (Packet<?> p : bundle.getPackets()) onSent(player, p);
+        } else if (packet instanceof BundleS2CPacket bundle && depth < OutgoingPackets.MAX_BUNDLE_DEPTH) {
+            for (Packet<?> p : bundle.getPackets()) onSent(player, p, depth + 1);
         }
     }
 

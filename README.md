@@ -21,12 +21,12 @@ server — players join with an unmodified client and install nothing.
 
 ## The idea
 
-- **Light, as measured.** On a two-core server with 50 players BastionAC 4.0 adds
-  +5.8 % of one core across rotated runs (MSPT 40.1 ms vs 41.6 ms plain); Grim
-  adds +6.3 % in the same rotated setup, and rises to +11.6 % / 24.5 ms when
-  players cluster in 32 blocks while BastionAC stays at 17.6 ms. Method,
-  repeats, limits and the scripts to reproduce it are in the
-  [benchmark report](BastionAC/BENCHMARK.md).
+- **Light and sharp, as measured.** On a two-core server with 50 honest players,
+  BastionAC 4.0 adds +5.8% of one core across rotated runs (MSPT 40.1 ms vs
+  41.6 ms plain); on the `4.4` detection matrix (16 isolated bots), BastionAC
+  **4.4** catches **12/12 cheats live (`0/4` FP)** with **P99 57.47 ms** vs
+  **7/12** and **149.71 ms** for Grim 2.3.74. Method, repeats, limits and scripts
+  are in the [benchmark report](BastionAC/BENCHMARK.md).
 - **Zero trust towards every player.** Before login a player gets nothing: no
   world (empty chunks instead), no chat, no inventory, no commands, no packets
   for their own mods. Trust is never granted for a name, an IP or a "premium"
@@ -54,9 +54,14 @@ server — players join with an unmodified client and install nothing.
   depend on it (clients older than 1.21.2 send no tick ends and no keys of their own).
 - **Running in production** on a live offline-mode server (Java Edition
   1.21.1 – 26.3, any launcher).
+- **Publication policy starting January 1.** Starting January 1, public releases
+  in this repository will gradually have selected server-side checks, features,
+  and model precision trimmed for security reasons. Public updates will become
+  less frequent and arrive with a longer delay. For inquiries about installing the
+  full anti-cheat build or commercial server usage, contact the author:
+  [@dhehdjebejen-beep](https://github.com/dhehdjebejen-beep).
 - **The published code can lag behind the live build.** For security reasons,
-  updates reach this repository on a schedule and with a delay, so the server may run
-  a newer and stronger build than the one published here.
+  updates reach this repository on a schedule and with a delay.
 - In-game texts support Russian and English (configurable live with `/bac lang`,
   `/auth lang`, `/claims lang`). Code comments and this documentation are in English.
 
@@ -66,7 +71,7 @@ server — players join with an unmodified client and install nothing.
 |---|---|---|
 | [**BastionAuth**](BastionAuth) | 2.0.0 | Login and registration for offline-mode servers: Argon2id with a server pepper, simplified single-argument `/reg <password>`, packet firewall before login, adaptive 4-tier AntiBot with GUI and virtual-map captcha, dual-window IP serial-registration limiter (`2` in `10` min, `3` in `60` min) with `/auth reglimit status\|clear`, TOTP 2FA, multi-account detection with daily ledger recount, address bans (`/банip`) and full login IP history, growing per-IP account quota, and sessions bound to IP, client profile and launcher installation. |
 | [**BastionClaims**](BastionClaims) | 1.21.0 | Land claims protected by server-side mixins, not only client callbacks: pistons, fluids, hoppers, dispensers and crafters, explosions, fire (including extinguishing legacy lava/lightning fire on claims/spawn), projectiles, falling blocks, griefing mobs (including enderman block pickup/placement), allays, copper golems, portals, fishing rods, sculk. Full-height 2D claims by default (3D in Advanced), `/приват` menu and built-in `/claim help` / `/приват помощь` with Russian subcommands, zone `resize`, `mobspawn` hostile-spawn flag, member roles, protected spawn zone, and operator WorldEdit with undo. |
-| [**BastionAC**](BastionAC) | 4.1.0 | Anti-cheat engine: 42 live checks (including elytra flight physics and wind-charge/explosion impulse tracking) with decay buffers, lag-compensated combat, protocol invariants, Meteor and Wurst signatures, and an **InfoShield** hiding enclosed ores, far/buried storage, walls-occluded players and items. **Argus 4.1** expands offline analysis to 64 features (`move.high_jump`, `move.vert_teleport`, `move.ground_spoof`, `elytra.*`), adds sliding `BurstWindow` burst detection, `ACT_KICK` / `Signal.Kind.AC_KICK` kick telemetry, and `onlyWeakPingGapSuspect` jitter protection without adding tick-thread lag. |
+| [**BastionAC**](BastionAC) | 4.4 | Anti-cheat engine: 42 live checks (elytra flight physics, wind-charge/explosion impulses, PvE `HitboxHistory`, adaptive `CommonPing` with 8-slot in-flight ring buffer, universal periodic `RhythmTracker`) with decay buffers, lag-compensated combat, protocol invariants, Meteor and Wurst signatures, and an **InfoShield** hiding enclosed ores, far/buried storage, walls-occluded players and items. **Argus `lab-4.4`** (`98` features + `sig`, `0/1 192` FP across two independent worlds, `ordinary` `1 463/1 536`, `TOGGLER` `156/192`, `Analysis.run` **`-61.2%`** faster) plus telemetry v2 and a private packet-only **3D replay viewer** (`/bac replay`). |
 
 Each mod works on its own. When they run together, they talk through soft
 reflection bridges, and no mod has a hard dependency on another:
@@ -145,7 +150,7 @@ To install, put the jar into the server's `mods/` folder next to
 
 ## Tests
 
-The repository has 614 unit tests: 130 in BastionAuth, 83 in BastionClaims and 401
+The repository has 982 unit tests: 166 in BastionAuth, 86 in BastionClaims and 730
 in BastionAC. Run them with `./gradlew test` in a module folder.
 The Argus model is trained and measured on the Argus Lab bench
 (`./gradlew argusLab` in `BastionAC`).

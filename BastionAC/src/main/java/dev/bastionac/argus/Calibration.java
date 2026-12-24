@@ -55,7 +55,11 @@ public final class Calibration {
     public int missedCheaters;
     public long fittedAt;
     /** The prior this model was fitted on top of; another one shipped → refit (3.3). */
-    public String priorVersion = Prior.get().version();
+    public String priorVersion;
+
+    public Calibration() {
+        priorVersion = Prior.get().version();
+    }
 
     /** One labelled case: evidence per feature before weighting, the signals' evidence, and the owner's call. */
     public record Sample(Map<String, Double> evidence, double signals, boolean cheater, double weight) {

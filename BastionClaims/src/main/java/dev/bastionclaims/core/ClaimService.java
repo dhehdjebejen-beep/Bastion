@@ -69,7 +69,7 @@ public final class ClaimService {
         boolean unlimited = ProtectionService.isOp(p) && cfg().opBypassLimits;
         if (!unlimited) {
             int hours = ProtectionService.playHours(p);
-            int maxClaims = cfg().maxClaimsFor(hours);
+            int maxClaims = maxClaimsFor(p);
             if (ClaimManager.countOf(p.getUuid()) >= maxClaims) {
                 return failRaw(cfg().message("create.limitClaims", maxClaims, hours)
                         + "\n" + cfg().message("limit.progress", cfg().progressText(hours)));
@@ -238,36 +238,61 @@ public final class ClaimService {
      */
     public static String selectionHint() {
         boolean twoD = cfg().fullHeightByDefault;
-        String primary = Lang.t("&aСоздать: &f/claim create <название>");
+        String primary = Lang.t("&aСоздать: &f/приват создать <название>");
         String primaryNote = twoD ? Lang.t(" &8(во всю высоту, от бедрока до неба)") : Lang.t(" &8(куб ровно по двум точкам)");
         String other = twoD
-                ? Lang.t("&8Нужен куб ровно по точкам: &7/claim create3d <название>")
-                : Lang.t("&8Нужно во всю высоту: &7/claim create2d <название>");
+                ? Lang.t("&8Нужен куб ровно по точкам: &7/приват создать3д <название>")
+                : Lang.t("&8Нужно во всю высоту: &7/приват создать2д <название>");
         return primary + primaryNote + "\n" + other;
     }
 
-    /** Effective block limit for {@code p} (play-time tier plus purchased expansions). */
+    /** Effective claim-slot limit for {@code p} (play-time tier). */
+    public static int maxClaimsFor(ServerPlayerEntity p) {
+        return maxClaimsFor(ProtectionService.playHours(p), 0);
+    }
+
+    /** Effective claim-slot limit from play-time hours and bonus claim slots (overflow-safe). */
+    public static int maxClaimsFor(int playHours, int bonusClaims) {
+        int base = cfg().maxClaimsFor(playHours);
+        if (bonusClaims <= 0) return base;
+        return base > Integer.MAX_VALUE - bonusClaims ? Integer.MAX_VALUE : base + bonusClaims;
+    }
+
+    /** Effective block limit for {@code p} (play-time tier plus bonus expansions). */
     public static long maxBlocksFor(ServerPlayerEntity p) {
-        return maxBlocksFor(ProtectionService.playHours(p), PlayerExpansions.bonusBlocks(p.getUuid()));
+        return maxBlocksFor(
+                ProtectionService.playHours(p),
+                PlayerExpansions.bonusBlocks(p.getUuid()),
+                0L);
     }
 
     /** Effective block limit from play-time hours and purchased bonus blocks (overflow-safe). */
     public static long maxBlocksFor(int playHours, long bonusBlocks) {
+        return maxBlocksFor(playHours, bonusBlocks, 0L);
+    }
+
+    /** Effective block limit from play-time hours, purchased expansions, and privilege bonus blocks (overflow-safe). */
+    public static long maxBlocksFor(int playHours, long purchasedBonusBlocks, long privilegeBonusBlocks) {
         long base = cfg().maxBlocksFor(playHours);
-        if (bonusBlocks <= 0) return base;
-        return base > Long.MAX_VALUE - bonusBlocks ? Long.MAX_VALUE : base + bonusBlocks;
+        long total = base;
+        if (purchasedBonusBlocks > 0) {
+            total = total > Long.MAX_VALUE - purchasedBonusBlocks ? Long.MAX_VALUE : total + purchasedBonusBlocks;
+        }
+        if (privilegeBonusBlocks > 0) {
+            total = total > Long.MAX_VALUE - privilegeBonusBlocks ? Long.MAX_VALUE : total + privilegeBonusBlocks;
+        }
+        return total;
     }
 
     private static String expandHint() {
         ClaimConfig.Expansion ex = cfg().expansion;
         if (ex == null || !ex.enabled) return "";
-        return "\n" + String.format(Lang.t("&7Увеличить лимит на &f%s&7 блоков за &f%s&7: &f/claim expand"),
-                Fmt.num(ex.blocksPerPack), MaxCoreBridge.formatMoney(ex.priceKopecks));
+        return "\n" + String.format(Lang.t("&7Увеличить лимит на &f%s&7 блоков: &f/приват расширить"),
+                Fmt.num(ex.blocksPerPack));
     }
 
     /**
-     * Purchases one block-limit expansion pack via MaxCore Treasury and records it
-     * atomically in {@link PlayerExpansions}.
+     * Block-limit expansion requires an external economy provider in this standalone build.
      */
     public static Result tryExpandBlocks(ServerPlayerEntity p) {
         ClaimConfig.Expansion ex = cfg().expansion;
@@ -277,31 +302,7 @@ public final class ClaimService {
         if (ProtectionService.isOp(p) && cfg().opBypassLimits) {
             return failRaw(Lang.t("&7У операторов и так нет лимита блоков — покупать расширение не нужно."));
         }
-        if (PlayerExpansions.isReadFailed()) {
-            return failRaw(Lang.t("&cНе удалось сохранить расширение: повреждён файл expansions.json. Обратитесь к администрации."));
-        }
-        int currentPacks = PlayerExpansions.packsOf(p.getUuid());
-        if (ex.maxPacks > 0 && currentPacks >= ex.maxPacks) {
-            return failRaw(String.format(Lang.t("&cДостигнут предел купленных расширений (%s)."), ex.maxPacks));
-        }
-        long currentBonus = PlayerExpansions.bonusBlocks(p.getUuid());
-        if (currentBonus > Long.MAX_VALUE / 4 - ex.blocksPerPack) {
-            return failRaw(Lang.t("&cДостигнут максимальный предел расширения блоков."));
-        }
-        if (!MaxCoreBridge.hasEconomy()) {
-            return failRaw(Lang.t("&cПокупка недоступна: экономика сервера не отвечает."));
-        }
-        MaxCoreBridge.ChargeResult charge = MaxCoreBridge.charge(
-                p, ex.priceKopecks, "claim.expand", "+" + ex.blocksPerPack + " блоков лимита привата");
-        if (!charge.ok()) {
-            return failRaw(charge.errorMessage());
-        }
-        PlayerExpansions.grant(p.getUuid(), p.getGameProfile().name(), ex.blocksPerPack, ex.priceKopecks);
-        long nextLimit = maxBlocksFor(p);
-        String msg = String.format(
-                Lang.t("&aЛимит блоков расширен на &f+%s&a за &f%s&a! &7Новый лимит: &f%s &7блоков."),
-                Fmt.num(ex.blocksPerPack), MaxCoreBridge.formatMoney(ex.priceKopecks), Fmt.num(nextLimit));
-        return new Result(true, msg, null);
+        return failRaw(Lang.t("&cПокупка недоступна: внешняя экономика не подключена."));
     }
 
     /**
@@ -328,7 +329,7 @@ public final class ClaimService {
                 target.getGameProfile().name(),
                 hours,
                 ClaimManager.countOf(target.getUuid()),
-                cfg().maxClaimsFor(hours),
+                maxClaimsFor(target),
                 c.cost(),
                 maxBlocksFor(target));
     }

@@ -28,8 +28,7 @@ import java.util.function.Consumer;
  * of vanilla's inventory-cleanup paths fire.
  *
  * <p>Nothing in this window is an item anybody should own. The two papers are
- * props, tagged with {@link #MARKER_KEY} (the same key MaxCore's and
- * BastionClaims' windows use, so MaxCore's join sweep clears all of them), and
+ * props, tagged with {@link #MARKER_KEY}, and
  * the window is static: every way of touching the result slot — click, number
  * key, Q, shift — confirms and moves nothing, every other click is refused. The
  * result used to be takeable straight into the hotbar with a number key, and

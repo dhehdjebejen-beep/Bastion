@@ -16,6 +16,7 @@ public final class PacketFeatures {
     private PacketFeatures() {}
 
     public static void analyze(SessionData s, FeatureSet out) {
+        if (s == null || out == null) return;
         boolean tickProtocol = s.protocol < 0 || s.protocol >= 768;
         boolean tickClock = s.tickEndT.n > 200 && tickProtocol;
         double hours = Math.max(1e-6, s.durationMs() / 3_600_000.0);
@@ -23,7 +24,7 @@ public final class PacketFeatures {
 
         if (tickClock) tickRate(s, out);
         // One episode is one crossing of 350 ms, however long the balance stays down there. Every
-        // second used to count: 04.11 a stall left an honest client at -379 ms, and 97 "episodes"
+        // second used to count: prior incident a stall left an honest client at -379 ms, and 97 "episodes"
         // in 104 seconds banned it. And the client must really have gained time around that moment
         // — a stall and the burst after it gain nothing, a timer keeps what it took.
         int episodes = 0;
@@ -40,10 +41,79 @@ public final class PacketFeatures {
         }
         out.perHour("pkt.timer_episodes", episodes, hours);
         if (tickClock) extraMoves(s, out);
+        if (tickProtocol && s.tickEndT.n >= 5) duplicateLooks(s, out);
         // Old clients go quiet whenever they stand still: only a real tick clock can show a held-back stream.
         if (tickClock) blindStalls(s, out, s.tickEndT, events, hours);
         pingGap(s, out);
+        if (s.keepAliveT.n >= 12) {
+            var net = Physical.net(s);
+            if (net.qualified() >= 12) out.sample("pkt.overtakes", net.repeatedOvertake() ? net.overtakeEpochs() : 0);
+        }
         phaseLoops(s, out, hours);
+        pitchOutside(s, out);
+        clickMotion(s, out);
+        InteractionFeatures.offhand(s, out);
+    }
+
+    /** The nearest probe can be answered just after the queued packets arrive. */
+    static boolean delayed(SessionData s, long t) {
+        int lo = MovementFeatures.lowerBound(s.tickEndT.a, s.tickEndT.n, t - 100);
+        if (lo + 11 < s.tickEndT.n && s.tickEndT.a[lo + 11] <= t + 100) return true;
+        int pong = MovementFeatures.lowerBound(s.pongT.a, s.pongT.n, t);
+        if (pong > 0 && (pong == s.pongT.n || t - s.pongT.a[pong - 1] < s.pongT.a[pong] - t)) pong--;
+        return pong < s.pongT.n && Math.abs(s.pongT.a[pong] - t) <= 5000 && s.pongRtt.a[pong] > 300;
+    }
+
+    private static void pitchOutside(SessionData session, FeatureSet out) {
+        int moves = Math.min(session.moveT.n, Math.min(session.moveFlags.n, session.movePitch.n));
+        int looks = 0, outside = 0;
+        for (int index = 0; index < moves; index++) {
+            if ((session.moveFlags.a[index] & MV_LOOK) == 0) continue;
+            float pitch = session.movePitch.a[index];
+            if (!Float.isFinite(pitch)) continue;
+            looks++;
+            if (Math.abs(pitch) > 90) {
+                outside++;
+                out.moment("rot.pitch_outside", session.moveT.a[index]);
+            }
+        }
+        if (looks > 0) out.rate("rot.pitch_outside", outside, looks);
+    }
+
+    private static void clickMotion(SessionData session, FeatureSet out) {
+        int moves = Math.min(Math.min(session.moveT.n, session.moveFlags.n), Math.min(session.moveX.n, session.moveZ.n));
+        if (session.clickT.n == 0 || moves < 2) return;
+        int nextMove = 0, previous = -1, current = -1;
+        int movingClicks = 0;
+        for (int index = 0; index < session.clickT.n; index++) {
+            long time = session.clickT.a[index];
+            while (nextMove < moves && session.moveT.a[nextMove] <= time) {
+                if ((session.moveFlags.a[nextMove] & MV_POS) != 0) {
+                    previous = current;
+                    current = nextMove;
+                }
+                nextMove++;
+            }
+            if (previous < 0) continue;
+            int env = current < session.moveEnv.n ? session.moveEnv.a[current] : 0;
+            if ((env & (MovementFeatures.EXCLUDE | ENV_ICE)) != 0 || anyIn(session.velT, time - 1500, time)
+                    || anyIn(session.tpSentT, time - 700, time) || anyIn(session.corrT, time - 700, time)) continue;
+            long gap = session.moveT.a[current] - session.moveT.a[previous];
+            double distance = Math.hypot(session.moveX.a[current] - session.moveX.a[previous],
+                    session.moveZ.a[current] - session.moveZ.a[previous]);
+            if (!Double.isFinite(distance)) continue;
+            boolean moving = time - session.moveT.a[current] <= 100 && gap >= 0 && gap <= 100
+                    && (distance >= 0.12 || ((env & ENV_SPRINTING) != 0 && distance > 0.05));
+            out.rate("inv.click_motion", moving ? 1 : 0, 1);
+            if (moving) {
+                out.moment("inv.click_motion", time);
+                movingClicks++;
+            }
+        }
+        if (movingClicks >= 12) {
+            var motion = Physical.inventory(session,out);
+            if (motion.pairs() > 0) out.sample("inv.drive_series", motion.sustained() ? motion.provenTicks() : 0);
+        }
     }
 
     /** Half of the window an episode is checked in: wider than any stall and its burst. */
@@ -102,6 +172,35 @@ public final class PacketFeatures {
         for (long units = support; units > 0; units--) out.sample("pkt.tick_rate", rate);
     }
 
+    /** Identical rotation-only packets in consecutive client ticks. Arrival time
+     * alone cannot distinguish a repeated packet from a stalled connection. */
+    private static void duplicateLooks(SessionData s, FeatureSet out) {
+        if (s.moveTick.n != s.moveT.n || s.moveYaw.n != s.moveT.n || s.movePitch.n != s.moveT.n) return;
+        int previous = -2, run = 0;
+        for (int i = 0; i < s.moveT.n;) {
+            int start = i, tick = s.moveTick.a[i], look = -1;
+            boolean duplicate = false;
+            while (i < s.moveT.n && s.moveTick.a[i] == tick) {
+                int flags = s.moveFlags.a[i];
+                if ((flags & (MV_LOOK | MV_POS)) == MV_LOOK && (s.moveEnv.a[i] & ENV_VEHICLE) == 0
+                        && Float.isFinite(s.moveYaw.a[i]) && Float.isFinite(s.movePitch.a[i])) {
+                    if (look >= 0 && flags == s.moveFlags.a[look] && s.moveYaw.a[i] == s.moveYaw.a[look]
+                            && s.movePitch.a[i] == s.movePitch.a[look]) duplicate = true;
+                    look = i;
+                }
+                i++;
+            }
+            if (look < 0) continue;
+            long t = s.moveT.a[look];
+            if (anyIn(s.tpSentT, s.moveT.a[start] - 1000, t + 50) || anyIn(s.tpConfT, t - 200, t + 100)
+                    || anyIn(s.corrT, t - 500, t + 100)) continue;
+            run = duplicate ? (tick == previous + 1 ? run + 1 : 1) : 0;
+            previous = tick;
+            out.rate("pkt.order_dups", run >= 3 ? 1 : 0, 1);
+            if (run >= 3) out.moment("pkt.order_dups", t);
+        }
+    }
+
     /** Ticks with two or more positions and no teleport confirm to explain the extra one. */
     static void extraMoves(SessionData s, FeatureSet out) {
         int n = s.moveT.n;
@@ -135,11 +234,14 @@ public final class PacketFeatures {
     static void blindStalls(SessionData s, FeatureSet out, Prim.Longs clock, Prim.Longs quiet, double hours) {
         long[] t = clock.a;
         int count = 0;
+        double usual = Double.NaN;
         for (int i = 1; i < clock.n; i++) {
             long a = t[i - 1], b = t[i];
             if (b - a < 600) continue;
             if (anyIn(quiet, a - 10_000, b + 500)) continue;   // respawn, teleport, world change: loading screens
-            if (answeredPromptly(s, a + 100, b - 50)) {
+            if (s.pongRtt.n == 0) break;
+            if (Double.isNaN(usual)) usual = medianRtt(s);
+            if (answeredPromptly(s, a + 100, b - 50, usual)) {
                 count++;
                 out.moment("pkt.blind_stall", a);
             }
@@ -149,14 +251,20 @@ public final class PacketFeatures {
 
     /**
      * A ping answered in the gap at the client's usual speed: the connection was alive and only the
-     * movement stopped. A client whose game froze (a lag spike) answers late, if at all — 04.11 and
-     * 07.11 two players' stalls were "alive" by pings that took two seconds to come back.
+     * movement stopped. A client whose game froze (a lag spike) answers late, if at all — prior incident and
+     * prior incident two players' stalls were "alive" by pings that took two seconds to come back.
      */
     static boolean answeredPromptly(SessionData s, long from, long to) {
-        if (s.pongRtt.n == 0) return false;
+        return s.pongRtt.n != 0 && answeredPromptly(s, from, to, medianRtt(s));
+    }
+
+    private static double medianRtt(SessionData s) {
         double[] all = new double[s.pongRtt.n];
         for (int i = 0; i < all.length; i++) all[i] = s.pongRtt.a[i];
-        double usual = Stats.median(all);
+        return Stats.median(all);
+    }
+
+    private static boolean answeredPromptly(SessionData s, long from, long to, double usual) {
         int alive=0;
         for (int i = MovementFeatures.lowerBound(s.pongT.a, s.pongT.n, from); i < s.pongT.n && s.pongT.a[i] <= to; i++) {
             // A response sent before this gap may spend its RTT queued together
@@ -173,9 +281,10 @@ public final class PacketFeatures {
      * keep-alive alone, so pings sent after it overtake it; a stalled connection delivers them all in
      * one burst, the keep-alive no later than the pings behind it. Round trips alone said nothing: a
      * keep-alive goes out every 15 s, a ping every 2 s, and in the same stall the older packet simply
-     * waited longer (08.11: a ban for "954 ms of faked ping", and 350 ms on another jittery player).
+     * waited longer (prior incident: a ban for "954 ms of faked ping", and 350 ms on another jittery player).
      */
     static void pingGap(SessionData s, FeatureSet out) {
+        double[] near = null;
         for (int i = 0; i < s.keepAliveT.n; i++) {
             long arrived = s.keepAliveT.a[i];
             long sent = arrived - s.keepAliveRtt.a[i];
@@ -201,10 +310,10 @@ public final class PacketFeatures {
             // Nothing sent after it came back first: against the pings around it, as before.
             int a0 = MovementFeatures.lowerBound(s.pongT.a, s.pongT.n, arrived - 10_000);
             int cnt = 0;
-            double[] near = new double[Math.max(0, Math.min(s.pongT.n - a0, 32))];
+            if (near == null) near = new double[128];
             for (int j = a0; j < s.pongT.n && s.pongT.a[j] <= arrived + 10_000 && cnt < near.length; j++) near[cnt++] = s.pongRtt.a[j];
             if (cnt < 2) continue;
-            out.sample("pkt.ping_gap", s.keepAliveRtt.a[i] - Stats.median(java.util.Arrays.copyOf(near, cnt)));
+            out.sample("pkt.ping_gap", s.keepAliveRtt.a[i] - Stats.percentile(near, cnt, .5));
         }
     }
 

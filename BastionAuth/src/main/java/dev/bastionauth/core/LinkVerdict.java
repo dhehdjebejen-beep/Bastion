@@ -24,7 +24,7 @@ import java.util.Locale;
  *   <li>{@link #TRUSTED} — reviewed and allowed. The pair may deal with each
  *       other as two strangers: transfers, duels, auction, trade, marriage,
  *       and one's overdue loan no longer bars the other from borrowing (the
- *       microloan limit itself ignores links since MaxCore 4.4.4). The referral bonus still
+ *       microloan limit itself ignores links). The referral bonus still
  *       counts them as one person — inviting yourself is not an invitation.
  *       The link stays on record.</li>
  *   <li>{@link #WATCH} — reviewed and kept restricted. Behaves exactly like
@@ -38,7 +38,8 @@ import java.util.Locale;
 public enum LinkVerdict {
     NEW(Lang.k("Не проверена"), "&e", Lang.k("&7Решает оценка связи")),
     TRUSTED(Lang.k("Доверенная"), "&a", Lang.k("&7Без ограничений между ними; реферальный бонус — одно лицо")),
-    WATCH(Lang.k("Под наблюдением"), "&6", Lang.k("&7Ограничения действуют, связь просмотрена")),
+    FAMILY(Lang.k("Семья"), "&b", Lang.k("&7Один IP разрешён; мелкие/средние переводы свободны, крупные под контролем 161-ФЗ")),
+    WATCH(Lang.k("Под наблюдением"), "&6", Lang.k("&7Решает оценка связи, пара просмотрена")),
     ALT(Lang.k("Мультиаккаунт"), "&c", Lang.k("&7Ограничения действуют всегда, без оглядки на оценку"));
 
     private final String label;
@@ -68,7 +69,7 @@ public enum LinkVerdict {
 
     /** True when this verdict alone decides the gate, without consulting the score. */
     public boolean decidesAlone() {
-        return this == TRUSTED || this == ALT;
+        return this == TRUSTED || this == FAMILY || this == ALT;
     }
 
     /** What {@code accountsLinked} must answer when {@link #decidesAlone()}. */
@@ -91,6 +92,7 @@ public enum LinkVerdict {
         if (raw == null) return null;
         return switch (raw.trim().toLowerCase(Locale.ROOT)) {
             case "доверять", "доверенная", "доверена", "своя", "trusted", "trust", "ok" -> TRUSTED;
+            case "семья", "семейная", "братья", "родственники", "family", "fam" -> FAMILY;
             case "наблюдать", "наблюдение", "watch" -> WATCH;
             case "мульти", "мультиакк", "мультиаккаунт", "alt", "twin" -> ALT;
             case "сброс", "сбросить", "новая", "new", "reset", "-" -> NEW;

@@ -22,6 +22,15 @@ public final class ClientVersion {
 
     /** 1.21.2, the first protocol with a real ClientTickEnd. */
     public static final int FIRST_REAL_TICK_END = 768;
+    public static final String REDUCED = "пониженная наблюдаемость (1.21.1 Via)";
+
+    public static boolean legacy(int protocol) {
+        return protocol >= 0 && protocol < FIRST_REAL_TICK_END;
+    }
+
+    public static String observation(boolean reduced) {
+        return reduced ? " — " + REDUCED : "";
+    }
 
     private static volatile boolean resolved;
     private static volatile Object api;
@@ -50,11 +59,11 @@ public final class ClientVersion {
                     protoGetName = pv.getMethod("getName");
                 } catch (Throwable ignored) {
                 }
-                BastionAC.LOGGER.info("ViaVersion found: client protocol versions are taken into account");
+                BastionAC.LOGGER.info("Обнаружен ViaVersion: учитываются версии протоколов клиентов");
             } catch (ClassNotFoundException e) {
                 // No Via: every client is native.
             } catch (Throwable t) {
-                BastionAC.LOGGER.warn("ViaVersion present but its API could not be read ({}); treating every client as native",
+                BastionAC.LOGGER.warn("API ViaVersion недоступен ({}); используется протокол сервера",
                         t.toString());
             }
             resolved = true;
@@ -77,7 +86,11 @@ public final class ClientVersion {
 
     /** Human-readable Minecraft version string for a protocol number (ViaVersion + fallback table). */
     public static String versionLabel(int proto) {
-        if (proto <= 0) {
+        return versionName(proto) + observation(legacy(proto));
+    }
+
+    private static String versionName(int proto) {
+        if (proto < 0) {
             return viaPresent() ? "1.21.11 (нативная)" : "1.21.11";
         }
         resolve();
@@ -127,7 +140,6 @@ public final class ClientVersion {
 
     /** True when the client's tick ends are Via's timer, not the client's own. */
     public static boolean syntheticTickEnd(UUID player) {
-        int p = protocolOf(player);
-        return p > 0 && p < FIRST_REAL_TICK_END;
+        return legacy(protocolOf(player));
     }
 }

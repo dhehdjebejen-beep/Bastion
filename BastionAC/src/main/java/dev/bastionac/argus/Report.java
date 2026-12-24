@@ -96,11 +96,20 @@ final class Report {
         sb.append(Lang.t("\nДАННЫЕ\n"));
         sb.append(String.format(Locale.ROOT, Lang.t("  %.1f мин телеметрии, файлов %d; ударов %d, сломано блоков %d, руд с контекстом %d%n"),
                 o.minutes, o.files.size(), o.attacks, o.broken, o.ores));
-        sb.append(Lang.t("  клиент: ")).append(o.brand == null ? "?" : o.brand).append(Lang.t(", протокол "))
+        sb.append(Lang.t("  клиент: ")).append(o.brand == null ? "?" : o.brand)
+                .append(o.brandUnknown ? Lang.t(" (нестандартный бренд!)") : "")
+                .append(Lang.t(", протокол "))
                 .append(o.protocol).append(o.keys ? Lang.t(", клавиши известны (1.21.2+)") : Lang.t(", клавиши неизвестны")).append('\n');
+        if (!o.channels.isEmpty()) {
+            int limit = Math.min(20, o.channels.size());
+            sb.append(Lang.t("  каналы клиента: ")).append(String.join(", ", o.channels.subList(0, limit)));
+            if (o.channels.size() > limit) sb.append(" (+").append(o.channels.size() - limit).append(')');
+            sb.append('\n');
+        }
         if (o.sampleNote != null) sb.append(Lang.t("  мир: ")).append(o.sampleNote).append('\n');
         if (!o.flagsByCheck.isEmpty()) sb.append(Lang.t("  флаги проверок: ")).append(o.flagsByCheck).append('\n');
-        for (String f : o.files) sb.append(Lang.t("  файл: ")).append(f).append('\n');
+        for (String f : o.files) sb.append(Lang.t("  файл: ")).append(f)
+                .append(dev.bastionac.core.ClientVersion.observation(o.reducedFiles.contains(f))).append('\n');
         if (o.error != null) sb.append(Lang.t("  ОШИБКА РАЗБОРА: ")).append(o.error).append('\n');
 
         sb.append(Lang.t("\nВЫВОДЫ\n"));
@@ -123,7 +132,7 @@ final class Report {
         }
         sb.append(missing.isEmpty() ? "—" : String.join(", ", missing)).append('\n');
 
-        sb.append(Lang.t("\nМОДЕЛЬ\n"));
+        sb.append("\nКАЛИБРОВКА\n");
         sb.append(String.format(Locale.ROOT, Lang.t("  смещение %.2f, меток: читеров %d, чистых %d; макс. оценка у чистых %.3f; норм в базе %d сессий%n"),
                 cal.bias, cal.cheaters, cal.clean, cal.maxCleanScore, base.sessions()));
         Map<String, Double> w = cal.weights;

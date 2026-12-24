@@ -7,6 +7,7 @@ import com.mojang.brigadier.suggestion.SuggestionProvider;
 import com.mojang.brigadier.tree.LiteralCommandNode;
 import dev.bastionclaims.BastionClaims;
 import dev.bastionclaims.config.ClaimConfig;
+import dev.bastionclaims.core.BlockNames;
 import dev.bastionclaims.core.ClaimEvents;
 import dev.bastionclaims.core.ClaimManager;
 import dev.bastionclaims.core.ClaimPresence;
@@ -17,12 +18,11 @@ import dev.bastionclaims.gui.ClaimMenu;
 import dev.bastionclaims.model.Claim;
 import dev.bastionclaims.util.Fmt;
 import dev.bastionclaims.util.Lang;
+import dev.bastionclaims.util.Worlds;
 import dev.bastionclaims.wand.ClaimWand;
 import net.minecraft.command.CommandSource;
-import net.minecraft.registry.Registries;
 import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.server.network.ServerPlayerEntity;
-import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
@@ -75,6 +75,8 @@ public final class ClaimCommands {
                 .then(literal("помощь").executes(ClaimCommands::help))
                 .then(literal("wand").executes(ClaimCommands::wand))
                 .then(literal("топор").executes(ClaimCommands::wand))
+                .then(literal("изменения").requires(adminCheck).executes(ClaimCommands::changelog))
+                .then(literal("changelog").requires(adminCheck).executes(ClaimCommands::changelog))
                 .then(literal("pos1").executes(c -> posHere(c, 1)))
                 .then(literal("pos2").executes(c -> posHere(c, 2)))
                 // Plain "create" follows config.fullHeightByDefault (2D out of the
@@ -107,12 +109,12 @@ public final class ClaimCommands {
                 .then(literal("add")
                         .then(argument(Lang.arg("игрок"), word()).suggests(onlinePlayers())
                                 .executes(ClaimCommands::trust)
-                                .then(argument(Lang.arg("роль"), word()).suggests(roleNames())
+                                .then(argument(Lang.arg("роль"), greedyString()).suggests(roleNames())
                                         .executes(ClaimCommands::trust))))
                 .then(literal("добавить")
                         .then(argument(Lang.arg("игрок"), word()).suggests(onlinePlayers())
                                 .executes(ClaimCommands::trust)
-                                .then(argument(Lang.arg("роль"), word()).suggests(roleNames())
+                                .then(argument(Lang.arg("роль"), greedyString()).suggests(roleNames())
                                         .executes(ClaimCommands::trust))))
                 .then(literal("remove")
                         .then(argument(Lang.arg("игрок"), word()).suggests(members())
@@ -123,10 +125,9 @@ public final class ClaimCommands {
                 .then(literal("trust")
                         .then(argument(Lang.arg("игрок"), word()).suggests(onlinePlayers())
                                 .executes(ClaimCommands::trust)
-                                .then(argument(Lang.arg("роль"), word()).suggests(roleNames())
+                                .then(argument(Lang.arg("роль"), greedyString()).suggests(roleNames())
                                         .executes(ClaimCommands::trust))))
                 .then(roleTree("role"))
-                .then(roleTree(Lang.t("роль")))
                 .then(literal("untrust")
                         .then(argument(Lang.arg("игрок"), word()).suggests(members())
                                 .executes(ClaimCommands::untrust)))
@@ -136,9 +137,8 @@ public final class ClaimCommands {
                 .then(literal("почему").executes(ClaimCommands::why))
                 .then(literal("trace").executes(ClaimCommands::trace))
                 .then(literal("flag")
-                        .then(argument(Lang.arg("флаг"), word()).suggests(flagNames())
-                                .then(argument(Lang.arg("значение"), word()).suggests(onOff())
-                                        .executes(ClaimCommands::flag))))
+                        .then(argument(Lang.arg("флаг значение"), greedyString()).suggests(words(flagNames(), onOff()))
+                                .executes(ClaimCommands::flag)))
                 .then(literal("addzone").executes(ClaimCommands::addZone))
                 .then(literal("зона").executes(ClaimCommands::addZone))
                 .then(literal("zones").executes(ClaimCommands::zones))
@@ -152,6 +152,7 @@ public final class ClaimCommands {
                         .executes(ClaimCommands::bypass))
                 .then(literal("transfer")
                         .then(literal("confirm").executes(ClaimCommands::transferConfirm))
+                        .then(literal("подтвердить").executes(ClaimCommands::transferConfirm))
                         .then(argument(Lang.arg("игрок"), word()).suggests(onlinePlayers())
                                 .executes(ClaimCommands::transferPrompt)))
                 .then(literal("expand")
@@ -171,7 +172,25 @@ public final class ClaimCommands {
                         .then(literal("confirm").executes(ClaimCommands::deleteConfirm))
                         .then(literal("подтвердить").executes(ClaimCommands::deleteConfirm))));
 
-        dispatcher.register(literal("приват").executes(ClaimCommands::menu).redirect(root));
+        var roles = root.getChild("role");
+        CommandAliases.add(roles, "list", "список");
+        CommandAliases.add(roles, "create", "создать");
+        CommandAliases.add(roles, "delete", "удалить");
+        CommandAliases.add(roles, "perm", "право");
+        CommandAliases.add(roles, "give", "выдать");
+        CommandAliases.add(root, "role", "роль");
+        CommandAliases.add(root, "pos1", "точка1");
+        CommandAliases.add(root, "pos2", "точка2");
+        CommandAliases.add(root, "rename", "переименовать");
+        CommandAliases.add(root, "trace", "трассировка");
+        CommandAliases.add(root, "flag", "флаг");
+        CommandAliases.add(root, "zones", "зоны");
+        CommandAliases.add(root, "delzone", "убратьзону");
+        CommandAliases.add(root, "bypass", "обход");
+        CommandAliases.add(root, "transfer", "передать");
+        dispatcher.register(literal("приват").executes(root.getCommand()).redirect(root));
+        dispatcher.register(literal("wand").executes(ClaimCommands::wand));
+        dispatcher.register(literal("топор").executes(ClaimCommands::wand));
     }
 
     private static ClaimConfig cfg() {
@@ -185,12 +204,24 @@ public final class ClaimCommands {
         return 1;
     }
 
+    private static int changelog(CommandContext<ServerCommandSource> ctx) {
+        for (String line : List.of(
+                "&6Приваты • выпуск 6.1 • 13.12.2026",
+                "&7Гости могут открывать активные торговые таблички.",
+                "&7Обновлена защита от взрывов, огня, молний и падающих блоков.",
+                "&7Добавлены русские команды, названия флагов и подсказки.",
+                "&8Ранее добавлены защита спавна, настройка флагов и изменение границ.")) {
+            ctx.getSource().sendFeedback(() -> Fmt.text(line), false);
+        }
+        return 1;
+    }
+
     private static int help(CommandContext<ServerCommandSource> ctx) throws CommandSyntaxException {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         p.sendMessage(Fmt.text(Lang.t("&6▎ Как заприватить территорию (пошагово)")), false);
-        p.sendMessage(Fmt.text(Lang.t("&e1. &7Возьми топор: &f/приват топор &8(или /claim wand)")), false);
+        p.sendMessage(Fmt.text(Lang.t("&e1. &7Возьми топор: &f/топор &8(или /приват топор)")), false);
         p.sendMessage(Fmt.text(Lang.t("&e2. &7Отметь два противоположных угла: &fЛКМ &7и &fПКМ")), false);
-        p.sendMessage(Fmt.text(Lang.t("&e3. &7Создай приват во всю высоту: &f/приват создать <название>")), false);
+        p.sendMessage(Fmt.text(Lang.t("&e3. &7Создай приват во всю высоту: &f/приват создать2д <название>")), false);
         p.sendMessage(Fmt.text(Lang.t("&8Дополнительно: &f/приват изменить &8(новый размер), &f/приват границы&8, &f/приват добавить <ник>&8, &f/приват список")), false);
         net.minecraft.text.MutableText btn = Fmt.text(Lang.t("&a&l[ 🛡 Открыть меню /приват ]")).copy();
         btn.setStyle(btn.getStyle()
@@ -260,8 +291,7 @@ public final class ClaimCommands {
             p.sendMessage(Fmt.text(cfg().message("list.empty")), false);
             return 0;
         }
-        int hours = ProtectionService.playHours(p);
-        int maxClaims = ProtectionService.isOp(p) && cfg().opBypassLimits ? claims.size() : cfg().maxClaimsFor(hours);
+        int maxClaims = ProtectionService.isOp(p) && cfg().opBypassLimits ? claims.size() : ClaimService.maxClaimsFor(p);
         p.sendMessage(Fmt.text(cfg().message("list.header", claims.size(), maxClaims)), false);
         for (Claim c : claims) {
             p.sendMessage(Fmt.text(cfg().message("list.entry", c.name, c.volume(), c.minX, c.minY, c.minZ)), false);
@@ -278,9 +308,9 @@ public final class ClaimCommands {
         }
         p.sendMessage(Fmt.text(cfg().message("info.header", c.name, c.owner)), false);
         p.sendMessage(Fmt.text(cfg().message("info.bounds",
-                c.minX, c.minY, c.minZ, c.maxX, c.maxY, c.maxZ, c.dim.replace("minecraft:", ""))), false);
+                c.minX, c.minY, c.minZ, c.maxX, c.maxY, c.maxZ, Worlds.name(c.dim))), false);
         String costLine = c.fullHeight
-                ? cfg().message("info.volume", c.area(), c.sizeX(), "∞", c.sizeZ()) + " &8(2D)"
+                ? cfg().message("info.volume", c.area(), c.sizeX(), "∞", c.sizeZ()) + " &8(во всю высоту)"
                 : cfg().message("info.volume", c.volume(), c.sizeX(), c.sizeY(), c.sizeZ());
         p.sendMessage(Fmt.text(costLine), false);
         String members = c.members.isEmpty() ? "&8—" : String.join("&7, &f", c.members);
@@ -293,7 +323,7 @@ public final class ClaimCommands {
         p.sendMessage(Fmt.text(cfg().message("info.guest",
                 onOff(c.guestContainers), onOff(c.guestDoors), onOff(c.guestEntities))), false);
         if (c.roles != null && !c.roles.isEmpty()) {
-            p.sendMessage(Fmt.text(Lang.t("&7Роли: ") + roleList(c) + " &8(/claim role)"), false);
+            p.sendMessage(Fmt.text(Lang.t("&7Роли: ") + roleList(c) + " &8(/приват роль)"), false);
         }
         return 1;
     }
@@ -328,7 +358,7 @@ public final class ClaimCommands {
         // The UUID mirror is what protection checks go through; the name is
         // display-only. When the player is online their exact UUID is used.
         // Optional role: checked before anything changes, so a typo adds nobody.
-        String role = optionalArg(ctx, Lang.t("роль"));
+        String role = optionalArg(ctx, Lang.arg("роль"));
         String roleName = null;
         if (role != null && !role.equalsIgnoreCase("none") && !role.equalsIgnoreCase("нет")) {
             roleName = c.findRole(role);
@@ -352,7 +382,7 @@ public final class ClaimCommands {
             // Offline names cannot be verified, so at least say so out loud —
             // a typo used to add a player who does not exist, silently.
             p.sendMessage(Fmt.text(Lang.t("&7Игрок &f") + target + Lang.t("&7 не в сети — ник не проверить. "
-                    + "&8Если ошибся: &f/claim untrust ") + target), false);
+                    + "&8Если ошибся: &f/приват убрать ") + target), false);
         }
         return 1;
     }
@@ -373,17 +403,33 @@ public final class ClaimCommands {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         Claim c = ownClaimAtFeet(p);
         if (c == null) return 0;
-        String flag = getString(ctx, Lang.arg("флаг")).toLowerCase(Locale.ROOT);
-        boolean on = parseOnOff(getString(ctx, Lang.arg("значение")));
+        String[] parts = getString(ctx, Lang.arg("флаг значение")).trim().split("\\s+", 2);
+        if (parts.length != 2 || !isOnOff(parts[1])) return failRaw(p, "&cФормат команды — /приват флаг <флаг> вкл|выкл");
+        String flag = parts[0];
+        boolean on = parseOnOff(parts[1]);
         if (canonicalFlag(flag) == null) return fail(p, "flag.unknown");
         if (!maySetFlag(p, flag)) {
             p.sendMessage(Fmt.text(Lang.t("&cЭтот флаг меняет только администрация. &7Вам доступны: &f")
-                    + String.join(", ", cfg().playerFlags)), false);
+                    + String.join(", ", cfg().playerFlags.stream().map(ClaimCommands::flagLabel).toList())), false);
             return 0;
         }
         applyFlag(c, flag, on);
-        p.sendMessage(Fmt.text(cfg().message("flag.set", flag, c.name, on ? Lang.t("&aВКЛ") : Lang.t("&cВЫКЛ"))), false);
+        p.sendMessage(Fmt.text(cfg().message("flag.set", flagLabel(flag), c.name, onOff(on))), false);
         return 1;
+    }
+
+    private static final Map<String, String> FLAGS = Map.ofEntries(
+            Map.entry("пвп", "pvp"), Map.entry("мобы", "mobgrief"), Map.entry("уронмобов", "mobdmg"),
+            Map.entry("спавнмобов", "mobspawn"), Map.entry("взрывы", "explosions"), Map.entry("жидкости", "fluids"),
+            Map.entry("поршни", "pistons"), Map.entry("воронки", "hoppers"), Map.entry("огонь", "fire"),
+            Map.entry("сундуки", "containers"), Map.entry("двери", "doors"), Map.entry("существа", "entities"));
+
+    static String flagLabel(String flag) {
+        String key = canonicalFlag(flag);
+        if (Lang.isRussian()) {
+            for (var entry : FLAGS.entrySet()) if (entry.getValue().equals(key)) return entry.getKey();
+        }
+        return flag;
     }
 
     /** The flag's main command name for any of its aliases, or {@code null} when there is no such flag. */
@@ -396,12 +442,12 @@ public final class ClaimCommands {
             case "fluids", "liquids", "water" -> "fluids";
             case "pistons", "piston" -> "pistons";
             case "hoppers", "hopper" -> "hoppers";
-            case "fire", "огонь" -> "fire";
+            case "fire" -> "fire";
             case "containers", "chests" -> "containers";
             case "doors", "buttons" -> "doors";
-            case "entities", "mobs2", "существа" -> "entities";
-            case "mobspawn", "hostiles", "spawns", "спавнмобов" -> "mobspawn";
-            default -> null;
+            case "entities", "mobs2" -> "entities";
+            case "mobspawn", "hostiles", "spawns" -> "mobspawn";
+            default -> FLAGS.get(flag.toLowerCase(Locale.ROOT));
         };
     }
 
@@ -418,19 +464,21 @@ public final class ClaimCommands {
 
     /** Sets one claim flag by its command name; {@code false} when the name is unknown. Shared with {@code /claims flag}. */
     public static boolean applyFlag(Claim c, String flag, boolean on) {
-        switch (flag.toLowerCase(Locale.ROOT)) {
+        String key = canonicalFlag(flag);
+        if (key == null) return false;
+        switch (key) {
             case "pvp" -> ClaimManager.setPvp(c, on);
-            case "mobs", "mobgrief" -> ClaimManager.setMobGriefing(c, on);
-            case "mobdmg", "mobdamage" -> ClaimManager.setMobDamage(c, on);
-            case "explosions", "tnt" -> ClaimManager.setExplosions(c, on);
-            case "fluids", "liquids", "water" -> ClaimManager.setFluidFlow(c, on);
-            case "pistons", "piston" -> ClaimManager.setPistons(c, on);
-            case "hoppers", "hopper" -> ClaimManager.setHoppers(c, on);
-            case "fire", "огонь" -> ClaimManager.setFireSpread(c, on);
-            case "containers", "chests" -> ClaimManager.setGuestContainers(c, on);
-            case "doors", "buttons" -> ClaimManager.setGuestDoors(c, on);
-            case "entities", "mobs2", "существа" -> ClaimManager.setGuestEntities(c, on);
-            case "mobspawn", "hostiles", "spawns", "спавнмобов" -> ClaimManager.setDenyHostileSpawns(c, on);
+            case "mobgrief" -> ClaimManager.setMobGriefing(c, on);
+            case "mobdmg" -> ClaimManager.setMobDamage(c, on);
+            case "explosions" -> ClaimManager.setExplosions(c, on);
+            case "fluids" -> ClaimManager.setFluidFlow(c, on);
+            case "pistons" -> ClaimManager.setPistons(c, on);
+            case "hoppers" -> ClaimManager.setHoppers(c, on);
+            case "fire" -> ClaimManager.setFireSpread(c, on);
+            case "containers" -> ClaimManager.setGuestContainers(c, on);
+            case "doors" -> ClaimManager.setGuestDoors(c, on);
+            case "entities" -> ClaimManager.setGuestEntities(c, on);
+            case "mobspawn" -> ClaimManager.setDenyHostileSpawns(c, on);
             default -> {
                 return false;
             }
@@ -450,17 +498,15 @@ public final class ClaimCommands {
                 .executes(ClaimCommands::roleList)
                 .then(literal("list").executes(ClaimCommands::roleList))
                 .then(literal("create")
-                        .then(argument(Lang.arg("роль"), word()).executes(ClaimCommands::roleCreate)))
+                        .then(argument(Lang.arg("роль"), greedyString()).executes(ClaimCommands::roleCreate)))
                 .then(literal("delete")
-                        .then(argument(Lang.arg("роль"), word()).suggests(roleNames()).executes(ClaimCommands::roleDelete)))
+                        .then(argument(Lang.arg("роль"), greedyString()).suggests(roleNames()).executes(ClaimCommands::roleDelete)))
                 .then(literal("perm")
-                        .then(argument(Lang.arg("роль"), word()).suggests(roleNames())
-                                .then(argument(Lang.arg("право"), word()).suggests(permNames())
-                                        .then(argument(Lang.arg("значение"), word()).suggests(onOff())
-                                                .executes(ClaimCommands::rolePerm)))))
+                        .then(argument(Lang.arg("роль право значение"), greedyString())
+                                .suggests(words(roleNames(), permNames(), onOff())).executes(ClaimCommands::rolePerm)))
                 .then(literal("give")
                         .then(argument(Lang.arg("игрок"), word()).suggests(members())
-                                .then(argument(Lang.arg("роль"), word()).suggests(roleNamesOrNone())
+                                .then(argument(Lang.arg("роль"), greedyString()).suggests(roleNamesOrNone())
                                         .executes(ClaimCommands::roleGive))));
     }
 
@@ -473,7 +519,7 @@ public final class ClaimCommands {
         }
         p.sendMessage(Fmt.text(Lang.t("&6▎ Роли привата &f") + c.name), false);
         if (c.roles == null || c.roles.isEmpty()) {
-            p.sendMessage(Fmt.text(Lang.t("&7Ролей нет — все пользователи полные. Создать: &f/claim role create <имя>")), false);
+            p.sendMessage(Fmt.text(Lang.t("&7Ролей нет — все пользователи полные. Создать: &f/приват роль создать <имя>")), false);
         } else {
             for (var e : c.roles.entrySet()) {
                 p.sendMessage(Fmt.text("&f" + e.getKey() + " &7— " + permsText(e.getValue())), false);
@@ -485,7 +531,7 @@ public final class ClaimCommands {
                 p.sendMessage(Fmt.text("&8  " + nameOfMember(c, uuid) + " → " + role), false);
             }
         }
-        p.sendMessage(Fmt.text(Lang.t("&8Права: build, containers, doors, entities · /claim role perm <роль> <право> on|off")), false);
+        p.sendMessage(Fmt.text(Lang.t("&8Права: стройка, сундуки, двери, существа · /приват роль право <роль> <право> вкл|выкл")), false);
         return 1;
     }
 
@@ -503,8 +549,8 @@ public final class ClaimCommands {
                     : Lang.t("&cНе больше ") + ClaimManager.MAX_ROLES + Lang.t(" ролей в привате.")), false);
             return 0;
         }
-        p.sendMessage(Fmt.text(Lang.t("&aРоль &f") + name + Lang.t("&a создана — пока без прав. Добавь: &f/claim role perm ")
-                + name + " <build|containers|doors|entities> on"), false);
+        p.sendMessage(Fmt.text(Lang.t("&aРоль &f") + name + Lang.t("&a создана — пока без прав. Добавь: &f/приват роль право ")
+                + name + " <стройка|сундуки|двери|существа> вкл"), false);
         return 1;
     }
 
@@ -525,11 +571,15 @@ public final class ClaimCommands {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         Claim c = ownClaimAtFeet(p);
         if (c == null) return 0;
-        String role = c.findRole(getString(ctx, Lang.arg("роль")));
-        Claim.Perm perm = Claim.Perm.parse(getString(ctx, Lang.arg("право")));
+        String[] parts = getString(ctx, Lang.arg("роль право значение")).trim().split("\\s+", 3);
+        if (parts.length != 3 || !isOnOff(parts[2])) {
+            return failRaw(p, "&cФормат команды — /приват роль право <роль> <право> вкл|выкл");
+        }
+        String role = c.findRole(parts[0]);
+        Claim.Perm perm = Claim.Perm.parse(parts[1]);
         if (role == null) return failRaw(p, Lang.t("&cНет такой роли. Роли: ") + roleList(c));
-        if (perm == null) return failRaw(p, Lang.t("&cПраво: build, containers, doors или entities."));
-        boolean on = parseOnOff(getString(ctx, Lang.arg("значение")));
+        if (perm == null) return failRaw(p, Lang.t("&cПраво: стройка, сундуки, двери или существа."));
+        boolean on = parseOnOff(parts[2]);
         ClaimManager.setRolePerm(c, role, perm, on);
         p.sendMessage(Fmt.text(Lang.t("&aРоль &f") + role + "&a: " + Lang.t(perm.label) + " " + onOff(on)), false);
         return 1;
@@ -543,7 +593,7 @@ public final class ClaimCommands {
         String role = getString(ctx, Lang.arg("роль"));
         ServerPlayerEntity online = ctx.getSource().getServer().getPlayerManager().getPlayer(target);
         java.util.UUID uuid = online != null ? online.getUuid() : Claim.offlineUuid(target);
-        if (!c.isMember(uuid)) return failRaw(p, "&f" + target + Lang.t("&c не пользователь этого привата. Сначала &f/claim add ") + target);
+        if (!c.isMember(uuid)) return failRaw(p, "&f" + target + Lang.t("&c не пользователь этого привата. Сначала &f/приват добавить ") + target);
         boolean none = role.equalsIgnoreCase("none") || role.equalsIgnoreCase("нет");
         if (!ClaimManager.setMemberRole(c, uuid, none ? null : role)) {
             return failRaw(p, Lang.t("&cНет роли &f") + role + Lang.t("&c. Роли: ") + roleList(c));
@@ -629,7 +679,7 @@ public final class ClaimCommands {
                     b.sizeX(), c.fullHeight ? "∞" : String.valueOf(b.sizeY()), b.sizeZ(),
                     b.minX, b.minY, b.minZ, c.fullHeight ? b.area() : b.volume())), false);
         }
-        p.sendMessage(Fmt.text(Lang.t("&8Добавить: выдели топором и &f/claim addzone")), false);
+        p.sendMessage(Fmt.text(Lang.t("&8Добавить: выдели топором и &f/приват зона")), false);
         return 1;
     }
 
@@ -657,7 +707,7 @@ public final class ClaimCommands {
         BlockPos pos = hr.getType() == HitResult.Type.BLOCK
                 ? ((BlockHitResult) hr).getBlockPos() : p.getBlockPos();
         String dim = ProtectionService.dimOf(p);
-        Identifier blockId = Registries.BLOCK.getId(p.getEntityWorld().getBlockState(pos).getBlock());
+        String blockId = BlockNames.name(p.getEntityWorld().getBlockState(pos).getBlock());
 
         p.sendMessage(Fmt.text(Lang.t("&6▎ Разбор доступа")), false);
         p.sendMessage(Fmt.text(Lang.t("&7Блок: &f") + blockId + " &8("
@@ -668,7 +718,6 @@ public final class ClaimCommands {
             p.sendMessage(Fmt.text(Lang.t("&aЗдесь нет привата — ограничений нет.")), false);
             return 1;
         }
-        String me = p.getGameProfile().name();
         p.sendMessage(Fmt.text(Lang.t("&7Приват: &f") + c.name + Lang.t(" &8(владелец ") + c.owner
                 + Lang.t(", зон ") + c.zoneCount() + ")"), false);
         String myRole = c.roleOf(p.getUuid());
@@ -691,9 +740,9 @@ public final class ClaimCommands {
             case OTHER -> Lang.t("обычный блок");
         };
         String flagLine = switch (cat) {
-            case CONTAINER -> "containers = " + onOff(c.guestContainers);
-            case DOOR -> "doors = " + onOff(c.guestDoors);
-            case ENTITY -> "entities = " + onOff(c.guestEntities);
+            case CONTAINER -> flagLabel("containers") + " = " + onOff(c.guestContainers);
+            case DOOR -> flagLabel("doors") + " = " + onOff(c.guestDoors);
+            case ENTITY -> flagLabel("entities") + " = " + onOff(c.guestEntities);
             case OTHER -> Lang.t("&8флагом не открывается — только владелец и пользователи");
         };
         p.sendMessage(Fmt.text(Lang.t("&7Категория: &f") + catRu), false);
@@ -714,9 +763,14 @@ public final class ClaimCommands {
 
         // Everything below is outside this mod's control but decides the same
         // click, so it belongs in the same report.
-        p.sendMessage(Fmt.text(Lang.t("&7Режим игры: &f") + p.getGameMode()
+        String mode = switch (p.getGameMode()) {
+            case SURVIVAL -> "выживание";
+            case CREATIVE -> "творческий";
+            case ADVENTURE -> "приключение";
+            case SPECTATOR -> "наблюдение";
+        };
+        p.sendMessage(Fmt.text(Lang.t("&7Режим игры: &f") + mode
                 + Lang.t("&7, оператор: ") + onOff(ProtectionService.isOp(p))), false);
-        p.sendMessage(Fmt.text(dev.bastionclaims.core.MaxCoreBridge.stateLine(p)), false);
 
         // Vanilla's own spawn protection: a radius around the world spawn where
         // non-operators cannot touch anything. It cancels the click in silence —
@@ -732,7 +786,7 @@ public final class ClaimCommands {
 
         if (blocked == null) {
             p.sendMessage(Fmt.text(Lang.t("&8Приваты разрешают и защита спавна не мешает. "
-                    + "Если клик всё равно не работает — &f/claim trace&8 и нажми ещё раз.")), false);
+                    + "Если клик всё равно не работает — &f/приват трассировка&8 и нажми ещё раз.")), false);
         }
         return 1;
     }
@@ -792,11 +846,11 @@ public final class ClaimCommands {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         PendingTransfer pending = PENDING_TRANSFER.remove(p.getUuid());
         if (pending == null) {
-            p.sendMessage(Fmt.text(Lang.t("&7Нечего подтверждать. Встань в свой приват: &f/claim transfer <ник>")), false);
+            p.sendMessage(Fmt.text(Lang.t("&7Нечего подтверждать. Встань в свой приват: &f/приват передать <ник>")), false);
             return 0;
         }
         if (System.currentTimeMillis() - pending.askedAtMs() > CONFIRM_TTL_MS) {
-            p.sendMessage(Fmt.text(Lang.t("&7Подтверждение просрочено. Повтори &f/claim transfer <ник>&7.")), false);
+            p.sendMessage(Fmt.text(Lang.t("&7Подтверждение просрочено. Повтори &f/приват передать <ник>&7.")), false);
             return 0;
         }
         Claim c = ClaimManager.byId(pending.claimId());
@@ -856,7 +910,7 @@ public final class ClaimCommands {
         }
         long currentLimit = ClaimService.maxBlocksFor(p);
         long afterLimit = currentLimit > Long.MAX_VALUE - ex.blocksPerPack ? Long.MAX_VALUE : currentLimit + ex.blocksPerPack;
-        String priceText = dev.bastionclaims.core.MaxCoreBridge.formatMoney(ex.priceKopecks);
+        String priceText = Fmt.num(ex.priceKopecks / 100L);
 
         PENDING_EXPAND.put(p.getUuid(), System.currentTimeMillis());
         p.sendMessage(Fmt.text(String.format(
@@ -865,13 +919,7 @@ public final class ClaimCommands {
         p.sendMessage(Fmt.text(String.format(
                 Lang.t("&7Сейчас: &f%s &7→ после покупки: &a%s &7блоков"),
                 Fmt.num(currentLimit), Fmt.num(afterLimit))), false);
-        long balance = dev.bastionclaims.core.MaxCoreBridge.reachable(p);
-        if (balance >= 0) {
-            p.sendMessage(Fmt.text(String.format(
-                    Lang.t("&7Доступный баланс: &f%s"),
-                    dev.bastionclaims.core.MaxCoreBridge.formatMoney(balance))), false);
-        }
-        p.sendMessage(Fmt.text(Lang.t("&7Подтверди: &f/claim expand confirm &8(60 секунд)")), false);
+        p.sendMessage(Fmt.text(Lang.t("&7Подтверди: &f/приват расширить подтвердить &8(60 секунд)")), false);
         return 1;
     }
 
@@ -879,11 +927,11 @@ public final class ClaimCommands {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         Long askedAt = PENDING_EXPAND.remove(p.getUuid());
         if (askedAt == null) {
-            p.sendMessage(Fmt.text(Lang.t("&7Нечего подтверждать. Напиши &f/claim expand")), false);
+            p.sendMessage(Fmt.text(Lang.t("&7Нечего подтверждать. Напиши &f/приват расширить")), false);
             return 0;
         }
         if (System.currentTimeMillis() - askedAt > CONFIRM_TTL_MS) {
-            p.sendMessage(Fmt.text(Lang.t("&7Подтверждение просрочено. Повтори &f/claim expand&7.")), false);
+            p.sendMessage(Fmt.text(Lang.t("&7Подтверждение просрочено. Повтори &f/приват расширить&7.")), false);
             return 0;
         }
         ClaimService.Result r = ClaimService.tryExpandBlocks(p);
@@ -907,13 +955,13 @@ public final class ClaimCommands {
         ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
         Pending pending = PENDING_DELETE.remove(p.getUuid());
         if (pending == null) {
-            p.sendMessage(Fmt.text(Lang.t("&7Нечего подтверждать. Встань в свой приват и напиши &f/claim delete")), false);
+            p.sendMessage(Fmt.text(Lang.t("&7Нечего подтверждать. Встань в свой приват и напиши &f/приват удалить")), false);
             return 0;
         }
         // A confirmation typed an hour later is almost certainly not the one the
         // player meant — make them ask again.
         if (System.currentTimeMillis() - pending.askedAtMs() > CONFIRM_TTL_MS) {
-            p.sendMessage(Fmt.text(Lang.t("&7Подтверждение просрочено. Повтори &f/claim delete&7.")), false);
+            p.sendMessage(Fmt.text(Lang.t("&7Подтверждение просрочено. Повтори &f/приват удалить&7.")), false);
             return 0;
         }
         String id = pending.claimId();
@@ -978,6 +1026,10 @@ public final class ClaimCommands {
         return v.equals("on") || v.equals("вкл") || v.equals("true") || v.equals("да") || v.equals("1");
     }
 
+    static boolean isOnOff(String value) {
+        return parseOnOff(value) || List.of("off", "выкл", "false", "нет", "0").contains(value.toLowerCase(Locale.ROOT));
+    }
+
     private static String onOff(boolean on) {
         return on ? Lang.t("&aВКЛ") : Lang.t("&cВЫКЛ");
     }
@@ -1016,7 +1068,7 @@ public final class ClaimCommands {
         return (ctx, b) -> {
             try {
                 Claim c = claimAtFeet(ctx.getSource().getPlayerOrThrow());
-                List<String> names = new java.util.ArrayList<>(List.of("none"));
+                List<String> names = new java.util.ArrayList<>(List.of(Lang.isRussian() ? "нет" : "none"));
                 if (c != null && c.roles != null) names.addAll(c.roles.keySet());
                 return CommandSource.suggestMatching(names, b);
             } catch (Exception e) {
@@ -1026,17 +1078,27 @@ public final class ClaimCommands {
     }
 
     private static SuggestionProvider<ServerCommandSource> permNames() {
-        return (ctx, b) -> CommandSource.suggestMatching(List.of("build", "containers", "doors", "entities"), b);
+        return (ctx, b) -> CommandSource.suggestMatching(Lang.isRussian() ? List.of("стройка", "сундуки", "двери", "существа")
+                : List.of("build", "containers", "doors", "entities"), b);
     }
 
     public static SuggestionProvider<ServerCommandSource> flagNames() {
-        return (ctx, b) -> CommandSource.suggestMatching(
-                List.of("pvp", "mobs", "mobdmg", "mobspawn", "explosions", "fluids", "pistons", "hoppers",
-                        "containers", "doors", "entities", "fire"), b);
+        return (ctx, b) -> CommandSource.suggestMatching(Lang.isRussian() ? FLAGS.keySet() : FLAGS.values(), b);
     }
 
     public static SuggestionProvider<ServerCommandSource> onOff() {
-        return (ctx, b) -> CommandSource.suggestMatching(List.of("on", "off"), b);
+        return (ctx, b) -> CommandSource.suggestMatching(Lang.isRussian() ? List.of("вкл", "выкл") : List.of("on", "off"), b);
+    }
+
+    @SafeVarargs
+    static SuggestionProvider<ServerCommandSource> words(SuggestionProvider<ServerCommandSource>... providers) {
+        return (ctx, builder) -> {
+            String remaining = builder.getRemaining();
+            int index = remaining.split("\\s+", -1).length - 1;
+            if (index >= providers.length) return builder.buildFuture();
+            int start = builder.getStart() + remaining.lastIndexOf(' ') + 1;
+            return providers[index].getSuggestions(ctx, builder.createOffset(start));
+        };
     }
 
     private ClaimCommands() {}

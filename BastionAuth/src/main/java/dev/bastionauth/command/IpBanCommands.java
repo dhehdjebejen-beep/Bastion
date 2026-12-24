@@ -12,7 +12,7 @@ import static net.minecraft.server.command.CommandManager.argument;
 import static net.minecraft.server.command.CommandManager.literal;
 
 /**
- * Address bans by account, the account offline too (1.15, owner 12.11):
+ * Address bans by account, the account offline too (1.15, owner prior incident):
  * <pre>
  *   /банip &lt;ник&gt; [срок] [причина]      every address the account was seen on; no term = forever
  *   /разбанip &lt;ник&gt;

@@ -84,7 +84,7 @@ class AccountLinkerTest {
 
     @Test
     void unrelatedNamesAreNotSimilar() {
-        assertFalse(AccountLinker.similarNames("Steve", "Herobrine"));
+        assertFalse(AccountLinker.similarNames("Steve", "Alex"));
         assertFalse(AccountLinker.similarNames("miner", "builder"));
     }
 

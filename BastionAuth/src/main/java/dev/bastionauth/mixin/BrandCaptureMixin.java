@@ -1,6 +1,9 @@
 package dev.bastionauth.mixin;
 
 import dev.bastionauth.core.DeviceFingerprint;
+import dev.bastionauth.BastionAuth;
+import net.minecraft.network.DisconnectionInfo;
+import net.minecraft.server.network.ServerPlayNetworkHandler;
 import net.minecraft.network.packet.BrandCustomPayload;
 import net.minecraft.network.packet.CustomPayload;
 import net.minecraft.network.packet.c2s.common.CustomPayloadC2SPacket;
@@ -11,29 +14,35 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Brand capture for the device fingerprint. Vanilla 1.21.11 reads the
- * {@code minecraft:brand} plugin message and throws it away; we keep a copy
- * per connection so {@link DeviceFingerprint#claimPendingBrand} can fold it
- * into the device hash. The payload arrives during the configuration phase,
- * before the player object exists — it is parked keyed by the connection it
- * arrived on, which is what keeps two simultaneous joins from claiming each
- * other's brands.
- *
- * <p>The key is the {@code ClientConnection}, not the handler (1.13). The
- * configuration and play phases have a handler each, so a brand parked under
- * the configuration handler was never found by the play one: every device
- * hash, install profile and session profile until 1.13 said "unknown".
+ * Brand and plugin-channel capture for the device fingerprint. Vanilla 1.21.11
+ * reads {@code minecraft:brand} and throws it away, and Fabric Networking API
+ * consumes {@code minecraft:register}/{@code minecraft:unregister}/{@code c:register}
+ * at default order (1000). Injecting at {@code order = 900} ensures we capture
+ * configuration-phase payloads before cancellation and park them keyed by the
+ * underlying {@code ClientConnection}, which survives the configuration-to-play
+ * handler transition and isolates simultaneous joins.
  */
 @Mixin(ServerCommonNetworkHandler.class)
 public abstract class BrandCaptureMixin {
 
-    @Inject(method = "onCustomPayload", at = @At("HEAD"))
+    @Inject(method = "disconnect(Lnet/minecraft/network/DisconnectionInfo;)V", at = @At("HEAD"))
+    private void bastionauth$serverDisconnect(DisconnectionInfo info, CallbackInfo ci) {
+        var manager = BastionAuth.manager();
+        if (manager != null && (Object) this instanceof ServerPlayNetworkHandler play) {
+            manager.noteServerDisconnect(play.player);
+        }
+    }
+
+    @Inject(method = "onCustomPayload", at = @At("HEAD"), order = 900)
     private void bastionauth$captureBrand(CustomPayloadC2SPacket packet, CallbackInfo ci) {
-        if (ci.isCancellable()) return;   // not cancellable here; tap only
+        if (packet == null) return;
         CustomPayload payload = packet.payload();
+        if (payload == null) return;
+        Object conn = ((ServerCommonNetworkHandlerAccessor) this).bastionauth$connection();
         if (payload instanceof BrandCustomPayload brand) {
-            DeviceFingerprint.noteBrandPayload(((ServerCommonNetworkHandlerAccessor) this).bastionauth$connection(),
-                    brand.brand());
+            DeviceFingerprint.noteBrandPayload(conn, brand.brand());
+        } else {
+            DeviceFingerprint.noteChannelPayload(conn, payload);
         }
     }
 }

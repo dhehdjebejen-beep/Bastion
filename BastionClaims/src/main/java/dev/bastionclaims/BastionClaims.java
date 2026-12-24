@@ -63,7 +63,7 @@ public final class BastionClaims implements DedicatedServerModInitializer {
 
     @Override
     public void onInitializeServer() {
-        LOGGER.info("BastionClaims loading...");
+        LOGGER.info("Загрузка BastionClaims…");
 
         // The language comes first: command argument names are translated
         // when the commands are registered, before the server starts.
@@ -80,13 +80,13 @@ public final class BastionClaims implements DedicatedServerModInitializer {
                 applyLanguage();
                 ClaimManager.init(dir);
                 dev.bastionclaims.core.PlayerExpansions.init(dir);
-                LOGGER.info("BastionClaims ready ({} claim(s), {} tier(s))",
+                LOGGER.info("BastionClaims готов. Приватов — {}, уровней — {}",
                         ClaimManager.all().size(), config.progression.tiers.size());
             } catch (Exception e) {
                 // Claims is a protection boundary. Continuing with an empty or
                 // unverified registry would expose every claimed block to grief.
-                LOGGER.error("BastionClaims initialisation failed; refusing to start without verified claim data", e);
-                throw new IllegalStateException("BastionClaims could not load verified protection data", e);
+                LOGGER.error("Не удалось проверить данные приватов. Запуск без защиты остановлен", e);
+                throw new IllegalStateException("Не удалось загрузить проверенные данные приватов", e);
             }
         });
 
@@ -145,6 +145,6 @@ public final class BastionClaims implements DedicatedServerModInitializer {
             dev.bastionclaims.core.PlayerExpansions.saveNow();
         });
 
-        LOGGER.info("BastionClaims loaded");
+        LOGGER.info("BastionClaims загружен");
     }
 }

@@ -131,4 +131,30 @@ class PacketTimingFeatureTest {
             }
         }
     }
+
+    @Test void pingGapUsesAllCombatRatePingsInWindowWithoutTruncatingAt32() throws Exception {
+        var writer = new SessionWriter("synthetic", "PingGap", 0, "f", 1L << 40);
+        writer.header("{\"start\":0}");
+        writer.client(0, "vanilla", 774, "en_us", 12, 1, 127, 0, List.of());
+        long arrived = 15_000L;
+        // 40 pongs across [arrived - 9_500, arrived + 10_000] at 500 ms combat cadence:
+        // first 20 at 20 ms, next 20 at 200 ms. None are sent inside the keep-alive's
+        // own 80 ms flight window, so pingGap uses the symmetric ±10 s median path.
+        // With the old near[32] buffer the last 8 high-RTT samples were dropped and
+        // the median collapsed to 20 ms (gap = +60 ms); with near[128] all 40 samples
+        // are included and the median is 110 ms (gap = -30 ms).
+        for (int i = 0; i < 40; i++) {
+            long t = 5_500L + i * 500L;
+            if (t >= arrived - 100L && t <= arrived + 100L) {
+                t = arrived + 150L;
+            }
+            int rtt = i < 20 ? 20 : 200;
+            writer.pong(t, rtt);
+        }
+        writer.keepAlive(arrived, 80);
+        var session = TelemetryReader.readRaw(writer.drain());
+        var gap = measure(session).value(Features.spec("pkt.ping_gap"));
+        assertNotNull(gap);
+        assertEquals(-30.0, gap.value(), 1e-6);
+    }
 }

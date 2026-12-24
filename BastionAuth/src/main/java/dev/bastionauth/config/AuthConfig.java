@@ -25,13 +25,13 @@ import java.util.function.Consumer;
  * without authentication (fail-safe, never fail-open).
  */
 public final class AuthConfig {
+    public int version;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
 
     /**
      * Language of every line the mod writes: "ru" (default) or "en", or any
      * {@code <code>.json} placed in {@code config/bastionauth/lang}. Switched
-     * live with {@code /auth lang <code>}. The user agreement is not part of
-     * it: it stays the text shipped in the jar.
+     * live with {@code /auth lang <code>}.
      */
     public String language = "ru";
 
@@ -63,7 +63,6 @@ public final class AuthConfig {
         public int reconnectWindowMs = 120_000;
         public int riskCaptchaThreshold = 50;
         public int captchaTimeoutSeconds = 45;
-        public int agreementMinReadMillis = 2500;
         public int subnetFailLimit = 3;
         public int subnetBlockMinutes = 15;
         public int cooldownSeconds = 180;
@@ -83,7 +82,7 @@ public final class AuthConfig {
         /** Backup codes handed out at setup. */
         public int backupCodes = 8;
         /** Issuer name shown in the authenticator app. */
-        public String issuer = "MaxCora";
+        public String issuer = "Minecraft";
         /** Tell operators without a second factor about it at login. */
         public boolean remindOpsWithout2fa = true;
     }
@@ -102,13 +101,6 @@ public final class AuthConfig {
         public boolean allowRegistration = true;
         /** Seconds a player may stay connected without logging in before being kicked. */
         public int loginTimeoutSeconds = 180;
-        /**
-         * Seconds a player has to accept the user agreement before being
-         * kicked. Separate from the login timeout on purpose: the agreement
-         * is three books long, and a minute is not reading time. The login
-         * clock starts only once the agreement is accepted.
-         */
-        public int agreementTimeoutSeconds = 600;
         /** Wrong passwords allowed within one connection before the player is kicked. */
         public int maxLoginTriesPerConnection = 3;
         /** Usernames must match this pattern or the connection is refused. */
@@ -123,9 +115,8 @@ public final class AuthConfig {
 
     public static List<String> defaultBlockedExactNames() {
         return new ArrayList<>(List.of(
-                "herobrine", "herobrin", "xepobpuh", "xerobrine", "хиробрин",
                 "major", "tovarish_major", "tovarishch_major", "tovarishmajor", "comrade_major", "майор", "товарищ_майор",
-                "server", "сервер", "maxcore", "maxcora", "bastion", "bastionac", "bastionauth", "bastionclaims",
+                "server", "сервер", "bastion", "bastionac", "bastionauth", "bastionclaims",
                 "argus", "console", "admin", "administrator", "moderator", "root", "system", "owner", "operator",
                 "gosuslugi", "госуслуги", "rkn", "ркн", "roskomnadzor", "mvd", "мвд", "fsb", "фсб", "fso", "цб"
         ));
@@ -263,6 +254,10 @@ public final class AuthConfig {
     }
 
     public static final class Linking {
+        /** Compare the two scorers without applying automatic decisions or changing the ledger. */
+        public boolean shadowV2 = true;
+        /** Keep live and scheduled legacy comparisons after rollout. */
+        public boolean auditV2;
         /** Hours after a candidate's last sighting within which a new account counts as "registered right after". */
         public int timingWindowHours = 72;
         /** Minimum grade (POSSIBLE / LIKELY / CONFIRMED) that is reported to staff and to BastionAC. */
@@ -273,11 +268,11 @@ public final class AuthConfig {
 
     public static final class AntiEvasionSection {
         public boolean enabled = true;
-        /** Minutes after a cheat/evasion ban during which new registrations and CONFIRMED/ALT links from that IP are quarantined. */
+        /** Active window after a cheat or evasion ban for the network and client paths. */
         public int quarantineMinutes = 45;
         /** Refuse unregistered accounts connecting from a quarantined IP. */
         public boolean blockNewRegistrations = true;
-        /** Refuse existing accounts with a CONFIRMED (score >= confirmedMinScore) or ALT link to the banned account. */
+        /** Allow quarantine for confirmed pairs on a rare IP or strict independent client evidence. */
         public boolean blockConfirmedLinks = true;
         /** Minimum link score treated as CONFIRMED for quarantine refusal. */
         public int confirmedMinScore = 100;
@@ -311,8 +306,7 @@ public final class AuthConfig {
         /** Limbo: this many blocks below the world's top, over an invisible client-side platform. */
         public int limboBelowTop = 2;
         /**
-         * Before the password the player is a spectator (once the agreement is
-         * on file) and gets their own game mode back on login — survival when
+         * Before the password the player is a spectator and gets their own game mode back on login — survival when
          * that is unknown. See SpectatorGate.
          */
         public boolean spectatorBeforeLogin = true;
@@ -338,6 +332,7 @@ public final class AuthConfig {
     }
 
     private void fillDefaults() {
+        if (version < 2) version = 2;
         if (general == null) general = new General();
         if (passwordRules == null) passwordRules = new PasswordRules();
         if (hashing == null) hashing = new Hashing();
@@ -371,6 +366,8 @@ public final class AuthConfig {
         if (OLD_TRUSTED_NOTE.equals(merged.get("admin.links.trustedNote"))) {
             merged.put("admin.links.trustedNote", defaults.get("admin.links.trustedNote"));
         }
+        migrateOldDefault(merged, defaults, "admin.links.header",
+                "&6Связки &f%s&6 (%s шт., лучшая оценка за всё время):");
         // Migrate previous two-argument register prompt defaults to the single-argument /reg <пароль> form.
         migrateOldDefault(merged, defaults, "join.subtitle.register",
                 "&7Придумайте пароль: &f/reg <пароль> <пароль>",
@@ -431,7 +428,6 @@ public final class AuthConfig {
 
     private void clamp() {
         general.loginTimeoutSeconds = clampInt(general.loginTimeoutSeconds, 15, 600);
-        general.agreementTimeoutSeconds = clampInt(general.agreementTimeoutSeconds, 60, 3600);
         general.maxLoginTriesPerConnection = clampInt(general.maxLoginTriesPerConnection, 1, 10);
         passwordRules.minLength = clampInt(passwordRules.minLength, 4, 32);
         passwordRules.maxLength = clampInt(passwordRules.maxLength, passwordRules.minLength, 128);
@@ -465,7 +461,7 @@ public final class AuthConfig {
         if (antiEvasion.quarantineMinutes <= 0) antiEvasion.quarantineMinutes = 45;
         antiEvasion.quarantineMinutes = clampInt(antiEvasion.quarantineMinutes, 5, 240);
         if (antiEvasion.confirmedMinScore <= 0) antiEvasion.confirmedMinScore = 100;
-        antiEvasion.confirmedMinScore = clampInt(antiEvasion.confirmedMinScore, 80, 200);
+        antiEvasion.confirmedMinScore = clampInt(antiEvasion.confirmedMinScore, 100, 200);
         antiBot.yellowThresholdMin = clampInt(antiBot.yellowThresholdMin, 4, 100);
         antiBot.orangeThresholdMin = clampInt(antiBot.orangeThresholdMin, antiBot.yellowThresholdMin, 200);
         antiBot.redThresholdPer10s = clampInt(antiBot.redThresholdPer10s, 10, 500);
@@ -476,7 +472,6 @@ public final class AuthConfig {
         antiBot.reconnectWindowMs = clampInt(antiBot.reconnectWindowMs, 10_000, 600_000);
         antiBot.riskCaptchaThreshold = clampInt(antiBot.riskCaptchaThreshold, 20, 100);
         antiBot.captchaTimeoutSeconds = clampInt(antiBot.captchaTimeoutSeconds, 15, 180);
-        antiBot.agreementMinReadMillis = clampInt(antiBot.agreementMinReadMillis, 0, 15_000);
         antiBot.subnetFailLimit = clampInt(antiBot.subnetFailLimit, 2, 20);
         antiBot.subnetBlockMinutes = clampInt(antiBot.subnetBlockMinutes, 1, 120);
         antiBot.cooldownSeconds = clampInt(antiBot.cooldownSeconds, 30, 1800);
@@ -508,18 +503,11 @@ public final class AuthConfig {
     private static Map<String, String> defaultMessages() {
         Map<String, String> m = new LinkedHashMap<>();
         m.put("join.title", Lang.k("&6&lАВТОРИЗАЦИЯ"));
-        m.put("join.title.agreement", Lang.k("&6&lСОГЛАШЕНИЕ"));
-        m.put("join.subtitle.agreement", Lang.k("&7Откройте чат &f(T) &7и нажмите &a[ПРИНЯТЬ СОГЛАШЕНИЕ]"));
         m.put("join.subtitle.register", Lang.k("&7Придумайте пароль: &f/reg <пароль>"));
         m.put("join.subtitle.login", Lang.k("&7Введите пароль: &f/login <пароль>"));
         m.put("reminder.register", Lang.k("&e→ &7Регистрация: &f/reg <пароль> &8(от 8 симв., буквы + цифры)"));
         m.put("register.syntax", Lang.k("&e→ &7Регистрация: &f/reg <пароль> &8(от 8 симв., буквы и цифры)"));
         m.put("reminder.login", Lang.k("&e→ &7Вход: &f/login <пароль> &8(осталось %s сек.)"));
-        m.put("reminder.agreement", Lang.k("&e→ &7Примите соглашение: &f/agreement accept &8(осталось %s мин)"));
-        m.put("agreement.button", Lang.k("&a&l[ ✔ ПРИНЯТЬ СОГЛАШЕНИЕ ]"));
-        m.put("agreement.buttonHover", Lang.k("&7Нажмите — это то же самое, что ввести /agreement accept"));
-        m.put("agreement.syntax", Lang.k("&eПринять соглашение: &f/agreement accept &7(или нажмите кнопку в чате)"));
-        m.put("agreement.acceptedNext", Lang.k("&e→ &7Теперь войдите: &f/login <пароль> &8(на это даётся %s сек.)"));
         m.put("timeout.kick", Lang.k("&cВремя на вход истекло. Подключитесь снова."));
         m.put("register.disabled", Lang.k("&cРегистрация новых игроков закрыта."));
         m.put("register.already", Lang.k("&cВы уже зарегистрированы. Вход: &f/login <пароль>"));
@@ -559,6 +547,9 @@ public final class AuthConfig {
         m.put("join.denied.throttle", Lang.k("Слишком частые подключения с вашего IP. Подождите минуту."));
         m.put("join.denied.ipBlocked", Lang.k("Слишком много неверных попыток входа с вашего IP. Зайдите позже."));
         m.put("join.denied.evasionQuarantine", Lang.k("Вход с вашего IP временно ограничен из-за недавней блокировки за нарушения.\nПопробуйте снова через %s мин."));
+        m.put("join.denied.quarantineCase", Lang.k("Вход временно ограничен. Повторите попытку через %s мин.\nКод обращения: %s"));
+        m.put("admin.links.quarantine", Lang.k("&cКарантин: %s ↔ %s, путь %s, %s мин. Код: %s"));
+        m.put("admin.links.familyHint", Lang.k("&7Семья: у %s и %s совпадает клиент (%s). Проверьте вручную."));
         m.put("admin.unregistered", Lang.k("&aАккаунт %s удалён. Игрок сможет зарегистрироваться заново."));
         m.put("admin.notFound", Lang.k("&cАккаунт %s не найден."));
         m.put("admin.dbError", Lang.k("&cОшибка базы данных, ничего не изменено."));
@@ -567,26 +558,18 @@ public final class AuthConfig {
         m.put("admin.reloaded", Lang.k("&aКонфигурация BastionAuth перезагружена."));
         m.put("admin.reloadFailed", Lang.k("&cНе удалось перезагрузить конфиг: %s"));
         m.put("admin.status", Lang.k("&7Аккаунт &f%s&7: создан %s, посл. вход %s (IP %s), неудач: %s, блокировка: %s"));
-        m.put("agreement.title", Lang.k("&6&lПОЛЬЗОВАТЕЛЬСКОЕ СОГЛАШЕНИЕ MAXCORA"));
-        m.put("agreement.booksHotbar", Lang.k("&7Тома соглашения — в первых &f%s &7слотах хотбара. Возьмите том в руку и нажмите &fПКМ&7, чтобы читать."));
-        m.put("agreement.books", Lang.k("&7Выдано книг: &f%s&7. Откройте и прочитайте — это обязательно до регистрации."));
-        m.put("agreement.ready", Lang.k("&e→ &7Согласны? Введите &f/agreement accept &7или нажмите:"));
-        m.put("agreement.required", Lang.k("&cСначала примите пользовательское соглашение: &f/agreement accept"));
-        m.put("agreement.accepted", Lang.k("&aСоглашение принято. Теперь можно зарегистрироваться или войти."));
-        m.put("agreement.already", Lang.k("&7Вы уже приняли действующую редакцию."));
-        m.put("agreement.uiFallback", Lang.k("&eНе удалось выдать книги. Текст: &f/agreement read"));
-        m.put("agreement.newRevision", Lang.k("&eДействует новая редакция &f%s&e — её нужно принять заново."));
         m.put("admin.links.none", Lang.k("&7У &f%s&7 связок с другими аккаунтами не найдено."));
-        m.put("admin.links.header", Lang.k("&6Связки &f%s&6 (%s шт., лучшая оценка за всё время):"));
+        m.put("admin.links.header", Lang.k("&6Связки &f%s&6 (%s шт., последняя оценка):"));
         m.put("admin.links.line", Lang.k("&8• &f%s &8— &e%s &7(%s) &8сигналы: &7%s &8· замечено %s раз, последний %s"));
         m.put("admin.links.device", Lang.k("&8  устройства: &7%s"));
         // 1.8: the staff verdict on a pair
         m.put("admin.links.verdict", Lang.k("&8  статус: %s &8· кем: &7%s &8· заметка: &7%s"));
         m.put("admin.links.trustedNote", Lang.k("&8Доверенная пара: переводы, дуэли, аукцион, обмен, ЗАГС открыты, просрочка одного не закрывает займы другому; реферальный бонус по-прежнему считает их одним лицом."));
+        m.put("admin.links.familyNote", Lang.k("&8Семья: вход с одного IP без блокировки; мелкие и средние переводы свободны, крупные суммы остаются под контролем 161-ФЗ и Антифрода."));
         m.put("admin.links.set", Lang.k("&aСтатус связи &f%s &a↔ &f%s&a: %s"));
         m.put("admin.links.setAll", Lang.k("&aСтатус %s &aпоставлен на все связи &f%s &a(&f%s&a шт.)"));
         m.put("admin.links.setFailed", Lang.k("&cНе удалось записать статус связи."));
-        m.put("admin.links.badVerdict", Lang.k("&cНеизвестный статус. Доступны: &fдоверять&c, &fнаблюдать&c, &fмульти&c, &fсброс&c."));
+        m.put("admin.links.badVerdict", Lang.k("&cНеизвестный статус. Доступны: &fдоверять&c, &fсемья&c, &fнаблюдать&c, &fмульти&c, &fсброс&c."));
         m.put("admin.links.sameAccount", Lang.k("&cЭто один и тот же аккаунт."));
         m.put("admin.links.queue", Lang.k("&6Связей без решения: &f%s&6. Разобрать: &f/связи очередь"));
         m.put("admin.links.queueEmpty", Lang.k("&7Связей без решения нет."));
@@ -665,7 +648,6 @@ public final class AuthConfig {
         m.put("captcha.timeout", Lang.k("&cВремя на прохождение проверки вышло. Подключитесь снова."));
         m.put("captcha.failed", Lang.k("&cПроверка не пройдена. Подключитесь снова."));
         m.put("captcha.none", Lang.k("&7Сейчас проверка не требуется."));
-        m.put("agreement.tooFast", Lang.k("&eПожалуйста, ознакомьтесь с соглашением хотя бы пару секунд перед принятием."));
         m.put("reminder.captcha", Lang.k("&e→ &7Пройдите проверку на ботов &8(осталось %s сек., команда: &f/капча&8)"));
         return m;
     }

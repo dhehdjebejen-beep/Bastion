@@ -1,5 +1,7 @@
 package dev.bastionclaims.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.bastionclaims.core.ProtectionService;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.LightningEntity;
@@ -10,7 +12,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -39,23 +40,24 @@ public abstract class LightningMixin {
      * crept. Each fire block the bolt would set — under it and the few around
      * it — is skipped where fire is not allowed.
      */
-    @Redirect(method = "spawnFire", at = @At(value = "INVOKE",
+    @WrapOperation(method = "spawnFire", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/world/ServerWorld;setBlockState(Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/block/BlockState;)Z"))
     private boolean bastionclaims$noFireInClaims(ServerWorld world, net.minecraft.util.math.BlockPos pos,
-                                                 net.minecraft.block.BlockState state) {
+                                                 net.minecraft.block.BlockState state, Operation<Boolean> original) {
         String dim = world.getRegistryKey().getValue().toString();
         if (ProtectionService.fireSpreadBlocked(dim, pos.getX(), pos.getY(), pos.getZ())) return false;
-        return world.setBlockState(pos, state);
+        return original.call(world, pos, state);
     }
 
-    @Redirect(method = "tick", at = @At(value = "INVOKE",
+    @WrapOperation(method = "tick", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/entity/Entity;onStruckByLightning(Lnet/minecraft/server/world/ServerWorld;Lnet/minecraft/entity/LightningEntity;)V"))
-    private void bastionclaims$guardStrike(Entity victim, ServerWorld world, LightningEntity lightning) {
+    private void bastionclaims$guardStrike(Entity victim, ServerWorld world, LightningEntity lightning,
+                                            Operation<Void> original) {
         if (!(victim instanceof PlayerEntity)
                 && !(victim instanceof net.minecraft.entity.mob.HostileEntity)
                 && ProtectionService.channeledLightningBlockedAt(world, victim.getBlockPos(), channeler)) {
             return;
         }
-        victim.onStruckByLightning(world, lightning);
+        original.call(victim, world, lightning);
     }
 }

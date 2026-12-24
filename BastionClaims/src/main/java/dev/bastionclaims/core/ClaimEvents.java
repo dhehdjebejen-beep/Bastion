@@ -7,6 +7,7 @@ import dev.bastionclaims.util.Fmt;
 import dev.bastionclaims.util.Lang;
 import dev.bastionclaims.wand.ClaimWand;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+import net.fabricmc.fabric.api.event.Event;
 import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
@@ -20,13 +21,17 @@ import net.minecraft.block.DoorBlock;
 import net.minecraft.block.FenceGateBlock;
 import net.minecraft.block.LeverBlock;
 import net.minecraft.block.TrapdoorBlock;
+import net.minecraft.block.entity.SignBlockEntity;
 import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.inventory.Inventory;
 import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.SignChangingItem;
 import net.minecraft.item.consume.UseAction;
 import net.minecraft.util.ActionResult;
+import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
@@ -37,7 +42,19 @@ public final class ClaimEvents {
 
     public static void register() {
         AttackBlockCallback.EVENT.register(ClaimEvents::onAttackBlock);
-        UseBlockCallback.EVENT.register(ClaimEvents::onUseBlock);
+        Identifier beforeShops = Identifier.of(BastionClaims.MOD_ID, "before_shops");
+        Identifier afterShops = Identifier.of(BastionClaims.MOD_ID, "after_shops");
+        UseBlockCallback.EVENT.addPhaseOrdering(beforeShops, Event.DEFAULT_PHASE);
+        UseBlockCallback.EVENT.addPhaseOrdering(Event.DEFAULT_PHASE, afterShops);
+        UseBlockCallback.EVENT.register(beforeShops, ClaimEvents::onUseBlock);
+        UseBlockCallback.EVENT.register(afterShops, (player, world, hand, hit) -> {
+            if (!(player instanceof ServerPlayerEntity visitor)) return ActionResult.PASS;
+            BlockPos pos = hit.getBlockPos();
+            if (!(world.getBlockEntity(pos) instanceof SignBlockEntity)) return ActionResult.PASS;
+            Claim blocked = ProtectionService.blockingInteract(visitor, world.getRegistryKey().getValue().toString(),
+                    pos.getX(), pos.getY(), pos.getZ(), classify(world, pos));
+            return blocked == null ? ActionResult.PASS : denyInteraction(visitor, blocked);
+        });
         PlayerBlockBreakEvents.BEFORE.register(ClaimEvents::onBreakBefore);
         UseEntityCallback.EVENT.register(ClaimEvents::onUseEntity);
         AttackEntityCallback.EVENT.register(ClaimEvents::onAttackEntity);
@@ -103,6 +120,7 @@ public final class ClaimEvents {
         }
 
         ProtectionService.Interaction cat = classify(world, pos);
+        ItemStack held = p.getStackInHand(hand);
 
         // Eating is not an interaction with the claim, but it used to be denied
         // as one: the client gives up on using the held item the moment a block
@@ -110,9 +128,10 @@ public final class ClaimEvents {
         // food and potions impossible to consume. Plain blocks let food through;
         // containers and doors still don't, exactly as vanilla would (a chest
         // opens instead of feeding you either way).
-        UseAction useAction = p.getStackInHand(hand).getUseAction();
+        UseAction useAction = held.getUseAction();
         if (cat == ProtectionService.Interaction.OTHER
-                && (useAction == UseAction.EAT || useAction == UseAction.DRINK)) {
+                && (useAction == UseAction.EAT || useAction == UseAction.DRINK)
+                && !(world.getBlockEntity(pos) instanceof SignBlockEntity)) {
             return ActionResult.PASS;
         }
 
@@ -120,8 +139,7 @@ public final class ClaimEvents {
         // unless the matching guest flag opens that category to non-members.
         Claim interact = ProtectionService.blockingInteract(p, dim, pos.getX(), pos.getY(), pos.getZ(), cat);
         if (interact != null) {
-            ProtectionService.notifyThrottled(p, Fmt.text(cfg().message("protect.deniedInteract", interact.owner)));
-            return traced(p, Lang.t("взаимодействие запрещено приватом «") + interact.name + "»", ActionResult.FAIL);
+            return denyInteraction(p, interact);
         }
         // Deny placing a block into a claim from just outside its border.
         // Where the block actually lands depends on what was clicked: a
@@ -139,7 +157,6 @@ public final class ClaimEvents {
         // message is throttled to once per 1.5s.
         boolean interactive = cat == ProtectionService.Interaction.CONTAINER
                 || cat == ProtectionService.Interaction.DOOR;
-        ItemStack held = p.getStackInHand(hand);
         // Vanilla only places onto an interactive block while sneaking.
         boolean wouldPlace = held.getItem() instanceof BlockItem && (p.isSneaking() || !interactive);
         if (wouldPlace) {
@@ -151,7 +168,17 @@ public final class ClaimEvents {
                 return traced(p, Lang.t("установка запрещена приватом «") + build.name + "»", ActionResult.FAIL);
             }
         }
-        return traced(p, Lang.t("приваты пропускают клик по ") + cat, ActionResult.PASS);
+        return traced(p, Lang.t("приваты пропускают клик по ") + switch (cat) {
+            case CONTAINER -> "хранилищу или станку";
+            case DOOR -> "двери или кнопке";
+            case ENTITY -> "существу";
+            case OTHER -> "блоку";
+        }, ActionResult.PASS);
+    }
+
+    private static ActionResult denyInteraction(ServerPlayerEntity player, Claim claim) {
+        ProtectionService.notifyThrottled(player, Fmt.text(cfg().message("protect.deniedInteract", claim.owner)));
+        return traced(player, Lang.t("взаимодействие запрещено приватом «") + claim.name + "»", ActionResult.FAIL);
     }
 
     // -------------------------------------------------------------- break protect
@@ -180,9 +207,8 @@ public final class ClaimEvents {
                                             net.minecraft.util.hit.EntityHitResult hit) {
         if (world.isClient() || !(player instanceof ServerPlayerEntity p)) return ActionResult.PASS;
         if (ClaimWand.isWand(p.getStackInHand(hand))) return ActionResult.PASS;
-        // Server NPCs (the passport clerk, Товарищ Майор) are services, not
-        // property — they must answer to everyone regardless of whose land they
-        // happen to stand on.
+        // Server NPCs marked with a configured service tag or name are
+        // services, not property — they answer to everyone regardless of claim.
         if (isServiceEntity(entity)) return ActionResult.PASS;
 
         String dim = world.getRegistryKey().getValue().toString();
@@ -220,9 +246,9 @@ public final class ClaimEvents {
         if (TRACE.contains(p.getUuid())) {
             // ActionResult prints as an obfuscated record name on a server
             // ("class_9859[]"), which told the reader nothing.
-            String verdict = result == ActionResult.PASS ? Lang.t("&aPASS &8(приват не вмешался — дальше решает ваниль)")
-                    : result == ActionResult.FAIL ? Lang.t("&cFAIL &8(приват запретил)") : "&f" + result;
-            p.sendMessage(Fmt.text("&8[trace] &7" + what + " &8→ " + verdict), false);
+            String verdict = result == ActionResult.PASS ? Lang.t("&aРАЗРЕШЕНО &8(приват не вмешался — дальше решает ваниль)")
+                    : result == ActionResult.FAIL ? Lang.t("&cЗАПРЕЩЕНО &8(приват запретил)") : "&f" + result;
+            p.sendMessage(Fmt.text("&8[Проверка] &7" + what + " &8→ " + verdict), false);
         }
         return result;
     }

@@ -29,6 +29,7 @@ public final class TelemetryReader {
     private long ts;
     private long qx, qy, qz;
     private boolean havePos;
+    private boolean oldUnknownProtocol;
     private int input, env, ground = -1, tickIndex, serverTickIndex, world;
     private float speed = Float.NaN;
     private double lastX = Double.NaN, lastY = Double.NaN, lastZ = Double.NaN;
@@ -41,6 +42,13 @@ public final class TelemetryReader {
 
     public static SessionData read(Path file) throws IOException {
         return read(file, Long.MIN_VALUE, Long.MAX_VALUE);
+    }
+
+    /** Bounded dossier lookup. Via may resolve the version after the header was written. */
+    public static int readProtocol(Path file) throws IOException {
+        try (InputStream raw = new GZIPInputStream(new BufferedInputStream(Files.newInputStream(file)))) {
+            return new TelemetryReader(raw, Long.MAX_VALUE, Long.MIN_VALUE).run(true).protocol;
+        }
     }
 
     public static SessionData read(Path file, long fromMs, long toMs) throws IOException {
@@ -60,15 +68,20 @@ public final class TelemetryReader {
     }
 
     private SessionData run() throws IOException {
+        return run(false);
+    }
+
+    private SessionData run(boolean protocolOnly) throws IOException {
         int magic = in.readInt();
         if (magic != MAGIC) throw new IOException("not a BastionAC session file");
         int version = in.readUnsignedByte();
-        if (version > VERSION) throw new IOException("session format v" + version + " is newer than this reader");
+        if (version < 1 || version > VERSION) throw new IOException("unsupported session format v" + version);
+        out.formatVersion = version;
         out.headerJson = str();
         parseHeader(out.headerJson);
         ts = out.startMs;
         try {
-            while (true) {
+            while (!protocolOnly || out.protocol < 0 && out.records < 1024) {
                 int type;
                 try {
                     type = in.readUnsignedByte();
@@ -80,7 +93,7 @@ public final class TelemetryReader {
                 // record after the requested window lend time or ticks to it.
                 if (out.clockHistoryAvailable && ts >= out.startMs && ts <= toMs)
                     out.clockToMs = Math.max(out.clockToMs, ts);
-                record(type);
+                record(type, protocolOnly);
                 out.records++;
             }
         } catch (EOFException | java.util.zip.ZipException cut) {
@@ -99,6 +112,13 @@ public final class TelemetryReader {
             com.google.gson.JsonObject o = com.google.gson.JsonParser.parseString(json).getAsJsonObject();
             out.uuid = o.has("uuid") ? o.get("uuid").getAsString() : "";
             out.name = o.has("name") ? o.get("name").getAsString() : "";
+            out.recordsWaterSurface = o.has("waterSurface") && o.get("waterSurface").isJsonPrimitive()
+                    && o.get("waterSurface").getAsBoolean();
+            if (o.has("protocol") && o.get("protocol").isJsonPrimitive() && o.getAsJsonPrimitive("protocol").isNumber()) {
+                out.protocol = o.get("protocol").getAsInt();
+                // Old writers clamped unknown (-1) to zero in R_CLIENT only.
+                oldUnknownProtocol = out.protocol < 0 && !o.has("signedProtocol");
+            }
             out.startMs = o.has("start") ? o.get("start").getAsLong() : 0L;
             if (o.has("start") && o.get("start").isJsonPrimitive()
                     && o.getAsJsonPrimitive("start").isNumber()) {
@@ -123,8 +143,30 @@ public final class TelemetryReader {
         return in;
     }
 
-    private void record(int type) throws IOException {
+    private void record(int type, boolean protocolOnly) throws IOException {
+        if (out.formatVersion == 1 && type > R_FIREWORK) throw new IOException("invalid v1 record " + type);
         switch (type) {
+            case R_INTERACT_CTX -> {
+                int mask = in.readUnsignedByte();
+                if (inWindow() && mask != 0) {
+                    out.interactCtxT.add(ts);
+                    out.interactCtxMask.add(mask);
+                }
+            }
+            case R_TERRAIN_SNAP -> {
+                long center = in.readLong();
+                int[] cells = ts >= fromMs && ts <= toMs ? new int[TERRAIN_CELLS] : null;
+                for (int i = 0; i < TERRAIN_CELLS;) {
+                    int run = varint(), state = varint();
+                    if (run <= 0 || run > TERRAIN_CELLS - i || state < 0) throw new IOException("invalid terrain run");
+                    if (cells != null) java.util.Arrays.fill(cells, i, i + run, state - 1);
+                    i += run;
+                }
+                if (inWindow()) {
+                    out.terrainOrder.add(out.records);
+                    out.terrainSnaps.add(new SessionData.TerrainSnap(ts, center, world, cells));
+                }
+            }
             case R_MOVE -> {
                 int flags = in.readUnsignedByte();
                 if ((flags & MV_POS) != 0) {
@@ -180,7 +222,13 @@ public final class TelemetryReader {
                     out.inputBits.add(input);
                 }
             }
-            case R_ENV -> env = varint();
+            case R_ENV -> {
+                env = varint();
+                if (inWindow()) {
+                    out.envT.add(ts);
+                    out.envBits.add(env);
+                }
+            }
             case R_GROUND -> ground = varint();
             case R_SPEED -> speed = in.readFloat();
             case R_TP_SENT -> {
@@ -202,6 +250,7 @@ public final class TelemetryReader {
                     out.tpConfT.add(ts);
                     out.tpConfId.add(id);
                     out.tpConfValid.add(valid);
+                    out.tpConfMoves.add(out.moveT.n);
                 }
             }
             case R_CORRECTION -> {
@@ -266,6 +315,7 @@ public final class TelemetryReader {
                     s.effects[i * 3 + 2] = varint();
                 }
                 if (inWindow()) out.states.add(s);
+                else if (ts < fromMs && (out.priorState == null || ts >= out.priorState.t)) out.priorState = s;
             }
             case R_ACTION -> {
                 int action = in.readUnsignedByte();
@@ -278,6 +328,10 @@ public final class TelemetryReader {
                 int exposed = in.readUnsignedByte();
                 if (inWindow()) {
                     out.actionT.add(ts);
+                    out.actionTick.add(tickIndex);
+                    out.actionServerTick.add(serverTickIndex);
+                    out.actionMoves.add(out.moveT.n);
+                    out.actionSlots.add(out.slotT.n);
                     out.actionKind.add(action);
                     out.actionPos.add(pos);
                     out.actionFace.add(face);
@@ -297,6 +351,7 @@ public final class TelemetryReader {
                     out.brokenState.add(state);
                     out.brokenExposed.add(exposed);
                     out.brokenWorld.add(world);
+                    out.brokenOrder.add(out.records);
                 }
             }
             case R_ORE_CONTEXT -> {
@@ -310,21 +365,27 @@ public final class TelemetryReader {
                 if (inWindow()) out.oreContexts.add(new SessionData.OreContext(ts, pos, java.util.Arrays.copyOf(cells, 125)));
             }
             case R_PLACE -> {
-                in.readUnsignedByte();
+                int hand = in.readUnsignedByte();
                 long pos = in.readLong();
                 int face = in.readUnsignedByte();
                 float hx = in.readFloat(), hy = in.readFloat(), hz = in.readFloat();
-                in.readUnsignedByte();
+                int inside = in.readUnsignedByte();
                 int item = varint();
                 varint();
                 if (inWindow()) {
                     out.placeT.add(ts);
+                    out.placeMoves.add(out.moveT.n);
+                    out.placeTick.add(tickIndex);
+                    out.placeInside.add(inside);
+                    out.placeHand.add(hand);
                     out.placePos.add(pos);
                     out.placeFace.add(face);
                     out.placeHX.add(hx);
                     out.placeHY.add(hy);
                     out.placeHZ.add(hz);
                     out.placeItem.add(item);
+                    out.placeWorld.add(world);
+                    out.placeOrder.add(out.records);
                 }
             }
             case R_USE_ITEM -> {
@@ -339,6 +400,13 @@ public final class TelemetryReader {
             case R_ATTACK -> {
                 SessionData.Attack a = new SessionData.Attack();
                 a.t = ts;
+                a.tick = tickIndex;
+                a.world = world;
+                a.moves = out.moveT.n;
+                a.states = out.states.size();
+                a.actions = out.actionT.n;
+                a.slots = out.slotT.n;
+                a.uses = out.useT.n;
                 a.targetId = varint();
                 a.targetType = varint();
                 a.flags = in.readUnsignedByte();
@@ -362,24 +430,31 @@ public final class TelemetryReader {
                 if (inWindow()) out.attacks.add(a);
             }
             case R_SWING -> {
-                in.readUnsignedByte();
-                if (inWindow()) out.swingT.add(ts);
+                int hand = in.readUnsignedByte();
+                if (inWindow()) {
+                    out.swingT.add(ts);
+                    out.swingTick.add(tickIndex);
+                    out.swingHand.add(hand);
+                }
             }
             case R_SLOT -> {
                 int slot = in.readUnsignedByte();
                 if (inWindow()) {
                     out.slotT.add(ts);
                     out.slotValue.add(slot);
+                    out.slotServerTick.add(serverTickIndex);
                 }
             }
             case R_CLICK -> {
-                varint();
-                zigzag();
-                in.readUnsignedByte();
-                in.readUnsignedByte();
+                int sync = varint(), slot = (int) zigzag();
+                int button = in.readUnsignedByte(), action = in.readUnsignedByte();
                 int open = in.readUnsignedByte();
                 if (inWindow()) {
                     out.clickT.add(ts);
+                    out.clickSync.add(sync);
+                    out.clickSlot.add(slot);
+                    out.clickButton.add(button);
+                    out.clickAction.add(action);
                     out.clickScreenOpen.add(open);
                 }
             }
@@ -426,17 +501,27 @@ public final class TelemetryReader {
                 }
             }
             case R_CLIENT -> {
-                inWindow();
-                out.brand = str();
-                out.protocol = varint();
-                out.locale = str();
-                out.viewDistance = in.readUnsignedByte();
+                String brand = str();
+                int protocol = varint();
+                String locale = str();
+                int distance = in.readUnsignedByte();
                 in.readUnsignedByte();
                 in.readUnsignedByte();
                 in.readUnsignedByte();
                 int n = varint();
-                out.channels.clear();
-                for (int i = 0; i < n; i++) out.channels.add(str());
+                var channels = new java.util.ArrayList<String>();
+                for (int i = 0; i < n; i++) channels.add(str());
+                // Protocol is connection context, including a Via correction in the prefix.
+                if ((protocolOnly || ts <= toMs) && (protocol > 0 || protocol == 0 && !oldUnknownProtocol))
+                    out.protocol = protocol;
+                if (inWindow()) {
+                    out.clients.add(new SessionData.ClientSnapshot(ts, brand, java.util.List.copyOf(channels)));
+                    out.brand = brand;
+                    out.locale = locale;
+                    out.viewDistance = distance;
+                    out.channels.clear();
+                    out.channels.addAll(channels);
+                }
             }
             case R_FLAG -> {
                 String check = str();
@@ -462,19 +547,21 @@ public final class TelemetryReader {
                 int kind = in.readUnsignedByte();
                 int w = in.readUnsignedByte();
                 if (kind == LIFE_WORLD || kind == LIFE_RESPAWN) world = w;
-                in.readDouble();
-                in.readDouble();
-                in.readDouble();
+                double x = in.readDouble(), y = in.readDouble(), z = in.readDouble();
                 if (kind == LIFE_RESPAWN || kind == LIFE_WORLD) havePos = false;
                 if (inWindow()) {
                     out.lifeT.add(ts);
                     out.lifeKind.add(kind);
                     out.lifeWorld.add(w);
+                    out.lifeX.add(x);
+                    out.lifeY.add(y);
+                    out.lifeZ.add(z);
                 }
             }
             case R_NOTE -> {
                 String text = str();
                 if (inWindow()) {
+                    if (text.startsWith("kb1:") && readImpulse(text)) break;
                     out.noteT.add(ts);
                     out.notes.add(text);
                 }
@@ -493,9 +580,25 @@ public final class TelemetryReader {
                 if (inWindow()) {
                     out.fireworkT.add(ts);
                     out.fireworkLife.add(life);
-                }
+                } else if (ts < fromMs) out.priorFireworkT = Math.max(out.priorFireworkT, ts);
             }
             default -> throw new IOException("unknown record type " + type + " at record " + out.records);
+        }
+    }
+
+    private boolean readImpulse(String text) {
+        int end = out.moveT.n - 1;
+        if (end < 0 || out.velT.n == 0 || out.moveT.a[end] != ts) return false;
+        String[] fields = text.split(":", 8);
+        if (fields.length != 7) return false;
+        try {
+            // The live verifier writes the note after the last move's environment scan.
+            out.impulseWindows.add(new SessionData.ImpulseWindow(out.velT.n - 1, end, env,
+                    Long.parseLong(fields[1]), Long.parseLong(fields[2]), Integer.parseInt(fields[3]),
+                    Double.parseDouble(fields[4]), Double.parseDouble(fields[5]), Double.parseDouble(fields[6])));
+            return true;
+        } catch (NumberFormatException ignored) {
+            return false;
         }
     }
 
@@ -531,6 +634,7 @@ public final class TelemetryReader {
 
     private String str() throws IOException {
         int n = varint();
+        if (n < 0 || n > 4 * (1 << 16)) throw new IOException("invalid BTL string length");
         byte[] b = new byte[n];
         in.readFully(b);
         return new String(b, StandardCharsets.UTF_8);

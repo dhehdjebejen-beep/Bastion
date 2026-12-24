@@ -8,6 +8,8 @@ import dev.bastionac.core.PlayerData;
 import dev.bastionac.core.ShadowTelemetry;
 import dev.bastionac.core.RhythmTracker;
 import dev.bastionac.core.XrayTracker;
+import dev.bastionac.telemetry.Telemetry;
+import dev.bastionac.telemetry.TelemetryFormat;
 import net.minecraft.item.BlockItem;
 import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerInteractBlockC2SPacket;
@@ -58,7 +60,7 @@ public final class WorldChecks {
             // starts; well past the range it is also a violation in its own right
             // — a vanilla client raycasts within reach and cannot produce one.
             // Riding (a chair on a stair included), the server holds the player at the seat while a
-            // client that never sat down walks on (08.11: 54 blocks from the chair). No verdict.
+            // client that never sat down walks on (prior incident: 54 blocks from the chair). No verdict.
             if (player.hasVehicle()) reach = 0;
             if (reach > player.getBlockInteractionRange() + 1.0) {
                 d.clearMining();
@@ -171,7 +173,7 @@ public final class WorldChecks {
             double nowDelta = breakingDelta(player, world, pos);
             // Started in the air, finished on the feet: vanilla digs at ground speed from the tick
             // the client stands, and after a stalled connection the server's own ground flag can
-            // still be the old one (3.7.0 b21, 11.11).
+            // still be the old one (3.7.0 b21, prior incident).
             if (sawGround && !player.isOnGround()
                     && !player.isSubmergedIn(net.minecraft.registry.tag.FluidTags.WATER)) {
                 nowDelta *= 5.0;
@@ -179,7 +181,7 @@ public final class WorldChecks {
             long elapsed = tick - d.miningStartTick;
             // How long the client itself dug: its tick ends between the START and this STOP, in the
             // order they came off the wire. The server's own clock reads a dig that arrived in the
-            // burst after a stall as 0 ticks: all 37 FastBreak flags of 04.11-08.11 (the client had
+            // burst after a stall as 0 ticks: all 37 FastBreak flags of prior incident (the client had
             // dug the full time in every one).
             if (d.miningStartClientTicks >= 0 && d.currentArrivalTicks >= d.miningStartClientTicks) {
                 elapsed = Math.max(elapsed, d.currentArrivalTicks - d.miningStartClientTicks);
@@ -220,7 +222,7 @@ public final class WorldChecks {
      * arms no cooldown after one, so a sweep through grass breaks up to one block
      * a tick, 20 a second. Starts on harder blocks are aborted attacks, timed by
      * FastBreak: counting them flagged a player who ran across a meadow swiping
-     * flowers off the grass ("16 блоков/сек", 02.11). A nuker breaks several
+     * flowers off the grass ("16 блоков/сек", prior incident). A nuker breaks several
      * blocks inside one tick and runs far past 20.
      *
      * <p><b>Aim.</b> The client picks its target by raycasting from the crosshair,
@@ -233,7 +235,7 @@ public final class WorldChecks {
     private static boolean nuker(ServerPlayerEntity player, PlayerData d, BlockPos pos, boolean instant) {
         long nowMs = System.currentTimeMillis();
         int distinct = instant ? d.recordBreakAndCountDistinct(pos.asLong(), nowMs) : 0;
-        // The burst after a stalled connection hands over a second of grass at once (08.11).
+        // The burst after a stalled connection hands over a second of grass at once .
         if (distinct > 22 && !d.netStalledNear(nowMs)) {
             d.nukerBuffer += 1;
             if (d.nukerBuffer >= 2) {
@@ -351,27 +353,30 @@ public final class WorldChecks {
         if (scaffold(player, d, packet)) action = Action.max(action, Action.CANCEL);
 
         long now = System.currentTimeMillis();
-        int perSecond = d.recordPlaceAndCountLastSecond(now);
-        // Vanilla hold-to-place is ~5/s; fast manual clicking reaches ~8-10/s, so
-        // 11 keeps legit players clear while catching 2x+ FastPlace scaffolding.
-        // Violations are rate-limited: flagging on every packet added VL as fast as
-        // the cheat sent packets, which turned a one-second burst into a kick.
-        if (perSecond > 11) {
-            if (now - d.lastFastPlaceFlagMs >= 250) {
-                d.lastFastPlaceFlagMs = now;
-                if (BastionAC.flag(player, d, CheckType.FASTPLACE, perSecond + Lang.t(" блоков/сек"))) {
-                    action = Action.max(action, Action.CANCEL);
+        // Skip FastPlace rate and rhythm accounting when planting seeds/crops on farmland,
+        // soul sand or existing stems while walking a row (interacts exceed 11/s normally).
+        boolean cropPlanting = isCropPlanting(player.getEntityWorld(), packet.getBlockHitResult());
+        if (!cropPlanting) {
+            int perSecond = d.recordPlaceAndCountLastSecond(now);
+            // Vanilla hold-to-place is ~5/s; fast manual clicking reaches ~8-10/s, so
+            // 11 keeps legit players clear while catching 2x+ FastPlace scaffolding.
+            // Violations are rate-limited: flagging on every packet added VL as fast as
+            // the cheat sent packets, which turned a one-second burst into a kick.
+            if (perSecond > 11) {
+                if (now - d.lastFastPlaceFlagMs >= 250) {
+                    d.lastFastPlaceFlagMs = now;
+                    if (BastionAC.flag(player, d, CheckType.FASTPLACE, perSecond + Lang.t(" блоков/сек"))) {
+                        action = Action.max(action, Action.CANCEL);
+                    }
                 }
+                if (perSecond > 16) action = Action.max(action, Action.CANCEL);
             }
-            if (perSecond > 16) action = Action.max(action, Action.CANCEL);
-        }
-        if (!isCropPlanting(player.getEntityWorld(), packet.getBlockHitResult())) {
             rhythm(player, d, now);
         }
         return action;
     }
 
-    /** True when the player is planting seeds/crops on farmland or soul sand while walking a row. */
+    /** True when the player is planting seeds/crops on farmland, soul sand or crop/stem blocks. */
     private static boolean isCropPlanting(World world, BlockHitResult hit) {
         if (hit == null) return false;
         try {
@@ -379,7 +384,9 @@ public final class WorldChecks {
             return clicked.isOf(net.minecraft.block.Blocks.FARMLAND)
                     || clicked.isOf(net.minecraft.block.Blocks.SOUL_SAND)
                     || clicked.getBlock() instanceof net.minecraft.block.CropBlock
-                    || clicked.getBlock() instanceof net.minecraft.block.NetherWartBlock;
+                    || clicked.getBlock() instanceof net.minecraft.block.NetherWartBlock
+                    || clicked.getBlock() instanceof net.minecraft.block.StemBlock
+                    || clicked.getBlock() instanceof net.minecraft.block.AttachedStemBlock;
         } catch (RuntimeException e) {
             return false;
         }
@@ -435,7 +442,7 @@ public final class WorldChecks {
      */
     private static boolean breakWalls(ServerPlayerEntity player, PlayerData d, PlayerActionC2SPacket packet) {
         if (!BastionAC.config().check(CheckType.INTERACTWALLS.key).enabled) return false;
-        // 08.11: only a dig that starts is a look at a block. Nothing is won by swiping grass through
+        // prior incident: only a dig that starts is a look at a block. Nothing is won by swiping grass through
         // a wall, and a dig in the burst after a stall was aimed from where the player stood seconds ago.
         if (packet.getAction() != PlayerActionC2SPacket.Action.START_DESTROY_BLOCK) return false;
         if (d.netStalledNear(d.currentArrivalMs > 0 ? d.currentArrivalMs : System.currentTimeMillis())) return false;
@@ -466,7 +473,7 @@ public final class WorldChecks {
      * cube also on each face of its shape that points the same way. The underside of an
      * upside-down stair lies half a block inside the cell, in the notch beside the step; judged on
      * the cell's bottom, it was "covered" by the stone under the stair and the break was refused
-     * as through a wall (InteractWalls 2,0 on cobblestone stairs, 02.11).
+     * as through a wall (InteractWalls 2,0 on cobblestone stairs, prior incident).
      */
     static Vec3d[] targetPoints(World world, BlockPos pos, net.minecraft.util.math.Direction face) {
         Vec3d[] cell = facePoints(pos, face);
@@ -573,6 +580,7 @@ public final class WorldChecks {
             }
         }
         d.lastInteractWallsRefuseMs = now;
+        Telemetry.interactCtx(player, d.currentArrivalMs, TelemetryFormat.CTX_INTERACT_WALLS);
         if (pos != null) d.lastInteractWallsRefusePos = pos.asLong();
         d.interactWallsBuffer += enclosed ? 1.5 : 1.0;
         if (d.interactWallsBuffer >= 3) {
@@ -744,6 +752,7 @@ public final class WorldChecks {
         if (ghostCell) {
             return false;
         }
+        Telemetry.interactCtx(player, d.currentArrivalMs, TelemetryFormat.CTX_AIR_PLACE);
         d.airPlaceBuffer += 1;
         if (d.airPlaceBuffer >= 3) {
             d.airPlaceBuffer = 1;

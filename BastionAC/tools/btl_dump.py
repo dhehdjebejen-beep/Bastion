@@ -22,7 +22,7 @@ NAMES = {1: 'move', 2: 'tickend', 3: 'input', 4: 'tp_sent', 5: 'tp_confirm', 6: 
          8: 'state', 9: 'env', 10: 'action', 11: 'broken', 12: 'place', 13: 'use', 14: 'attack', 15: 'swing',
          16: 'slot', 17: 'click', 18: 'flag', 19: 'ac', 20: 'pong', 21: 'keepalive', 22: 'damage', 23: 'life',
          24: 'target', 25: 'client', 26: 'note', 27: 'servertick', 28: 'speed', 29: 'vehicle', 30: 'ground',
-         31: 'orectx', 32: 'close'}
+         31: 'orectx', 32: 'close', 33: 'firework', 34: 'interact_ctx', 35: 'terrain_snap'}
 ACTIONS = ['START', 'ABORT', 'STOP', 'DROP_ALL', 'DROP', 'RELEASE_USE', 'SWAP_HAND', 'STAB']
 KEYS = [(1, 'W'), (2, 'S'), (4, 'A'), (8, 'D'), (16, 'jump'), (32, 'sneak'), (64, 'sprint')]
 ACT = {1: 'setback', 2: 'cancel', 3: 'kick', 4: 'ban', 5: 'freeze', 6: 'resync', 7: 'dump', 8: 'argus'}
@@ -232,6 +232,19 @@ def main():
                 line = pos(p)
             elif t == 32:
                 line = 'sync=%d' % r.varint()
+            elif t == 33:
+                line = 'life=%d' % r.varint()
+            elif t == 34:
+                line = 'mask=%02x' % r.u8()
+            elif t == 35:
+                center = r.i64()
+                cells = []
+                while len(cells) < 729:
+                    run, state = r.varint(), r.varint() - 1
+                    if not 0 < run <= 729 - len(cells):
+                        raise ValueError('invalid terrain run')
+                    cells.extend([state] * run)
+                line = '%s center=%d states=%s' % (pos(center), cells[364], dict(Counter(cells)))
             elif t in (2, 27):
                 pass
             else:

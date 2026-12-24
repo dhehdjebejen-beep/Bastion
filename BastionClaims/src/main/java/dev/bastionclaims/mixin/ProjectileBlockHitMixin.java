@@ -1,5 +1,7 @@
 package dev.bastionclaims.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.bastionclaims.core.ProtectionService;
 import net.minecraft.block.BlockState;
 import net.minecraft.entity.projectile.ProjectileEntity;
@@ -7,7 +9,6 @@ import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.world.World;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * A projectile from someone who may not build in the claim does not get to
@@ -20,14 +21,14 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 @Mixin(ProjectileEntity.class)
 public abstract class ProjectileBlockHitMixin {
 
-    @Redirect(method = "onBlockHit", at = @At(value = "INVOKE",
+    @WrapOperation(method = "onBlockHit", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/block/BlockState;onProjectileHit(Lnet/minecraft/world/World;Lnet/minecraft/block/BlockState;Lnet/minecraft/util/hit/BlockHitResult;Lnet/minecraft/entity/projectile/ProjectileEntity;)V"))
     private void bastionclaims$guardBlockReaction(BlockState target, World world, BlockState state,
-                                                  BlockHitResult hit, ProjectileEntity projectile) {
+                                                  BlockHitResult hit, ProjectileEntity projectile, Operation<Void> original) {
         if (!world.isClient()
                 && ProtectionService.projectileBlockedAt(world, hit.getBlockPos(), projectile.getOwner())) {
             return;
         }
-        target.onProjectileHit(world, state, hit, projectile);
+        original.call(target, world, state, hit, projectile);
     }
 }

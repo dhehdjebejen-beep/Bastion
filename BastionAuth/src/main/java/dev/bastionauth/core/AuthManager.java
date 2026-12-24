@@ -29,6 +29,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
+import java.util.Map;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Set;
@@ -53,7 +54,7 @@ import java.util.regex.PatternSyntaxException;
  * server thread via {@link MinecraftServer#execute}.
  */
 public final class AuthManager {
-    private static final Set<String> BUILTIN_COMMAND_WHITELIST = Set.of("register", "reg", "login", "l", "agreement",
+    private static final Set<String> BUILTIN_COMMAND_WHITELIST = Set.of("register", "reg", "login", "l",
             "соглашение", "2fa", "капча", "captcha");
     /**
      * A lock this far in the future is the citizen's own panic lock, not a
@@ -81,6 +82,10 @@ public final class AuthManager {
     private final PasswordHasher hasher;
     private final PasswordPolicy policy;
     private final ThreadPoolExecutor executor;
+    private final ThreadPoolExecutor fingerprintWorker;
+    private final AtomicInteger skippedFingerprints = new AtomicInteger();
+    private final LinkScorerV2 scorer;
+    private final SessionHandovers handovers = new SessionHandovers();
     private final TwoFactor twoFactor;
     private final Codeword codeword;
 
@@ -116,8 +121,6 @@ public final class AuthManager {
      * spamming client.
      */
     private final ConcurrentHashMap<UUID, Long> lastDropLogNanos = new ConcurrentHashMap<>();
-    /** Accounts known to have accepted the CURRENT agreement revision. */
-    private final java.util.Set<UUID> agreementOk = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private long tickCounter;
     private final AntiBotManager antiBot;
@@ -129,6 +132,13 @@ public final class AuthManager {
         this.cfg = cfg;
         this.secrets = secrets;
         this.db = db;
+        this.scorer = new LinkScorerV2(db);
+        this.fingerprintWorker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(Math.max(64, cfg.hashing.maxQueuedOperations)), r -> {
+                    Thread t = new Thread(r, "BastionAuth-Fingerprints");
+                    t.setDaemon(true);
+                    return t;
+                });
         this.hasher = new PasswordHasher(secrets, cfg.hashing.usePepper,
                 new PasswordHasher.Params(cfg.hashing.memoryKib, cfg.hashing.iterations, cfg.hashing.parallelism),
                 cfg.hashing.legacyPepperFallback);
@@ -146,6 +156,7 @@ public final class AuthManager {
         // stay logged in across a restart (still IP-bound and TTL-limited).
         long nowMs = System.currentTimeMillis();
         db.pruneSessions(nowMs);
+        db.pruneHandovers(nowMs);
         for (String id : db.strictOpUuids()) {
             try {
                 strictOps.add(UUID.fromString(id));
@@ -234,12 +245,22 @@ public final class AuthManager {
     }
 
     public void shutdown() {
+        for (PlayerAuthState st : states.values()) {
+            if (st.authenticated && !st.quarantined) finishObservation(server.getPlayerManager().getPlayer(st.uuid), st);
+        }
         executor.shutdown();
+        fingerprintWorker.shutdown();
         try {
+            if (!fingerprintWorker.awaitTermination(10, TimeUnit.SECONDS)) {
+                fingerprintWorker.shutdownNow();
+                fingerprintWorker.awaitTermination(5, TimeUnit.SECONDS);
+            }
             if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
                 executor.shutdownNow();
             }
         } catch (InterruptedException e) {
+            fingerprintWorker.shutdownNow();
+            executor.shutdownNow();
             Thread.currentThread().interrupt();
         }
         // Persist a clean snapshot of resumable sessions before closing: every
@@ -250,11 +271,13 @@ public final class AuthManager {
             db.clearSessions();
             long expiry = System.currentTimeMillis() + cfg.session.ttlMinutes * 60_000L;
             for (PlayerAuthState st : states.values()) {
-                if (st.authenticated)
+                if (st.authenticated && !st.quarantined)
                     db.saveSession(st.uuid.toString(), secrets.ipHmac(st.ip), expiry, st.deviceProfile);
             }
             sessions.forEach((uuid, s) -> db.saveSession(uuid.toString(), s.ipHmac(), s.expiresAt(), s.profile()));
         }
+        states.keySet().forEach(DeviceFingerprint::forget);
+        channelCaptureDue.clear();
         db.close();
     }
 
@@ -272,7 +295,7 @@ public final class AuthManager {
      */
     public boolean isBlocked(ServerPlayerEntity player) {
         PlayerAuthState st = states.get(player.getUuid());
-        return st == null || !st.authenticated;
+        return st == null || !st.authenticated || st.quarantined;
     }
 
     public boolean isBlockItemPickup() {
@@ -309,11 +332,6 @@ public final class AuthManager {
         if (now - st.lastWarnNanos < 1_000_000_000L && st.lastWarnNanos != 0)
             return;
         st.lastWarnNanos = now;
-        if (!hasAcceptedAgreement(player)) {
-            ChatGate.say(player, text("agreement.required"), false);
-            promptAgreement(player);
-            return;
-        }
         boolean registered = nameCache.containsKey(st.name.toLowerCase(Locale.ROOT));
         if ("reg".equals(root) || "register".equals(root)) {
             ChatGate.say(player, text(registered ? "register.already" : "register.syntax"), false);
@@ -477,7 +495,7 @@ public final class AuthManager {
                 BastionAuth.LOGGER.info("Join of {} refused: address banned ({})", name, Secrets.maskIp(ip));
                 return ipBanScreen(ban);
             }
-            Text denied = checkAntiEvasionQuarantine(address, profile, ip, ipHmac, now, cfg);
+            Text denied = checkAntiEvasionQuarantine(profile, ip, ipHmac, now, cfg);
             if (denied != null) {
                 return denied;
             }
@@ -486,15 +504,14 @@ public final class AuthManager {
         return null;
     }
 
-    private Text checkAntiEvasionQuarantine(SocketAddress address, GameProfile profile,
+    private Text checkAntiEvasionQuarantine(GameProfile profile,
                                             String ip, String ipHmac, long now, AuthConfig cfg) {
         if (cfg.antiEvasion == null || !cfg.antiEvasion.enabled || ipHmac == null) return null;
-        syncRecentVanillaCheatBans(ipHmac, now, cfg.antiEvasion);
+        syncRecentVanillaCheatBans(now, cfg.antiEvasion);
         List<AntiEvasionQuarantine.Entry> active = evasionQuarantine.activeForIp(ipHmac, now);
         if (active.isEmpty()) return null;
 
         String name = profile.name();
-        boolean registered = nameCache.containsKey(name.toLowerCase(Locale.ROOT));
         boolean isOp = false;
         try {
             var entry = new net.minecraft.server.PlayerConfigEntry(profile.id(), name);
@@ -503,42 +520,62 @@ public final class AuthManager {
         }
         if (isOp) return null;
 
-        String joinUuid = null;
-        if (registered) {
-            try {
-                UserRecord u = db.getByNameLower(name.toLowerCase(Locale.ROOT));
-                if (u != null) joinUuid = u.uuid();
-            } catch (SQLException ignored) {
-            }
-            if (joinUuid == null) joinUuid = profile.id().toString();
+        try {
+            UserRecord user = db.getByNameLower(name.toLowerCase(Locale.ROOT));
+            String id = user == null ? profile.id().toString() : user.uuid();
+            return networkDenial(id, name, ip, ipHmac, user == null ? 0 : user.createdAt(), now, active);
+        } catch (SQLException e) {
+            BastionAuth.LOGGER.warn("Cannot read quarantine account", e);
+            return null;
         }
-        List<Database.LinkLedgerRow> links = joinUuid == null ? List.of() : db.linksOf(joinUuid);
-        for (AntiEvasionQuarantine.Entry q : active) {
-            AntiEvasionQuarantine.LinkMatch match = AntiEvasionQuarantine.LinkMatch.NONE;
-            if (joinUuid != null) {
-                for (Database.LinkLedgerRow row : links) {
-                    if (q.bannedUuid().equals(row.otherUuid(joinUuid))) {
-                        match = new AntiEvasionQuarantine.LinkMatch(row.verdict(), row.bestScore());
-                        break;
-                    }
-                }
-            }
-            if (AntiEvasionQuarantine.shouldQuarantineAccount(registered, false, match, cfg.antiEvasion)) {
-                long minsLeft = Math.max(1L, (q.remainingMillis(now) + 59_999L) / 60_000L);
-                BastionAuth.LOGGER.warn("[ANTI-EVASION] Refused {} from {} ({}m left, linked to recent cheat ban {})",
-                        name, Secrets.maskIp(ip), minsLeft, q.bannedName());
-                submitAudit("EVASION_QUARANTINE_DENY", profile.id(), name, Secrets.maskIp(ip),
-                        "banned=" + q.bannedName() + " registered=" + registered + " mins=" + minsLeft);
-                return text("join.denied.evasionQuarantine", minsLeft);
-            }
+    }
+
+    private AntiEvasionQuarantine.LinkMatch linkMatch(String id, String banned) {
+        try {
+            var row = db.requireLinkRead(id, banned);
+            return row == null ? AntiEvasionQuarantine.LinkMatch.NONE
+                    : new AntiEvasionQuarantine.LinkMatch(row.verdict(), row.scorerVersion() == 2 ? row.bestScore() : 0);
+        } catch (SQLException e) {
+            BastionAuth.LOGGER.warn("Could not verify quarantine verdict", e);
+            return null;
+        }
+    }
+
+    private Text networkDenial(String id, String name, String ip, String address, long created, long now,
+                               List<AntiEvasionQuarantine.Entry> active) {
+        if (active.isEmpty() || cfg.linking.shadowV2) return null;
+        for (var ban : active) {
+            if (id.equals(ban.bannedUuid())) continue;
+            int df = db.addressFrequency(address, id, ban.bannedUuid());
+            var action = AntiEvasionQuarantine.decide(ban, now, address, df, created, false,
+                    linkMatch(id, ban.bannedUuid()), LinkScorerV2.Score.ZERO, cfg.antiEvasion);
+            if (action == AntiEvasionQuarantine.Action.A) return quarantineCase(id, name, ip, ban, action, now);
         }
         return null;
     }
 
+    private Text quarantineCase(String id, String name, String ip, AntiEvasionQuarantine.Entry ban,
+                                AntiEvasionQuarantine.Action path, long now) {
+        String code = UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
+        long mins = Math.max(1, (ban.remainingMillis(now) + 59_999) / 60_000);
+        db.audit(now, "EVASION_QUARANTINE_DENY", id, name, Secrets.maskIp(ip),
+                "case=" + code + " path=" + path + " banned=" + ban.bannedUuid() + " mins=" + mins);
+        BastionAuth.LOGGER.warn("[ANTI-EVASION] {}: {} / {} ({}, {} min)", code, name, ban.bannedName(), path, mins);
+        server.execute(() -> notifyStaff(text("admin.links.quarantine", name, ban.bannedName(), path, mins, code)));
+        return text("join.denied.quarantineCase", mins, code);
+    }
+
+    private void notifyStaff(Text message) {
+        for (var p : server.getPlayerManager().getPlayerList()) {
+            if (!isBlocked(p) && isOperator(p)) ChatGate.say(p, message, false);
+        }
+    }
+
     /** Pulls recent vanilla /ban cheat/evasion entries into the in-memory quarantine. */
-    private void syncRecentVanillaCheatBans(String ipHmac, long now, AuthConfig.AntiEvasionSection ae) {
+    private void syncRecentVanillaCheatBans(long now, AuthConfig.AntiEvasionSection ae) {
         if (server == null || ae == null) return;
         long windowMs = Math.max(1L, ae.quarantineMinutes) * 60_000L;
+        List<AntiEvasionQuarantine.Entry> vanilla = new ArrayList<>();
         try {
             for (var entry : server.getPlayerManager().getUserBanList().values()) {
                 var key = entry.getKey();
@@ -553,14 +590,18 @@ public final class AuthManager {
                 if (!AntiEvasionQuarantine.isCheatOrEvasionReason(reason, ae.cheatBanKeywords)) continue;
                 String bannedUuid = key.id().toString();
                 for (Database.IpRow row : db.ipHistoryOf(bannedUuid)) {
-                    if (ipHmac.equals(row.ipHmac()) && (row.lastSeen() <= 0 || now - row.lastSeen() <= 24L * 3_600_000L)) {
-                        evasionQuarantine.recordBan(ipHmac, bannedUuid, key.name(), reason, createdAt, windowMs);
-                        break;
+                    if (row.ipHmac() != null && (row.lastSeen() <= 0 || now - row.lastSeen() <= 24L * 3_600_000L)) {
+                        long duration = expiry == null ? windowMs : Math.min(windowMs, expiry.getTime() - createdAt);
+                        vanilla.add(new AntiEvasionQuarantine.Entry(row.ipHmac(), bannedUuid, key.name(), reason,
+                                createdAt, createdAt + duration));
                     }
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (RuntimeException e) {
+            vanilla.clear();
+            BastionAuth.LOGGER.warn("Could not refresh vanilla quarantine", e);
         }
+        evasionQuarantine.replaceVanilla(vanilla);
     }
 
     /**
@@ -661,7 +702,7 @@ public final class AuthManager {
     }
 
     // ------------------------------------------------------------------
-    // 1.15: address bans and the full address history (owner 12.11)
+    // 1.15: address bans and the full address history (owner prior incident)
     // ------------------------------------------------------------------
 
     private volatile java.util.List<Database.IpBanRow> ipBans = java.util.List.of();
@@ -843,15 +884,20 @@ public final class AuthManager {
         // recognise its own state afterwards.
         st.owner = player.networkHandler;
         st.anchor(player.getX(), player.getY(), player.getZ(), player.getYaw(), player.getPitch());
-        states.put(uuid, st);
+        if (states.put(uuid, st) != null) {
+            DeviceFingerprint.forget(uuid);
+            channelCaptureDue.remove(uuid);
+        }
 
-        // What the handshake and login phases parked for this connection:
-        // the typed server address and the launcher-claimed UUID.
+        // What the handshake, login and configuration phases parked for this connection:
+        // the typed server address, launcher-claimed UUID, client brand and declared channels.
+        // Claim brand before sessionProfile/record so neither reads "unknown".
         try {
-            DeviceFingerprint.claimPreLogin(
-                    ((dev.bastionauth.mixin.ServerCommonNetworkHandlerAccessor) player.networkHandler)
-                            .bastionauth$connection(),
-                    uuid);
+            Object conn = ((dev.bastionauth.mixin.ServerCommonNetworkHandlerAccessor) player.networkHandler)
+                    .bastionauth$connection();
+            DeviceFingerprint.claimPreLogin(conn, uuid);
+            DeviceFingerprint.claimPendingBrand(conn, uuid);
+            DeviceFingerprint.claimPendingChannels(conn, uuid);
         } catch (Throwable ignored) {
         }
 
@@ -860,39 +906,35 @@ public final class AuthManager {
         AuthConfig cfg = this.cfg;
         String ipHmac = isBindableIp(ip) ? secrets.ipHmac(ip) : null;
 
+        st.handovers = handovers.join(uuid.toString(), ipHmac, DeviceFingerprint.subnetOf(ip),
+                evasionQuarantine.active(ipHmac, now).keySet(), now);
         DeviceFingerprint.PreLogin pl = DeviceFingerprint.preLoginOf(uuid);
+        st.protocol = DeviceFingerprint.clientProtocol(uuid, pl);
         String hsHost = pl == null ? "" : pl.host();
-        int hsProto = pl == null ? 0 : pl.protocol();
+        int hsProto = st.protocol == null ? 0 : st.protocol;
         st.deviceProfile = DeviceFingerprint.sessionProfile(player, secrets);
-        String devHash = DeviceFingerprint.compute(player, secrets);
+        String devHash = DeviceFingerprint.record(player, secrets);
+        st.initialDevice = devHash;
         antiBot.noteClientProfile(st.deviceProfile, ip, uuid.toString(), registered, now);
         int risk = registered ? 0 : antiBot.riskScore(name, ip, hsHost, hsProto, st.deviceProfile, devHash, now);
         st.riskScore = risk;
         AntiBotManager.CaptchaKind captchaKind = antiBot.requiredCaptcha(name, ip, risk, registered);
 
         if (captchaKind == AntiBotManager.CaptchaKind.NONE) {
-            recordFingerprintAsync(player, uuid, name, ip);
+            snapshot(player, st, null);
             addressSightings.note(ipHmac, uuid, now);
-            if (ipHmac != null) {
-                String fullIp = ip;
-                try {
-                    executor.execute(() -> db.recordIp(uuid.toString(), ipHmac, fullIp, Secrets.maskIp(fullIp), now));
-                } catch (RejectedExecutionException ignored) {
-                }
-            }
         } else {
             st.deferredFingerprint = true;
         }
-        st.agreementDone = hasAcceptedAgreement(player);
         boolean opNoResume = isOperator(player) && opStrict(uuid);
         // An IP session is weaker than a password and far weaker than a
         // second factor: behind a carrier NAT the address is shared with
         // strangers. So an account that asked for 2FA never resumes by IP
         // (same rule as operators), and a resumed session may not skip a new
-        // revision of the agreement either.
+        // A new player must still register on join.
         boolean twoFaNoResume = twoFactor.isEnabled(uuid);
-        if (cfg.session.enabled && registered && isBindableIp(ip) && !opNoResume && !twoFaNoResume
-                && st.agreementDone) {
+        if (!st.deferredFingerprint && cfg.session.enabled && registered && isBindableIp(ip) && !opNoResume && !twoFaNoResume
+                ) {
             Session session = sessions.get(uuid);
             boolean shared = cfg.session.refuseSharedAddress
                     && addressShared(addressSightings, session, uuid, cfg.session.ttlMinutes * 60_000L);
@@ -917,6 +959,7 @@ public final class AuthManager {
                     releaseHeldPayloads(player, st);
                     if (isOperator(player))
                         showOpStrict(player, uuid);
+                    deepen(player, st);
                     submitAudit("SESSION_RESUME", uuid, name, Secrets.maskIp(ip), null);
                     BastionAuth.LOGGER.info("{} resumed session from {}", name, Secrets.maskIp(ip));
                     return;
@@ -932,184 +975,182 @@ public final class AuthManager {
             submitAudit("CAPTCHA_REQUIRED", uuid, name, Secrets.maskIp(ip), captchaKind.name());
             return;
         }
-        if (!st.agreementDone) {
-            st.agreementShownAtMillis = now;
-            submitAudit("AGREEMENT_REQUIRED", uuid, name, Secrets.maskIp(ip), AgreementManager.VERSION);
-            promptAgreement(player);
-        }
         submitAudit("JOIN_UNAUTH", uuid, name, Secrets.maskIp(ip), null);
     }
 
-    /**
-     * Snapshot of the player's fingerprint material on the server thread, then
-     * hash, store and link-analyse on the worker. The composite device hash
-     * (brand + client options + subnet) is stored per sighting; candidates
-     * graded ≥ LIKELY are audited for staff review.
-     */
-    private void recordFingerprintAsync(ServerPlayerEntity player, UUID uuid, String name, String ip) {
+    @FunctionalInterface
+    private interface FingerprintJob { void run() throws SQLException; }
+
+    private boolean enqueueFingerprint(FingerprintJob job) {
         try {
-            // Bind the brand parked by the configuration phase to this player's
-            // uuid now that it exists — before anything reads it (the stored
-            // brand, the hash and the session profile all fold it in).
-            DeviceFingerprint.claimPendingBrand(
-                    ((dev.bastionauth.mixin.ServerCommonNetworkHandlerAccessor) player.networkHandler)
-                            .bastionauth$connection(),
-                    uuid);
-            String brand = DeviceFingerprint.brandOf(player);
-            String language;
-            int viewDistance;
-            String mainArm;
-            try {
-                var opts = player.getClientOptions();
-                language = opts.language();
-                viewDistance = opts.viewDistance();
-                mainArm = String.valueOf(opts.mainArm());
-            } catch (Exception e) {
-                language = "?";
-                viewDistance = -1;
-                mainArm = "?";
-            }
-            String subnet = DeviceFingerprint.subnetOf(ip);
-            String hash = DeviceFingerprint.compute(player, secrets);
-            if (hash == null)
-                return;
-            String profile = DeviceFingerprint.computeProfile(player, secrets);
-            DeviceFingerprint.PreLogin pre = DeviceFingerprint.preLoginOf(uuid);
-            String clientUuid = DeviceFingerprint.informativeClientUuid(uuid, pre);
-            String host = pre == null || pre.host() == null || pre.host().isEmpty() ? null : pre.host();
-            String ipHmac = secrets.ipHmac(ip);
-            final String fLanguage = language;
-            final int fViewDistance = viewDistance;
-            final String fMainArm = mainArm;
-            final String fBrand = brand;
-            final String fSubnet = subnet;
-            final String fHash = hash;
-            final AccountLinker.Material material = new AccountLinker.Material(
-                    hash, profile, clientUuid, host, null, true, ipHmac, null, DeviceFingerprint.commonProfile(player));
-            executor.execute(() -> {
+            fingerprintWorker.execute(() -> {
                 try {
-                    PlayerAuthState st = states.get(uuid);
-                    if (st != null && !db.hashesOfUuid(uuid.toString()).contains(fHash))
-                        st.newDevice = true;
-                    db.recordFingerprint(uuid.toString(), fHash, fBrand, fLanguage, fViewDistance, fMainArm, fSubnet,
-                            System.currentTimeMillis());
-                    db.updateFingerprintExtras(uuid.toString(), fHash, material.profileHash(),
-                            material.clientUuid(), material.hostUsed(), null, null);
-                    analyseAndReport(uuid, name, material, ip);
+                    job.run();
                 } catch (Exception e) {
-                    BastionAuth.LOGGER.warn("Fingerprint analysis failed for {}: {}", name, e.toString());
+                    scorer.invalidate();
+                    BastionAuth.LOGGER.warn("Fingerprint job failed", e);
                 }
             });
-        } catch (Exception e) {
-            BastionAuth.LOGGER.warn("Fingerprint snapshot failed for {}: {}", name, e.toString());
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            if (!fingerprintWorker.isShutdown()) skippedFingerprints.incrementAndGet();
+            return false;
         }
     }
 
-    /**
-     * Runs the composite link analysis with whatever signals are available
-     * and audits the result. On join: device + IP + name + timing. After a
-     * successful login: the same plus the password fingerprint — the
-     * deepening pass, not a replacement.
-     */
-    private void analyseAndReport(UUID uuid, String name, AccountLinker.Material material, String ip) {
+    /** Read game state only here, on the server thread. The FIFO owns DB writes and the IDF index. */
+    private void snapshot(ServerPlayerEntity player, PlayerAuthState st, double[] window) {
+        UUID uuid = st.uuid;
+        if (player == null || st.owner != player.networkHandler || states.get(uuid) != st || st.quarantined) return;
+        if (!st.authenticated && (cfg.linking.shadowV2 || evasionQuarantine.active(null, System.currentTimeMillis()).isEmpty())) return;
         try {
-            AuthConfig cfg = this.cfg;
-            AccountLinker linker = new AccountLinker(AccountLinker.Weights.defaults(),
-                    cfg.linking.timingWindowHours * 3_600_000L);
-            AccountLinker.Grade reportFrom;
-            try {
-                reportFrom = AccountLinker.Grade.valueOf(cfg.linking.reportGrade.trim().toUpperCase(Locale.ROOT));
-            } catch (IllegalArgumentException e) {
-                reportFrom = AccountLinker.Grade.LIKELY;
-            }
-            Database.LinkRow me = null;
-            for (Database.LinkRow row : db.linkRowsForUuids(java.util.List.of(uuid.toString()))) {
-                me = row;
-            }
-            long myCreatedAt = me == null ? 0 : me.createdAt();
+            Object conn = ((dev.bastionauth.mixin.ServerCommonNetworkHandlerAccessor) player.networkHandler)
+                    .bastionauth$connection();
+            DeviceFingerprint.claimPendingBrand(conn, uuid);
+            var opts = player.getClientOptions();
+            var info = new Database.ClientInfo(DeviceFingerprint.brandOf(player), opts.language().toLowerCase(Locale.ROOT),
+                    opts.viewDistance(), opts.mainArm().name(), st.protocol, opts.playerModelParts(),
+                    st.protocol != null && st.protocol < 768 ? null : opts.particleStatus().ordinal(), opts.chatVisibility().ordinal());
+            String hash = DeviceFingerprint.record(player, secrets);
+            if (hash == null) return;
+            DeviceFingerprint.PreLogin pre = DeviceFingerprint.preLoginOf(uuid);
+            String ipHmac = isBindableIp(st.ip) ? secrets.ipHmac(st.ip) : null;
+            var channels = DeviceFingerprint.snapshotChannels(uuid);
+            // A prefix seen during Configuration can still be extended in Play.
+            String mods = st.channelsSettled ? channels.mods() : null;
             long now = System.currentTimeMillis();
-            for (AccountLinker.Candidate c : linker.analyse(uuid.toString(), name, material, now, db, myCreatedAt)) {
-                AccountLinker.Grade g = linker.grade(c.score);
-                // The permanent ledger: never pruned, best grade ever kept.
-                db.upsertLink(uuid.toString(), name, c.uuid, c.username, c.score, g.name(),
-                        AccountLinker.describeSignals(c), now);
-                db.audit(now, "LINKED_ACCOUNT", uuid.toString(), name,
-                        Secrets.maskIp(ip),
-                        "grade=" + g + " with=" + c.username + " score=" + c.score
-                                + " signals=" + AccountLinker.describe(c, g));
-                if (g.ordinal() >= reportFrom.ordinal() && g != AccountLinker.Grade.NONE) {
-                    BastionAuth.LOGGER.warn("LinkedAccountDetected: {} ↔ {} ({} — score {})",
-                            name, c.username, g, c.score);
-                    // Feed the anti-cheat's network registry: the link belongs
-                    // on the "Сеть" tab next to the subnet sightings, with the
-                    // actual signals it was built from (so the UI shows WHY,
-                    // not just THAT).
-                    BastionAuth.reportLinkedAccount(name, uuid.toString(), c.username, c.uuid,
-                            AccountLinker.describeSignals(c), g.name(), String.valueOf(c.score));
+            var sight = new Database.SightingRow(uuid.toString(), hash, DeviceFingerprint.computeProfile(player, secrets),
+                    DeviceFingerprint.informativeClientUuid(uuid, pre), pre == null ? null : pre.host(),
+                    mods == null ? null : secrets.deviceHmac("channels|" + mods), mods,
+                    DeviceFingerprint.subnetOf(st.ip), now, now, DeviceFingerprint.commonProfile(player), info,
+                    channels.rawCount(), null, null, 0);
+            boolean verified = st.authenticated;
+            boolean settled = st.channelsSettled;
+            var session = st.observation;
+            String name = st.name;
+            String address = st.ip;
+            String masked = Secrets.maskIp(st.ip);
+            var changes = verified ? st.handovers : List.<Database.Handover>of();
+            double[] samples = window == null ? st.pendingRotation : window;
+            if (enqueueFingerprint(() -> {
+                // Only an authenticated owner may contribute to a profile or the ledger. A join
+                // can still be checked against a live ban using the transient observation.
+                if (verified) {
+                    if (!session.ipRecorded && ipHmac != null) {
+                        db.recordIp(sight.uuid(), ipHmac, address, masked, now);
+                        session.ipRecorded = true;
+                    }
+                    if (samples != null && session.cleanRotation == null) session.cleanRotation = GcdFingerprint.estimate(samples);
+                    db.saveSighting(sight, session.id, settled, session.cleanRotation);
+                    db.saveHandovers(changes);
+                }
+                analyseAndReport(uuid, name, masked, session, sight, ipHmac, verified);
+            }) && verified) {
+                st.handovers = List.of();
+                st.lastChannels = channels;
+                st.pendingRotation = null;
+                st.retryObservationAt = 0;
+            } else if (verified && !fingerprintWorker.isShutdown()) {
+                // Backpressure must not shorten the settling delay or consume a clean rotation window.
+                st.pendingRotation = samples;
+                st.retryObservationAt = tickCounter + 20L;
+            }
+        } catch (Exception e) {
+            BastionAuth.LOGGER.warn("Fingerprint snapshot failed for {}: {}", st.name, e.toString());
+        }
+    }
+
+    private void analyseAndReport(UUID uuid, String name, String masked, PlayerAuthState.FingerprintSession session,
+                                  Database.SightingRow sight, String ip, boolean verified) throws SQLException {
+        long now = System.currentTimeMillis();
+        var bans = evasionQuarantine.active(ip, now);
+        if (!verified && (bans.isEmpty() || cfg.linking.shadowV2)) return;
+        scorer.refresh(sight.uuid(), now);
+        if (verified && scorer.account(sight.uuid()) == null) return;
+        var rotation = session.cleanRotation;
+        var linking = cfg.linking;
+        Map<String, Database.LinkLedgerRow> ledger = new java.util.HashMap<>();
+        if (verified) {
+            for (var row : db.linksOf(sight.uuid())) ledger.put(row.otherUuid(sight.uuid()), row);
+        }
+        var matches = scorer.live(sight, name, ip, verified, rotation == null ? null : rotation.step(), bans, ledger.keySet());
+        if (verified && (linking.shadowV2 || linking.auditV2)) {
+            var legacy = new AccountLinker(AccountLinker.Weights.defaults(), linking.timingWindowHours * 3_600_000L);
+            LinkRescan.compareLive(db, legacy, scorer.account(sight.uuid()), sight, ip, matches, now, linking.shadowV2);
+        }
+        if (linking.shadowV2) return;
+        AccountLinker.Grade reportFrom;
+        try {
+            reportFrom = AccountLinker.Grade.valueOf(linking.reportGrade.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            reportFrom = AccountLinker.Grade.LIKELY;
+        }
+        for (var match : matches) {
+            if (Thread.currentThread().isInterrupted() || scorer.invalidated() || cfg.linking.shadowV2) return;
+            var other = match.other();
+            var score = match.score();
+            var prev = ledger.get(other.uuid());
+            if (verified && (score.recordable() || prev != null)) {
+                boolean changed = prev == null || prev.scorerVersion() != 2 || prev.clientScore() != score.client()
+                        || prev.netScore() != score.net() || !score.signals().equals(prev.lastSignals());
+                if (changed || score.recordable() && now - prev.lastSeen() > 60_000L) {
+                    db.storeLinkV2(sight.uuid(), name, other.uuid(), other.username(), score.client(), score.net(),
+                            score.grade().name(), score.signals(), now, false);
+                }
+                if (changed) db.audit(now, score.recordable() ? "LINKED_ACCOUNT" : "LINK_RESCORED", sight.uuid(), name, masked,
+                        "other=" + other.uuid() + " client=" + score.client() + " net=" + score.net() + " signals=" + score.signals());
+                if (changed && score.recordable() && score.grade().ordinal() >= reportFrom.ordinal()
+                        && LinkScorerV2.gate(db.linkBetween(sight.uuid(), other.uuid()), reportFrom, false)) {
+                    server.execute(() -> BastionAuth.reportLinkedAccount(name, sight.uuid(), other.username(), other.uuid(),
+                            score.signals(), score.grade().name(), String.valueOf(score.total())));
                 }
             }
-        } catch (Exception e) {
-            BastionAuth.LOGGER.warn("Link analysis failed for {}: {}", name, e.toString());
+            var ban = bans.get(other.uuid());
+            if (ban != null && ip != null && (score.client() >= 85 || ip.equals(ban.ipHmac()) && score.total() >= 100)) {
+                server.execute(() -> {
+                    var state = states.get(uuid);
+                    if (state == null || state.observation != session || verified && !state.authenticated
+                            || scorer.invalidated() || cfg.linking != linking) return;
+                    if (score.signals().contains("mods") && !java.util.Objects.equals(sight.channels(),
+                            DeviceFingerprint.snapshotChannels(uuid).mods())) return;
+                    reviewBan(state, ip, ban, score);
+                });
+            }
         }
     }
 
-    /**
-     * Every account against every other, with what is stored (08.11). Links used to
-     * be looked for
-     * only at a join, with the material of that moment: an account made before the
-     * fingerprints
-     * existed, or a password fingerprint that appeared later, was never compared
-     * again. Pairs
-     * nobody decided on take the corrected model's score; decided pairs keep
-     * theirs; new pairs
-     * from "likely" up are reported as at a join. Runs on the auth worker.
-     */
+    /** Revalidate the socket, expiry, IP and staff decision at the point of action. */
+    private void reviewBan(PlayerAuthState st, String ip, AntiEvasionQuarantine.Entry ban, LinkScorerV2.Score score) {
+        if (states.get(st.uuid) != st || st.quarantined || cfg.linking.shadowV2) return;
+        var player = server.getPlayerManager().getPlayer(st.uuid);
+        long now = System.currentTimeMillis();
+        syncRecentVanillaCheatBans(now, cfg.antiEvasion);
+        if (player == null || st.owner != player.networkHandler
+                || !ban.equals(evasionQuarantine.active(ip, now).get(ban.bannedUuid()))) return;
+        String id = st.uuid.toString();
+        var action = AntiEvasionQuarantine.decide(ban, now, ip, db.addressFrequency(ip, id, ban.bannedUuid()), -1, isOperator(player),
+                linkMatch(id, ban.bannedUuid()), score, cfg.antiEvasion);
+        if (action == AntiEvasionQuarantine.Action.FAMILY_SAME_CLIENT_HINT) {
+            if (!st.familyHints.add(ban.bannedUuid() + ":" + ban.createdAt())) return;
+            submitAudit(action.name(), st.uuid, st.name, Secrets.maskIp(st.ip),
+                    "banned=" + ban.bannedUuid() + " client=" + score.client());
+            notifyStaff(text("admin.links.familyHint", st.name, ban.bannedName(), score.client()));
+        } else if (action != AntiEvasionQuarantine.Action.NONE) {
+            st.quarantined = true;
+            sessions.remove(st.uuid);
+            disconnect(player, quarantineCase(id, st.name, st.ip, ban, action, now));
+        }
+    }
+
     void rescanLinks() {
         try {
             long now = System.currentTimeMillis();
             AccountLinker linker = new AccountLinker(AccountLinker.Weights.defaults(),
                     cfg.linking.timingWindowHours * 3_600_000L);
-            AccountLinker.Grade reportFrom;
-            try {
-                reportFrom = AccountLinker.Grade.valueOf(cfg.linking.reportGrade.trim().toUpperCase(Locale.ROOT));
-            } catch (IllegalArgumentException e) {
-                reportFrom = AccountLinker.Grade.LIKELY;
-            }
-            LinkRescan.Result r = LinkRescan.compute(db, linker, now);
-            for (LinkRescan.Rescore x : r.rescores()) {
-                db.rescoreOpenLink(x.uuidA(), x.uuidB(), x.score(), x.grade().name(), x.signals(), now);
-                db.audit(now, "LINK_RESCORED", x.uuidA(), x.nameA(), null,
-                        "with=" + x.nameB() + " " + x.oldScore() + "->" + x.score() + " " + x.grade() + " "
-                                + x.signals());
-            }
-            int archived = 0;
-            for (LinkRescan.Cleared x : r.cleared()) {
-                String why = "recount " + x.oldScore() + "->" + x.score()
-                        + " was=" + (x.oldSignals() == null ? "" : x.oldSignals()) + " now=" + x.signals();
-                if (!db.archiveOpenLink(x.uuidA(), x.uuidB(), why, now))
-                    continue;
-                archived++;
-                db.audit(now, "LINK_CLEARED", x.uuidA(), x.nameA(), null, "with=" + x.nameB() + " " + why);
-            }
-            for (LinkRescan.Added x : r.added()) {
-                db.upsertLink(x.uuid(), x.name(), x.otherUuid(), x.otherName(), x.score(), x.grade().name(),
-                        x.signals(), now);
-                db.audit(now, "LINKED_ACCOUNT", x.uuid(), x.name(), null,
-                        "rescan grade=" + x.grade() + " with=" + x.otherName() + " score=" + x.score() + " signals="
-                                + x.describe());
-                if (x.grade().ordinal() >= reportFrom.ordinal()) {
-                    BastionAuth.LOGGER.warn("LinkedAccountDetected: {} <-> {} ({} - score {}, re-check)",
-                            x.name(), x.otherName(), x.grade(), x.score());
-                    BastionAuth.reportLinkedAccount(x.name(), x.uuid(), x.otherName(), x.otherUuid(),
-                            x.signals(), x.grade().name(), String.valueOf(x.score()));
-                }
-            }
-            int rescored = r.rescores().size(), added = r.added().size();
-            int accounts = r.accounts();
-            BastionAuth.LOGGER.info(
-                    "[LINKS] re-check: {} account(s), {} pair(s) rescored, {} new, {} no longer linked (archived)",
-                    accounts, rescored, added, archived);
+            var result = LinkRescan.runV2(db, scorer, linker, now, cfg.linking.shadowV2, cfg.linking.auditV2);
+            BastionAuth.LOGGER.info("[LINKS] v2: {}", result);
         } catch (Exception e) {
+            scorer.invalidate();
             BastionAuth.LOGGER.warn("Link re-check failed: {}", e.toString());
         }
     }
@@ -1120,7 +1161,7 @@ public final class AuthManager {
         // Up into limbo (a join is already there; /logout and a respawn are
         // not), and the freeze holds the player there. See Limbo.
         Limbo.enter(player);
-        // …as a spectator, once the agreement is on file. See SpectatorGate.
+        // …as a spectator. See SpectatorGate.
         SpectatorGate.enter(player);
         double[] sky = Limbo.sky(st.uuid);
         if (sky != null)
@@ -1149,9 +1190,9 @@ public final class AuthManager {
             if (existing == null || leftoverOfOurs) {
                 if (leftoverOfOurs)
                     player.removeStatusEffect(StatusEffects.INVISIBILITY);
-                // Long enough to cover the agreement clock as well as the login one.
+                // Long enough to cover the login clock.
                 int duration = (cfg.general.loginTimeoutSeconds
-                        + (st.agreementDone ? 0 : cfg.general.agreementTimeoutSeconds) + 90) * 20;
+                        + 90) * 20;
                 player.addStatusEffect(new StatusEffectInstance(
                         StatusEffects.INVISIBILITY, duration, 0, true, false, false));
                 st.invisApplied = true;
@@ -1166,16 +1207,11 @@ public final class AuthManager {
 
     private void sendAuthPrompt(ServerPlayerEntity player, PlayerAuthState st, boolean registered) {
         player.networkHandler.sendPacket(new TitleFadeS2CPacket(10, 160, 10));
-        if (!st.agreementDone) {
-            ChatGate.packet(player, new TitleS2CPacket(text("join.title.agreement")));
-            ChatGate.packet(player, new SubtitleS2CPacket(text("join.subtitle.agreement")));
-        } else {
-            ChatGate.packet(player, new TitleS2CPacket(text("join.title")));
-            ChatGate.packet(player, new SubtitleS2CPacket(
-                    text(registered ? "join.subtitle.login" : "join.subtitle.register")));
-            ChatGate.say(player, text(registered ? "reminder.login" : "reminder.register",
-                    cfg.general.loginTimeoutSeconds), false);
-        }
+        ChatGate.packet(player, new TitleS2CPacket(text("join.title")));
+        ChatGate.packet(player, new SubtitleS2CPacket(
+                text(registered ? "join.subtitle.login" : "join.subtitle.register")));
+        ChatGate.say(player, text(registered ? "reminder.login" : "reminder.register",
+                cfg.general.loginTimeoutSeconds), false);
     }
 
     /**
@@ -1189,6 +1225,21 @@ public final class AuthManager {
                 && !effect.shouldShowIcon();
     }
 
+    public void noteServerDisconnect(ServerPlayerEntity player) {
+        if (!server.isOnThread() || player == null) return;
+        var st = states.get(player.getUuid());
+        if (st != null && st.owner == player.networkHandler) st.kicked = true;
+    }
+
+    private void finishObservation(ServerPlayerEntity player, PlayerAuthState st) {
+        double[] window = st.observation.cleanRotation == null && st.pendingRotation == null ? st.rotation.drain() : null;
+        if (!st.channelsSettled || window != null || st.retryObservationAt != 0 || !st.handovers.isEmpty()
+                || !DeviceFingerprint.snapshotChannels(st.uuid).equals(st.lastChannels)) {
+            st.channelsSettled = true;
+            snapshot(player, st, window);
+        }
+    }
+
     public void onDisconnect(ServerPlayerEntity player) {
         PlayerAuthState st = states.get(player.getUuid());
         if (st == null)
@@ -1197,10 +1248,17 @@ public final class AuthManager {
         // can carry the same UUID (name collision after a kick, or a quick
         // reconnect whose old disconnect is delivered late). If the state in
         // the map belongs to a NEWER player object, removing by key would
-        // destroy the live player's state — and with it the agreement mark —
+        // destroy the live player's state —
         // so only the connection that created the state may remove it.
         if (st.owner != null && st.owner != player.networkHandler)
             return;
+        if (st.authenticated && !st.quarantined) {
+            long now = System.currentTimeMillis();
+            String ip = isBindableIp(st.ip) ? secrets.ipHmac(st.ip) : null;
+            handovers.leave(st.uuid.toString(), ip, DeviceFingerprint.subnetOf(st.ip),
+                    st.kicked || evasionQuarantine.active(ip, now).containsKey(st.uuid.toString()), now);
+            finishObservation(player, st);
+        }
         if (!states.remove(player.getUuid(), st))
             return;
         ChatGate.forget(st.uuid);
@@ -1210,11 +1268,10 @@ public final class AuthManager {
         DeviceFingerprint.forget(st.uuid);
         channelCaptureDue.remove(st.uuid);
         lastDropLogNanos.remove(st.uuid);
-        agreementOk.remove(st.uuid);
         codeword.forget(st.uuid);
         // The unconfirmed 2FA seed is kept (15-minute TTL): a player who
         // relogs to reach their phone should not have to start over.
-        if (st.authenticated && cfg.session.enabled) {
+        if (st.authenticated && !st.quarantined && cfg.session.enabled) {
             sessions.put(st.uuid, new Session(secrets.ipHmac(st.ip),
                     System.currentTimeMillis() + cfg.session.ttlMinutes * 60_000L, st.deviceProfile));
         }
@@ -1240,12 +1297,36 @@ public final class AuthManager {
     // Tick: login timeout, reminders, periodic cleanup (server thread)
     // ------------------------------------------------------------------
 
+    public void observeLook(ServerPlayerEntity player) {
+        if (!server.isOnThread()) return;
+        PlayerAuthState st = states.get(player.getUuid());
+        if (st == null || st.owner != player.networkHandler || !st.authenticated || st.quarantined
+                || st.observation.cleanRotation != null || st.pendingRotation != null) return;
+        st.rotation.look(player.getYaw(), player.getPitch(), player.isGliding() || player.hasVehicle()
+                || player.isUsingSpyglass() || player.isInTeleportationState() || player.isSpectator());
+    }
+
     public void tick() {
         tickCounter++;
+        long monotonic = System.nanoTime() / 1_000_000;
+        for (PlayerAuthState st : states.values()) {
+            if (!st.authenticated || st.quarantined) continue;
+            if (st.retryObservationAt != 0 && tickCounter >= st.retryObservationAt) {
+                snapshot(server.getPlayerManager().getPlayer(st.uuid), st, null);
+            }
+            // A mod can announce itself well after login. Only rescore changes, at most once per interval.
+            if (st.channelsSettled && tickCounter % 100 == 0 && !channelCaptureDue.containsKey(st.uuid)
+                    && !DeviceFingerprint.snapshotChannels(st.uuid).equals(st.lastChannels)) {
+                scheduleChannelCapture(st.uuid);
+            }
+            if (st.observation.cleanRotation != null || st.pendingRotation != null) continue;
+            var window = st.rotation.tick(monotonic);
+            if (window != null) snapshot(server.getPlayerManager().getPlayer(st.uuid), st, window);
+        }
         // The ledger, re-checked: five minutes after the start, then once a day
-        // (08.11).
+        // .
         if (tickCounter == 20L * 60 * 5 || (tickCounter > 20L * 60 * 5 && tickCounter % (20L * 60 * 60 * 24) == 0)) {
-            executor.execute(this::rescanLinks);
+            enqueueFingerprint(this::rescanLinks);
         }
         Limbo.tick(server);
         if (tickCounter % 20 == 0)
@@ -1254,7 +1335,11 @@ public final class AuthManager {
             for (java.util.Map.Entry<UUID, Long> e : channelCaptureDue.entrySet()) {
                 if (tickCounter >= e.getValue()) {
                     channelCaptureDue.remove(e.getKey());
-                    captureChannels(e.getKey());
+                    var st = states.get(e.getKey());
+                    if (st != null && st.authenticated) {
+                        st.channelsSettled = true;
+                        snapshot(server.getPlayerManager().getPlayer(st.uuid), st, null);
+                    }
                 }
             }
         }
@@ -1276,7 +1361,7 @@ public final class AuthManager {
             masked.maskStep++;
             masked.maskDueTick = switch (masked.maskStep) {
                 case 1 -> tickCounter + 8; // after vanilla's own sync
-                case 2 -> tickCounter + 30; // after the agreement books land
+                case 2 -> tickCounter + 30;
                 default -> 0; // settled; nothing else resyncs
             };
         }
@@ -1315,18 +1400,16 @@ public final class AuthManager {
                 continue;
             }
             long elapsedSec = (nowNanos - st.joinNanos) / 1_000_000_000L;
-            // Two clocks: reading and accepting the agreement has its own,
-            // longer one; the login clock starts when the agreement is on
-            // file (acceptAgreement resets joinNanos). Newcomers registering
+            // Newcomers registering
             // get at least 180 seconds so they aren't kicked while choosing a password.
             boolean registered = nameCache.containsKey(st.name.toLowerCase(Locale.ROOT));
             int authLimit = registered ? cfg.general.loginTimeoutSeconds
                     : Math.max(cfg.general.loginTimeoutSeconds, 180);
             int limit = st.awaitingCode ? cfg.twoFactor.codeTimeoutSeconds
-                    : st.agreementDone ? authLimit : cfg.general.agreementTimeoutSeconds;
+                    : authLimit;
             if (elapsedSec >= limit) {
                 disconnect(p, text("timeout.kick"));
-                submitAudit(st.agreementDone ? "LOGIN_TIMEOUT" : "AGREEMENT_TIMEOUT",
+                submitAudit("LOGIN_TIMEOUT",
                         st.uuid, st.name, Secrets.maskIp(st.ip), null);
                 continue;
             }
@@ -1335,8 +1418,6 @@ public final class AuthManager {
                 long left = limit - elapsedSec;
                 if (st.awaitingCode) {
                     ChatGate.say(p, text("reminder.code", left), true);
-                } else if (!st.agreementDone) {
-                    ChatGate.say(p, text("reminder.agreement", Math.max(1, (left + 59) / 60)), true);
                 } else {
                     ChatGate.say(p, text(registered ? "reminder.login" : "reminder.register", left), true);
                 }
@@ -1344,18 +1425,28 @@ public final class AuthManager {
         }
 
         if (tickCounter % 1200 == 0) {
+            int skipped = skippedFingerprints.getAndSet(0);
+            if (skipped > 0) BastionAuth.LOGGER.warn("Fingerprint queue full: {} submissions rejected in the last minute", skipped);
             long nowMs = System.currentTimeMillis();
             joinThrottle.cleanup(nowMs);
             ipFailWindow.cleanup(nowMs);
             ipRegRateLimiter.cleanup(nowMs);
             ipBlocks.cleanup(nowMs);
             evasionQuarantine.prune(nowMs);
+            handovers.prune(nowMs);
             sessions.entrySet().removeIf(e -> e.getValue().expiresAt() <= nowMs);
             addressSightings.prune(nowMs - 2 * cfg.session.ttlMinutes * 60_000L);
             pendingIps.entrySet().removeIf(e -> nowMs - e.getValue().atMillis() > 120_000);
             // ToS §8.4 TTL: device fingerprints are anti-abuse material —
             // two-year retention horizon, pruned hourly in batches.
-            executor.execute(() -> db.pruneFingerprints(nowMs - 730L * 24 * 60 * 60 * 1000));
+            boolean hourly = tickCounter % 72000 == 0;
+            enqueueFingerprint(() -> {
+                db.pruneHandovers(nowMs);
+                if (hourly) {
+                    db.pruneFingerprints(nowMs - 730L * 86_400_000L);
+                    scorer.invalidate();
+                }
+            });
         }
     }
 
@@ -1390,12 +1481,6 @@ public final class AuthManager {
             send(player, "register.disabled");
             return;
         }
-        // Section 2 of the agreement: acceptance comes BEFORE registration.
-        if (!hasAcceptedAgreement(player)) {
-            send(player, "agreement.required");
-            promptAgreement(player);
-            return;
-        }
         String lower = st.name.toLowerCase(Locale.ROOT);
         if (nameCache.containsKey(lower)) {
             send(player, "register.already");
@@ -1416,20 +1501,22 @@ public final class AuthManager {
         }
         String ipHmac = secrets.ipHmac(st.ip);
         String ipMasked = Secrets.maskIp(st.ip);
+        if (!isOperator(player) && cfg.antiEvasion.enabled && isBindableIp(st.ip)) {
+            long now = System.currentTimeMillis();
+            syncRecentVanillaCheatBans(now, cfg.antiEvasion);
+            Text denied = networkDenial(st.uuid.toString(), st.name, st.ip, ipHmac, 0, now,
+                    evasionQuarantine.activeForIp(ipHmac, now));
+            if (denied != null) {
+                st.quarantined = true;
+                st.busy.set(false);
+                disconnect(player, denied);
+                return;
+            }
+        }
         submit(player, st, () -> {
             long now = System.currentTimeMillis();
             try {
-                if (cfg.antiEvasion != null && cfg.antiEvasion.enabled && cfg.antiEvasion.blockNewRegistrations
-                        && isBindableIp(st.ip)) {
-                    List<AntiEvasionQuarantine.Entry> active = evasionQuarantine.activeForIp(ipHmac, now);
-                    if (!active.isEmpty()) {
-                        long minsLeft = Math.max(1L, (active.get(0).remainingMillis(now) + 59_999L) / 60_000L);
-                        db.audit(now, "EVASION_QUARANTINE_REG_DENY", st.uuid.toString(), st.name, ipMasked,
-                                "banned=" + active.get(0).bannedName() + " mins=" + minsLeft);
-                        sendLater(player, st, "join.denied.evasionQuarantine", minsLeft);
-                        return;
-                    }
-                }
+                if (st.quarantined || states.get(st.uuid) != st) return;
                 if (db.getByNameLower(lower) != null || db.getByUuid(st.uuid.toString()) != null) {
                     sendLater(player, st, "register.already");
                     return;
@@ -1481,6 +1568,7 @@ public final class AuthManager {
                         return;
                     }
                     String phc = hasher.hash(password);
+                    if (st.quarantined || states.get(st.uuid) != st) return;
                     db.insertUser(st.uuid.toString(), st.name, lower, phc, now, ipHmac);
                     committedReg = true;
                     db.updatePwFp(st.uuid.toString(), pwFp);
@@ -1533,11 +1621,6 @@ public final class AuthManager {
             return;
         }
         // A new revision has to be read by everyone, not only by new players.
-        if (!hasAcceptedAgreement(player)) {
-            send(player, "agreement.required");
-            promptAgreement(player);
-            return;
-        }
         AuthConfig cfg = this.cfg;
         String ipHmac = secrets.ipHmac(st.ip);
         String ipMasked = Secrets.maskIp(st.ip);
@@ -1631,15 +1714,13 @@ public final class AuthManager {
             // existed (pre-1.2 accounts get theirs on first login).
             String pwFp = hasher.fingerprint(password);
             db.updatePwFp(user.uuid(), pwFp);
-            db.audit(now, "LOGIN_OK", user.uuid(), st.name, ipMasked, st.newDevice ? "new device" : null);
-            if (st.newDevice && prevLoginAt > 0)
+            String device = st.initialDevice;
+            boolean newDevice = device != null && !db.hashesOfUuid(user.uuid()).contains(device);
+            db.audit(now, "LOGIN_OK", user.uuid(), st.name, ipMasked, newDevice ? "new device" : null);
+            final boolean noteDevice = newDevice && prevLoginAt > 0;
+            if (noteDevice)
                 db.audit(now, "NEW_DEVICE", user.uuid(), st.name, ipMasked, null);
-            final AccountLinker.Material base = materialOf(st.uuid, ipHmac, pwFp);
-            if (base != null) {
-                executor.execute(() -> analyseAndReport(st.uuid, st.name, base, st.ip));
-            }
-            final boolean noteDevice = st.newDevice && prevLoginAt > 0;
-            st.newDevice = false; // once per connection, not on every re-login
+            st.initialDevice = null;
             server.execute(() -> {
                 Text lastSeen = prevLoginAt > 0
                         ? text("login.lastSeen", TIME_FORMAT.format(Instant.ofEpochMilli(prevLoginAt)),
@@ -1824,8 +1905,9 @@ public final class AuthManager {
                     sendLater(player, st, "changepw.wrongOld");
                     return;
                 }
-                db.updatePhc(user.uuid(), hasher.hash(newPassword));
-                db.updatePwFp(user.uuid(), hasher.fingerprint(newPassword));
+                db.changePassword(user.uuid(), hasher.hash(newPassword), hasher.fingerprint(newPassword));
+                scorer.invalidate();
+                server.execute(() -> snapshot(server.getPlayerManager().getPlayer(st.uuid), st, null));
                 db.audit(now, "CHANGEPW", user.uuid(), st.name, ipMasked, null);
                 sendLater(player, st, "changepw.success");
             } catch (SQLException e) {
@@ -1877,7 +1959,7 @@ public final class AuthManager {
                     // the same name is the same UUID: everything keyed by it
                     // must go too, or the new account inherits the old second
                     // factor (with a seed nobody has any more), the old
-                    // session and the old agreement acceptance. disable() also
+                    // session. disable() also
                     // clears the in-memory "has 2FA" set, which a raw
                     // deleteTotp would leave stale.
                     try {
@@ -1885,7 +1967,7 @@ public final class AuthManager {
                     } catch (IllegalArgumentException ignored) {
                     }
                     db.deleteSession(uuid);
-                    db.deleteAgreement(uuid);
+                                scorer.invalidate();
                 }
             } catch (SQLException e) {
                 BastionAuth.LOGGER.error("Unregister failed for {}", name, e);
@@ -1904,8 +1986,7 @@ public final class AuthManager {
                     try {
                         UUID id = UUID.fromString(fUuid);
                         sessions.remove(id);
-                        agreementOk.remove(id);
-                        twoFactor.forgetPending(id);
+                                        twoFactor.forgetPending(id);
                         codeword.forget(id);
                     } catch (IllegalArgumentException ignored) {
                     }
@@ -2000,7 +2081,7 @@ public final class AuthManager {
      * it answers even for accounts that are offline right now.
      *
      * <p>
-     * Exposed for MaxCore's economy: funnelling alt-farmed rewards into one
+     * Exposed for optional external economy checks: funnelling alt-farmed rewards into one
      * account is the oldest exploit in any server economy, and this is the
      * signal that already knows about it.
      */
@@ -2014,7 +2095,7 @@ public final class AuthManager {
             min = AccountLinker.Grade.LIKELY;
         }
         Database.LinkLedgerRow row = db.linkBetween(a.toString(), b.toString());
-        return row != null && AccountLinker.linkedByLedger(row.verdict(), row.bestGrade(), min);
+        return LinkScorerV2.gate(row, min, false, cfg.linking.shadowV2);
     }
 
     /**
@@ -2031,7 +2112,7 @@ public final class AuthManager {
             min = AccountLinker.Grade.LIKELY;
         }
         Database.LinkLedgerRow row = db.linkBetween(a.toString(), b.toString());
-        return row != null && AccountLinker.linkedForStateBenefits(row.verdict(), row.bestGrade(), min);
+        return LinkScorerV2.gate(row, min, true, cfg.linking.shadowV2);
     }
 
     // ------------------------------------------------------------------
@@ -2168,111 +2249,11 @@ public final class AuthManager {
         long now = System.currentTimeMillis();
         String why = (reason == null || reason.isBlank()) ? "manual-purge" : reason;
         int n = db.purgeAccountFootprints(uuid.toString(), why, now);
+        scorer.invalidate();
         db.audit(now, "LINK_PURGE", uuid.toString(), nameOfUuid(uuid), null,
                 "removed=" + n + " by=" + by + " reason=" + why);
         BastionAuth.LOGGER.info("LinkPurged: {} ({} link(s)) by {}", uuid, n, by);
         return n;
-    }
-
-    // ------------------------------------------------------------------
-    // User agreement (pre-registration acceptance, section 2)
-    // ------------------------------------------------------------------
-
-    /** Whether this account has accepted the revision currently in force. */
-    public boolean hasAcceptedAgreement(ServerPlayerEntity player) {
-        if (!AgreementManager.available())
-            return true; // no text shipped: never lock anyone out
-        UUID id = player.getUuid();
-        if (agreementOk.contains(id))
-            return true;
-        String stored = db.acceptedAgreement(id.toString());
-        boolean ok = AgreementManager.VERSION.equals(stored);
-        if (ok)
-            agreementOk.add(id);
-        return ok;
-    }
-
-    /**
-     * Hands over the books and explains what to do next. The books are given
-     * only when the player does not already hold the current volumes: this
-     * runs on every refused /login too, and re-issuing the set each time
-     * closes the book the player is reading.
-     */
-    public void promptAgreement(ServerPlayerEntity player) {
-        // The volumes are drawn into the first hotbar slots of the masked view;
-        // nothing is put in the real inventory. See InventoryMask for why.
-        int count = AgreementManager.available() ? AgreementManager.volumes().size() : 0;
-        if (count > 0) {
-            InventoryMask.apply(player);
-            // Volume I goes straight into the hand — unless a volume already is,
-            // since this runs again on every refused /login and must not yank
-            // the reader back from volume III.
-            var inv = player.getInventory();
-            if (inv.getSelectedSlot() >= Math.min(count, 9)) {
-                inv.setSelectedSlot(0);
-                player.networkHandler.sendPacket(
-                        new net.minecraft.network.packet.s2c.play.UpdateSelectedSlotS2CPacket(0));
-            }
-        }
-        ChatGate.say(player, text("agreement.title"), false);
-        if (count > 0) {
-            ChatGate.say(player, text("agreement.booksHotbar", count), false);
-        } else {
-            ChatGate.say(player, text("agreement.uiFallback"), false);
-        }
-        ChatGate.say(player, text("agreement.ready"), false);
-        // One click instead of a command typed under a countdown.
-        ChatGate.say(player, text("agreement.button").copy().styled(s -> s
-                .withClickEvent(new net.minecraft.text.ClickEvent.RunCommand("/agreement accept"))
-                .withHoverEvent(new net.minecraft.text.HoverEvent.ShowText(text("agreement.buttonHover")))), false);
-    }
-
-    /** Records the acceptance. Returns false when it was already on file. */
-    public boolean acceptAgreement(ServerPlayerEntity player) {
-        if (hasAcceptedAgreement(player))
-            return false;
-        UUID id = player.getUuid();
-        long now = System.currentTimeMillis();
-        PlayerAuthState st = states.get(id);
-        if (st != null && st.captchaPending) {
-            BotCaptcha.reopenOrRefresh(player, this);
-            return false;
-        }
-        if (st != null && st.agreementShownAtMillis > 0 && now - st.agreementShownAtMillis < cfg.antiBot.agreementMinReadMillis) {
-            ChatGate.say(player, text("agreement.tooFast"), false);
-            return false;
-        }
-        db.acceptAgreement(id.toString(), AgreementManager.VERSION, now);
-        agreementOk.add(id);
-        submitAudit("AGREEMENT_ACCEPT", id, player.getGameProfile().name(),
-                Secrets.maskIp(ipOfPlayer(id)), AgreementManager.VERSION);
-        BastionAuth.LOGGER.info("Agreement {} accepted by {}", AgreementManager.REVISION,
-                player.getGameProfile().name());
-        // The login clock starts now: the time spent reading is not held
-        // against the password.
-        if (st != null && !st.authenticated) {
-            st.agreementDone = true;
-            st.joinNanos = System.nanoTime();
-            st.lastReminderNanos = st.joinNanos;
-            // The volumes were only ever in the view; with the agreement on
-            // file they leave it, and the hotbar goes blank until login.
-            InventoryMask.apply(player);
-            // Nothing left to read: the rest of the wait is as a spectator.
-            SpectatorGate.enter(player);
-            if (cfg.protection.hideAccountState)
-                StateMask.apply(player);
-        }
-        return true;
-    }
-
-    /**
-     * Whether this connection's inventory view should carry the agreement
-     * volumes: frozen, and the current revision not yet accepted. Read from the
-     * netty thread by the packet firewall — plain volatile reads.
-     */
-    public boolean showsAgreementBooks(UUID id) {
-        PlayerAuthState st = id == null ? null : states.get(id);
-        return st != null && !st.authenticated && !st.captchaPending && !st.agreementDone && AgreementManager.available();
     }
 
     /**
@@ -2291,27 +2272,42 @@ public final class AuthManager {
         st.maskDueTick = tickCounter + 2;
     }
 
-    /**
-     * The line after "accepted": what to type next, and how long there is for it.
-     */
-    public void sendNextStepAfterAgreement(ServerPlayerEntity player) {
-        PlayerAuthState st = states.get(player.getUuid());
-        if (st == null || st.authenticated)
-            return;
-        boolean registered = nameCache.containsKey(st.name.toLowerCase(Locale.ROOT));
-        int timeout = registered ? cfg.general.loginTimeoutSeconds
-                : Math.max(cfg.general.loginTimeoutSeconds, 180);
-        player.networkHandler.sendPacket(new TitleFadeS2CPacket(10, 160, 10));
-        ChatGate.packet(player, new TitleS2CPacket(text("join.title")));
-        ChatGate.packet(player, new SubtitleS2CPacket(
-                text(registered ? "join.subtitle.login" : "join.subtitle.register")));
-        ChatGate.say(player, text(registered ? "agreement.acceptedNext" : "reminder.register",
-                timeout), false);
-    }
-
     private String ipOfPlayer(UUID id) {
         PlayerAuthState st = states.get(id);
         return st == null ? "unknown" : st.ip;
+    }
+
+    private String gradeLabel(Database.LinkLedgerRow row) {
+        boolean restricted = LinkScorerV2.gate(row, AccountLinker.Grade.LIKELY, false, cfg.linking.shadowV2);
+        String label = restricted ? Lang.t("Ограничения") : row.lastScore() > 0 ? Lang.t("Подсказка") : Lang.t("Без совпадений");
+        if (row.scorerVersion() != 2) return label + " · v1";
+        return label + Lang.t(" · клиент %s · сеть %s").formatted(row.clientScore(), row.netScore());
+    }
+
+    private static String signalLabels(String signals) {
+        if (signals == null || signals.isBlank()) return "-";
+        List<String> labels = new ArrayList<>();
+        for (String signal : signals.split("\\+")) labels.add(switch (signal) {
+            case "launcher-uuid" -> Lang.t("лаунчер");
+            case "mods" -> Lang.t("каналы модов");
+            case "mods-partial" -> Lang.t("похожие каналы");
+            case "password", "rare-password" -> Lang.t("отпечаток пароля");
+            case "client-info", "profile" -> Lang.t("настройки клиента");
+            case "device" -> Lang.t("устройство");
+            case "gcd" -> Lang.t("шаг мыши");
+            case "host" -> Lang.t("адрес сервера");
+            case "name" -> Lang.t("похожие имена");
+            case "subnet" -> Lang.t("подсеть");
+            case "ip" -> "IP";
+            case "handover" -> Lang.t("пересменка");
+            case "cross-ip-handover" -> Lang.t("пересменка со сменой IP");
+            case "post-ban-handover" -> Lang.t("пересменка после бана");
+            case "reg-after-ban" -> Lang.t("регистрация после бана");
+            case "timing", "ip-timing" -> Lang.t("близкое время входа");
+            case "manual" -> Lang.t("ручная отметка");
+            default -> signal;
+        });
+        return String.join(", ", labels);
     }
 
     /** The pairs nobody has ruled on yet, strongest first. */
@@ -2320,7 +2316,7 @@ public final class AuthManager {
             java.util.List<Database.LinkLedgerRow> all = db.allLinks(200);
             java.util.List<Database.LinkLedgerRow> open = new java.util.ArrayList<>();
             for (Database.LinkLedgerRow r : all) {
-                if (LinkVerdict.of(r.verdict()) == LinkVerdict.NEW)
+                if (LinkVerdict.of(r.verdict()) == LinkVerdict.NEW && r.lastScore() > 0)
                     open.add(r);
             }
             server.execute(() -> {
@@ -2335,7 +2331,7 @@ public final class AuthManager {
                         break;
                     reply(source, "admin.links.queueLine",
                             r.nameA() == null ? "?" : r.nameA(), r.nameB() == null ? "?" : r.nameB(),
-                            r.bestGrade(), r.bestScore(), r.bestSignals() == null ? "-" : r.bestSignals());
+                            gradeLabel(r), r.lastScore(), signalLabels(r.lastSignals()));
                 }
             });
         });
@@ -2372,6 +2368,8 @@ public final class AuthManager {
                             verdict.colour() + verdict.label());
                     if (verdict == LinkVerdict.TRUSTED)
                         replyLater(source, "admin.links.trustedNote");
+                    else if (verdict == LinkVerdict.FAMILY)
+                        replyLater(source, "admin.links.familyNote");
                 } else {
                     replyLater(source, "admin.links.setFailed");
                 }
@@ -2488,8 +2486,8 @@ public final class AuthManager {
                         reply(source, "admin.links.header", user.username(), links.size());
                         for (Database.LinkLedgerRow l : links) {
                             String other = user.uuid().equals(l.uuidA()) ? l.nameB() : l.nameA();
-                            reply(source, "admin.links.line", other == null ? "?" : other, l.bestGrade(),
-                                    l.bestScore(), l.bestSignals() == null ? "-" : l.bestSignals(), l.times(),
+                            reply(source, "admin.links.line", other == null ? "?" : other, gradeLabel(l),
+                                    l.lastScore(), signalLabels(l.lastSignals()), l.times(),
                                     TIME_FORMAT.format(Instant.ofEpochMilli(l.lastSeen())));
                             LinkVerdict v = LinkVerdict.of(l.verdict());
                             reply(source, "admin.links.verdict", v.colour() + v.label(),
@@ -2507,11 +2505,16 @@ public final class AuthManager {
                                 sb.append("&8, &7");
                             sb.append(srow.subnet() == null ? "?" : srow.subnet());
                             if (srow.clientUuid() != null)
-                                sb.append(" &8launcher-uuid");
+                                sb.append(" &8").append(Lang.t("лаунчер"));
                             if (srow.hostUsed() != null)
                                 sb.append(" &8@").append(srow.hostUsed());
                             if (srow.channels() != null)
-                                sb.append(" &8mods:").append(srow.channels().split(",").length);
+                                sb.append(" &8").append(Lang.t("каналы модов")).append(": ").append(srow.channels().split(",").length);
+                            if (srow.info().protocol() != null)
+                                sb.append(" &8").append(Lang.t("протокол")).append(": ").append(srow.info().protocol());
+                            if (srow.step() != null && srow.fitBp() != null)
+                                sb.append(" &8").append(Lang.t("шаг мыши")).append(String.format(Locale.ROOT,
+                                        ": %.4f° (%.2f%%, n=%d)", srow.step() / 10000.0, srow.fitBp() / 100.0, srow.samples()));
                         }
                         reply(source, "admin.links.device", sb.toString());
                     }
@@ -2580,7 +2583,12 @@ public final class AuthManager {
             try {
                 AuthConfig fresh = AuthConfig.loadOrCreate(configFile, w -> BastionAuth.LOGGER.warn("{}", w));
                 server.execute(() -> {
+                    boolean modeChanged = this.cfg.linking.shadowV2 != fresh.linking.shadowV2;
                     this.cfg = fresh;
+                    if (modeChanged) {
+                        scorer.invalidate();
+                        enqueueFingerprint(this::rescanLinks);
+                    }
                     if (!Lang.use(fresh.language, w -> BastionAuth.LOGGER.warn("{}", w)))
                         fresh.language = Lang.code();
                     hasher.reconfigure(fresh.hashing.usePepper, new PasswordHasher.Params(
@@ -2606,7 +2614,7 @@ public final class AuthManager {
 
     /** Marks the player authenticated and lifts the freeze. Server thread only. */
     private void finishAuth(ServerPlayerEntity player, PlayerAuthState st, Text message, Text extraLine) {
-        if (states.get(st.uuid) != st)
+        if (states.get(st.uuid) != st || st.quarantined)
             return; // player reconnected meanwhile
         st.authenticated = true;
         sessions.remove(st.uuid);
@@ -2643,56 +2651,24 @@ public final class AuthManager {
         // The plugin-channel list (client mods) arrives a few seconds into
         // the play phase; capture it once it has settled and deepen the link
         // analysis with it.
-        channelCaptureDue.put(st.uuid, tickCounter + cfg.linking.channelsDelaySeconds * 20L);
+        deepen(p, st);
         BastionAuth.LOGGER.info("{} authenticated", st.name);
     }
 
-    /** The joiner's link material as known right now (device hash must exist). */
-    private AccountLinker.Material materialOf(UUID uuid, String ipHmac, String pwFp) {
-        String deviceHash = DeviceFingerprint.cached(uuid);
-        if (deviceHash == null)
-            return null;
-        ServerPlayerEntity p = server.getPlayerManager().getPlayer(uuid);
-        String profile = p == null ? null : DeviceFingerprint.computeProfile(p, secrets);
-        DeviceFingerprint.PreLogin pre = DeviceFingerprint.preLoginOf(uuid);
-        String clientUuid = DeviceFingerprint.informativeClientUuid(uuid, pre);
-        String host = pre == null || pre.host() == null || pre.host().isEmpty() ? null : pre.host();
-        String channels = p == null ? null : DeviceFingerprint.channelsOf(p);
-        String channelsHash = channels == null ? null : secrets.deviceHmac("channels|" + channels);
-        return new AccountLinker.Material(deviceHash, profile, clientUuid, host, channelsHash,
-                DeviceFingerprint.channelsAreBaseline(channels), ipHmac, pwFp,
-                p != null && DeviceFingerprint.commonProfile(p));
+    /** Schedules a settled plugin-channel capture for an authenticated or session-resumed player. */
+    void scheduleChannelCapture(UUID uuid) {
+        if (uuid == null) return;
+        channelCaptureDue.put(uuid, channelCaptureDueTick(tickCounter, cfg.linking.channelsDelaySeconds));
     }
 
-    /**
-     * Server-thread: captures the settled channel list, stores it and re-runs the
-     * analysis.
-     */
-    private void captureChannels(UUID uuid) {
-        PlayerAuthState st = states.get(uuid);
-        ServerPlayerEntity p = server.getPlayerManager().getPlayer(uuid);
-        if (st == null || p == null || !st.authenticated)
-            return;
-        String deviceHash = DeviceFingerprint.cached(uuid);
-        if (deviceHash == null)
-            return;
-        String channels = DeviceFingerprint.channelsOf(p);
-        if (channels == null)
-            return;
-        String channelsHash = secrets.deviceHmac("channels|" + channels);
-        AccountLinker.Material m = materialOf(uuid, secrets.ipHmac(st.ip), db.pwFpOf(uuid.toString()));
-        if (m == null)
-            return;
-        final String fChannels = channels;
-        final String ip = st.ip;
-        final String name = st.name;
-        try {
-            executor.execute(() -> {
-                db.updateFingerprintExtras(uuid.toString(), deviceHash, null, null, null, channelsHash, fChannels);
-                analyseAndReport(uuid, name, m, ip);
-            });
-        } catch (RejectedExecutionException ignored) {
-        }
+    /** Pure due-tick computation for {@link #scheduleChannelCapture(UUID)}. */
+    static long channelCaptureDueTick(long currentTick, int delaySeconds) {
+        return currentTick + Math.max(0, delaySeconds) * 20L;
+    }
+
+    private void deepen(ServerPlayerEntity player, PlayerAuthState st) {
+        snapshot(player, st, null);
+        scheduleChannelCapture(st.uuid);
     }
 
     /**
@@ -2767,7 +2743,7 @@ public final class AuthManager {
 
     public boolean isAuthenticated(UUID uuid) {
         PlayerAuthState st = states.get(uuid);
-        return st != null && st.authenticated;
+        return st != null && st.authenticated && !st.quarantined;
     }
 
     // ------------------------------------------------------------------
@@ -2776,7 +2752,7 @@ public final class AuthManager {
 
     private PlayerAuthState authenticatedState(ServerPlayerEntity player) {
         PlayerAuthState st = states.get(player.getUuid());
-        if (st == null || !st.authenticated) {
+        if (st == null || !st.authenticated || st.quarantined) {
             send(player, "mustLogin");
             return null;
         }
@@ -3361,37 +3337,24 @@ public final class AuthManager {
         var kind = st.captchaKind;
         st.captchaKind = AntiBotManager.CaptchaKind.NONE;
         if (kind == AntiBotManager.CaptchaKind.MAP) {
-            SpectatorGate.finishMapCaptcha(player, st.agreementDone);
+            SpectatorGate.finishMapCaptcha(player);
             player.networkHandler.sendPacket(new net.minecraft.network.packet.s2c.play.UpdateSelectedSlotS2CPacket(
                     player.getInventory().getSelectedSlot()));
         }
         st.joinNanos = System.nanoTime();
         st.lastReminderNanos = st.joinNanos;
-        st.agreementShownAtMillis = now;
         antiBot.recordCaptchaPass(st.ip, now);
 
         if (st.deferredFingerprint) {
             st.deferredFingerprint = false;
-            recordFingerprintAsync(player, st.uuid, st.name, st.ip);
+            snapshot(player, st, null);
             String ipHmac = isBindableIp(st.ip) ? secrets.ipHmac(st.ip) : null;
             addressSightings.note(ipHmac, st.uuid, now);
-            if (ipHmac != null) {
-                String fullIp = st.ip;
-                try {
-                    executor.execute(() -> db.recordIp(st.uuid.toString(), ipHmac, fullIp, Secrets.maskIp(fullIp), now));
-                } catch (RejectedExecutionException ignored) {
-                }
-            }
         }
         ChatGate.say(player, text("captcha.passed"), false);
         submitAudit("CAPTCHA_PASS", st.uuid, st.name, Secrets.maskIp(st.ip), kind.name());
         sendAuthPrompt(player, st, nameCache.containsKey(st.name.toLowerCase(Locale.ROOT)));
-        if (!st.agreementDone) {
-            submitAudit("AGREEMENT_REQUIRED", st.uuid, st.name, Secrets.maskIp(st.ip), AgreementManager.VERSION);
-            promptAgreement(player);
-        } else {
-            InventoryMask.apply(player);
-        }
+        InventoryMask.apply(player);
     }
 
     public void onCaptchaFailed(ServerPlayerEntity player, String reason) {

@@ -62,6 +62,16 @@ class LinkVerdictTest {
     }
 
     @Test
+    void familyClearsStandardLinkAndQuarantineButKeepsStateBenefitsBound() {
+        assertTrue(LinkVerdict.FAMILY.decidesAlone());
+        assertFalse(LinkVerdict.FAMILY.linkedWhenDecidingAlone());
+        assertFalse(AccountLinker.linkedByLedger("FAMILY", "CONFIRMED", LIKELY));
+        assertTrue(AccountLinker.linkedForStateBenefits("FAMILY", "CONFIRMED", LIKELY));
+        assertFalse(AntiEvasionQuarantine.shouldQuarantineAccount(
+                true, false, new AntiEvasionQuarantine.LinkMatch("FAMILY", 150), new dev.bastionauth.config.AuthConfig.AntiEvasionSection()));
+    }
+
+    @Test
     void altBindsEvenAPairTheModelNeverScored() {
         assertTrue(AccountLinker.linkedByLedger("ALT", "NONE", LIKELY));
         assertTrue(AccountLinker.linkedByLedger("ALT", "POSSIBLE", LIKELY));
@@ -95,6 +105,8 @@ class LinkVerdictTest {
     @Test
     void staffSpellingsParse() {
         assertEquals(LinkVerdict.TRUSTED, LinkVerdict.parse("доверять"));
+        assertEquals(LinkVerdict.FAMILY, LinkVerdict.parse("семья"));
+        assertEquals(LinkVerdict.FAMILY, LinkVerdict.parse("family"));
         assertEquals(LinkVerdict.WATCH, LinkVerdict.parse("Наблюдать"));
         assertEquals(LinkVerdict.ALT, LinkVerdict.parse("мульти"));
         assertEquals(LinkVerdict.NEW, LinkVerdict.parse("сброс"));

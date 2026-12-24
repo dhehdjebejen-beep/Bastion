@@ -9,6 +9,8 @@ import dev.bastionac.core.Lang;
 import dev.bastionac.core.MathUtil;
 import dev.bastionac.core.PlayerData;
 import dev.bastionac.core.RhythmTracker;
+import dev.bastionac.telemetry.Telemetry;
+import dev.bastionac.telemetry.TelemetryFormat;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.attribute.EntityAttributes;
 import net.minecraft.server.network.ServerPlayerEntity;
@@ -40,6 +42,7 @@ public final class CombatChecks {
         long tick = BastionAC.serverTick();
         long now = System.currentTimeMillis();
         d.lastAttackTick = tick;
+        Telemetry.markCombat(player, tick);
 
         // A mace smash resets the attacker's fall (vanilla bills nothing for it):
         // the NoFall accounting must start the fall over from here too.
@@ -56,7 +59,7 @@ public final class CombatChecks {
         // can provoke — switched forced crits off for two seconds; on the test
         // server the hit itself was such a tick, so only the first of four
         // forced crits was ever judged.
-        if (BastionAC.isServerLagging(tick)) return criticals(player, d, target);
+        if (BastionAC.isServerLagging(tick)) return criticals(player, d, target, 0);
 
         Action action = Action.NONE;
 
@@ -139,7 +142,14 @@ public final class CombatChecks {
         // trip (capped), so a jittery mobile ping keeps the box it really saw.
         int[] band = HitboxHistory.reachBand(rtt[0], rtt[1], REACH_BAND_SLACK);
         boolean playerTarget = target instanceof ServerPlayerEntity;
-        List<Box> boxes = playerTarget ? HitboxHistory.between(target.getId(), band[0], band[1]) : List.of();
+        if (!playerTarget) {
+            HitboxHistory.trackMob(target, tick);
+        }
+        boolean mobTracked = !playerTarget
+                && HitboxHistory.mobSamples(target.getId()) >= Math.min(4, Math.max(2, band[1] + 1));
+        List<Box> boxes = (playerTarget || mobTracked)
+                ? HitboxHistory.between(target.getId(), band[0], band[1])
+                : List.of();
         if (boxes.isEmpty()) boxes = List.of(target.getBoundingBox());
 
         double base = player.getAttributeValue(EntityAttributes.ENTITY_INTERACTION_RANGE);
@@ -147,32 +157,26 @@ public final class CombatChecks {
         if (attackRange != null) {
             base = Math.max(base, attackRange.getEffectiveMaxRange(player) + attackRange.hitboxMargin());
         }
-        double margin = playerTarget ? 0.25 : 0.9; // mobs move without history — be lenient
-        // Above 200 ms the backtrack itself gets coarse (one tick of victim
-        // movement is a quarter block); widen the soft margin so the buffered
-        // path, not the alert ladder, absorbs the jitter.
-        if (playerTarget && ping > 200) margin = 0.35;
-        // What the client hit is where the target was one view delay ago, and
-        // a mob has no history to look that up in: the server's box is all
-        // there is. A sheep knocked back by the hit before (or by the sweep of
-        // the hit on its neighbour) flies close to a block a tick, and the
-        // client draws it ping + tracker interval + three lerp ticks late —
-        // the 4.2–6.5 block "reaches" of 18–19.10 in a flock were exactly
-        // that. Allow the distance it can have covered; when the view delay is
-        // past what any allowance can cover (the multi-second pings of a link
-        // drowning in a flock's entity updates), the hit cannot be judged.
-        // A player target whose round trip is past the twenty ticks of history
-        // cannot be judged either: the band was clamped to boxes far newer
-        // than the one the client saw (3.5 build 2).
+        double margin;
         double drift = 0;
         boolean judgeable;
         if (playerTarget) {
+            margin = ping > 200 ? 0.35 : 0.25;
+            judgeable = rtt[1] / 50 + REACH_BAND_SLACK <= HitboxHistory.DEPTH - 1;
+        } else if (mobTracked) {
+            // Tracked mobs now have real tick-by-tick hitbox history (including
+            // knockback flight), so stationary/NoAI mobs no longer get a blind
+            // +2.0..+2.9 block buffer.
+            margin = ping > 200 ? 0.45 : 0.35;
             judgeable = rtt[1] / 50 + REACH_BAND_SLACK <= HitboxHistory.DEPTH - 1;
         } else {
             double speed = Math.max(target.getVelocity().length(), Math.sqrt(target.squaredDistanceTo(
                     target.lastX, target.lastY, target.lastZ)));
-            boolean hurt = target instanceof net.minecraft.entity.LivingEntity le && le.hurtTime > 0;
-            drift = mobDriftAllowance(speed, hurt, ping, target.getType().getTrackTickInterval());
+            boolean hurtMoving = target instanceof net.minecraft.entity.LivingEntity le
+                    && le.hurtTime > 0
+                    && (speed > 0.04 || target.getVelocity().lengthSquared() > 1.0e-4);
+            margin = speed < 0.02 ? 0.45 : 0.9;
+            drift = mobDriftAllowance(speed, hurtMoving, ping, target.getType().getTrackTickInterval());
             judgeable = !Double.isNaN(drift);
         }
         double best = Double.MAX_VALUE;
@@ -187,7 +191,7 @@ public final class CombatChecks {
             }
         }
         // Hits that arrive in the burst after a stalled connection were aimed at where the target was
-        // seconds ago (08.11: 7.6 blocks and 90 degrees at a ping of 572, all inside one burst).
+        // seconds ago (prior incident: 7.6 blocks and 90 degrees at a ping of 572, all inside one burst).
         boolean burst = d.netStalledNear(d.currentArrivalMs > 0 ? d.currentArrivalMs : System.currentTimeMillis());
         if (burst) judgeable = false;
         // An enderman or a shulker that teleported in the same moment was hit where the client still
@@ -301,6 +305,7 @@ public final class CombatChecks {
         }
 
         // ---------------- WALLS ----------------
+        int context = 0;
         // Dead zone tightened 2.0 -> 1.75. Kept non-zero because at point-blank
         // the eye->hitbox ray legitimately clips a corner when fighting around
         // thin cover; requiring BOTH the closest point and the centre to be
@@ -309,6 +314,7 @@ public final class CombatChecks {
             Vec3d closest = closestPoint(eye, bestBox.expand(0.05));
             Vec3d center = bestBox.getCenter();
             if (rayBlocked(player, eye, closest) && rayBlocked(player, eye, center) && cornersBlocked(player, eye, bestBox)) {
+                context |= TelemetryFormat.CTX_WALLS;
                 d.wallsBuffer += 1;
                 if (d.wallsBuffer >= 2) {
                     d.wallsBuffer = 0;
@@ -325,7 +331,7 @@ public final class CombatChecks {
         // ---------------- MULTITARGET ----------------
         // Three targets in six ticks is what a hand does too: clicking ten
         // times a second into a dense flock, each click lands on whichever
-        // sheep is under the crosshair now (18.10: eleven alerts on one player,
+        // sheep is under the crosshair now (prior incident: eleven alerts on one player,
         // every hit on the sheep they were looking at). A multi-aura's tell is
         // hitting targets it is not looking at, spread around the player. So
         // a switch counts only when the look ray missed the target (with room
@@ -334,14 +340,12 @@ public final class CombatChecks {
         boolean lookHits = lookRayHits(player, eye, target, playerTarget ? 0.15 : 0.6 + drift);
         double dirYaw = Math.toDegrees(Math.atan2(-(target.getX() - eye.x), target.getZ() - eye.z));
         // Six ticks of the client's own clock: hits that arrive in one burst were dealt over
-        // seconds (3.7.0 b21, 09.11: "4 targets in 6 ticks" at a burst of 59 client ticks).
-        long targetClock = d.sendsTickEnd && d.currentArrivalTicks >= 0 ? d.currentArrivalTicks + 1 : tick;
-        int offLook = d.recordTargetAndCountOffLook(target.getId(), targetClock, 6, lookHits, (float) dirYaw);
-        if (offLook >= 2 && d.recentTargetSpread(tick, 6) >= MULTITARGET_MIN_SPREAD_DEG
-                && d.distinctRecentTargets(tick, 6) >= 3) {
+        // seconds (3.7.0 b21, prior incident: "4 targets in 6 ticks" at a burst of 59 client ticks).
+        MultitargetResult mt = checkMultitarget(d, target.getId(), tick, lookHits, (float) dirYaw);
+        if (mt != null) {
             BastionAC.flag(player, d, CheckType.MULTITARGET, String.format(java.util.Locale.ROOT,
                     Lang.t("%d разных целей за 6 тиков, %d мимо прицела, разброс %.0f°"),
-                    d.distinctRecentTargets(tick, 6), offLook, d.recentTargetSpread(tick, 6)));
+                    mt.distinct(), mt.offLook(), mt.spread()));
         }
 
         // ---------------- USEATTACK ----------------
@@ -367,7 +371,7 @@ public final class CombatChecks {
             d.useAttackStreak = 0;
         }
 
-        action = Action.max(action, criticals(player, d, target));
+        action = Action.max(action, criticals(player, d, target, context));
 
         // ---------------- NOSWING ----------------
         // Rate comparison, not recency. The old form asked "was there a swing in
@@ -394,7 +398,15 @@ public final class CombatChecks {
         // Shape of the click spacing, independent of its rate: a macro at a
         // human-plausible 9 CPS still spaces its clicks far more evenly than a
         // hand can. Observe-only by default — see ACConfig.
-        RhythmTracker.Verdict rhythm = d.attackRhythm.push(now);
+        // Use the client-tick clock when available (1.21.2+) so server tick
+        // jitter does not smear repeating tick-quantised clickers (e.g. 50/50/100ms).
+        boolean useClientTicks = d.sendsTickEnd && d.tickEndKind == 1 && d.currentArrivalTicks >= 0;
+        if (useClientTicks != d.rhythmUsingClientTicks) {
+            d.rhythmUsingClientTicks = useClientTicks;
+            d.attackRhythm.reset();
+        }
+        long rhythmTime = useClientTicks ? d.currentArrivalTicks * 50L : now;
+        RhythmTracker.Verdict rhythm = d.attackRhythm.push(rhythmTime);
         if (rhythm != null) {
             if (rhythm.suspicious()) {
                 d.autoClickBuffer += rhythm.signals() >= 2 ? 2 : 1;
@@ -549,7 +561,7 @@ public final class CombatChecks {
 
     /**
      * Whether the top and the eight corners of the box are all behind blocks too. The centre and the
-     * nearest point alone left out a mob seen over a ledge from above: 06.11-07.11 two players hitting
+     * nearest point alone left out a mob seen over a ledge from above: prior incident two players hitting
      * zombies and piglins two blocks below them, in plain view of part of the box.
      */
     static Vec3d[] interactProbePoints(Vec3d eye, Box box) {
@@ -621,6 +633,31 @@ public final class CombatChecks {
         return Math.min(MOB_DRIFT_CAP, drift);
     }
 
+    /** Multitarget detection snapshot on the active clock (client ticks or server ticks). */
+    record MultitargetResult(int distinct, int offLook, double spread) {}
+
+    /**
+     * Records one attack into the multitarget window on {@code targetClock}
+     * (packet arrivals for legacy clients, real client ticks when available,
+     * server tick otherwise) and evaluates off-look count, yaw spread and distinct
+     * target count on that same clock.
+     */
+    static MultitargetResult checkMultitarget(PlayerData d, int targetId, long serverTick,
+                                              boolean lookHits, float dirYaw) {
+        // Via's periodic marker is unrelated to the attack stream. Use the same
+        // arrival clock whether the proxy supplied markers or omitted them.
+        long targetClock = d.tickEndKind == 2 || dev.bastionac.core.ClientVersion.legacy(d.clientProtocol)
+                ? d.packetTargetClock(serverTick)
+                : d.sendsTickEnd && d.currentArrivalTicks >= 0 ? d.currentArrivalTicks + 1 : serverTick;
+        int offLook = d.recordTargetAndCountOffLook(targetId, targetClock, 6, lookHits, dirYaw);
+        if (offLook < 2) return null;
+        double spread = d.recentTargetSpread(targetClock, 6);
+        if (spread < MULTITARGET_MIN_SPREAD_DEG) return null;
+        int distinct = d.distinctRecentTargets(targetClock, 6);
+        if (distinct < 3) return null;
+        return new MultitargetResult(distinct, offLook, spread);
+    }
+
     /** Whether the player's look ray passes through the target's box grown by {@code grow}. */
     private static boolean lookRayHits(ServerPlayerEntity player, Vec3d eye, Entity target, double grow) {
         Box b = target.getBoundingBox().expand(grow);
@@ -683,7 +720,7 @@ public final class CombatChecks {
     private CombatChecks() {}
 
     /** Forced crits; see the comment inside. Also runs while the server lags. */
-    private static Action criticals(ServerPlayerEntity player, PlayerData d, Entity target) {
+    private static Action criticals(ServerPlayerEntity player, PlayerData d, Entity target, int context) {
         // ---------------- CRITICALS ----------------
         // Ask the question vanilla asks. PlayerEntity.isCriticalHit in 1.21.11 is
         // fallDistance > 0 && !onGround && !climbing && !inWater && !blind &&
@@ -731,7 +768,10 @@ public final class CombatChecks {
                 && !player.isSprinting()
                 && !player.hasStatusEffect(net.minecraft.entity.effect.StatusEffects.BLINDNESS);
         boolean fakeHop = d.groundedAtTickEnd && d.lastOnFloorFace;
-        if (wouldCrit && fakeHop && player.fallDistance < 0.6) {
+        boolean noFall = wouldCrit && fakeHop && player.fallDistance < 0.6;
+        if (noFall) context |= TelemetryFormat.CTX_CRIT_NO_FALL;
+        if (context != 0) Telemetry.interactCtx(player, d.currentArrivalMs, context);
+        if (noFall) {
             d.critBuffer += 1;
             if (d.critBuffer >= 2) {
                 d.critBuffer = 0;

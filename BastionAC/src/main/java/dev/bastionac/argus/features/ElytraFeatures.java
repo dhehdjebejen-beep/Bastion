@@ -11,7 +11,7 @@ import static dev.bastionac.telemetry.TelemetryFormat.*;
  *
  * <p>Uses the exact 1:1 vanilla {@code calcGlidingVelocity} / rocket math from
  * {@link ElytraChecks} and the explicit {@code R_FIREWORK}/{@code ENV_FIREWORK}
- * stream (falling back to {@code useT} on older v1 session files). Soft features
+ * stream (falling back to rocket item uses on older v1 session files). Soft features
  * only until live server baselines accumulate.
  */
 public final class ElytraFeatures {
@@ -33,7 +33,7 @@ public final class ElytraFeatures {
         long noFwJudged = 0, energyBad = 0;
         int energyStreak = 0;
         int consecutiveGlide = 0;
-        int stateIdx = 0;
+        int stateIdx = -1;
 
         float lastYaw = 0f, lastPitch = 0f, prevYaw = 0f, prevPitch = 0f;
         boolean hasAngle = false;
@@ -71,10 +71,17 @@ public final class ElytraFeatures {
                 continue;
             }
 
-            while (stateIdx + 1 < s.states.size() && s.states.get(stateIdx + 1).t <= s.moveT.a[i]) {
-                stateIdx++;
+            // Both velocities need explicit endpoints. Look-only packets carry a repeated
+            // position in SessionData, not an observed zero velocity.
+            if ((s.moveFlags.a[i] & s.moveFlags.a[i - 1] & s.moveFlags.a[i - 2] & MV_POS) == 0) {
+                energyStreak = 0;
+                simValid = false;
+                continue;
             }
-            SessionData.State st = s.states.isEmpty() ? null : s.states.get(stateIdx);
+            long ti = s.moveT.a[i];
+            while (stateIdx >= 0 && s.states.get(stateIdx).t > ti) stateIdx--;
+            while (stateIdx + 1 < s.states.size() && s.states.get(stateIdx + 1).t <= ti) stateIdx++;
+            SessionData.State st = stateIdx < 0 ? s.priorState : s.states.get(stateIdx);
             if (st != null && (st.world == 3 || st.gameMode == 1 || st.gameMode == 3
                     || st.mspt > 55 || st.lastTickMs > 150)) {
                 energyStreak = 0;
@@ -89,7 +96,6 @@ public final class ElytraFeatures {
                 continue;
             }
 
-            long ti = s.moveT.a[i];
             long dt1 = s.moveT.a[i - 1] - s.moveT.a[i - 2];
             long dt2 = ti - s.moveT.a[i - 1];
             if (dt1 < 15 || dt1 > 120 || dt2 < 15 || dt2 > 120) {
@@ -122,8 +128,10 @@ public final class ElytraFeatures {
 
             double gravity = (st != null && st.gravity > 0f && Float.isFinite(st.gravity)) ? st.gravity : 0.08;
             boolean fireworkActive = (s.moveEnv.a[i] & ENV_FIREWORK) != 0
+                    || s.priorFireworkT > ti - 5500
                     || between(s.fireworkT, ti - 5500, ti + 200)
-                    || (s.fireworkT.n == 0 && between(s.useT, ti - 4500, ti + 200));
+                    || (s.formatVersion == 1 && s.fireworkT.n == 0 && s.priorFireworkT == Long.MIN_VALUE
+                        && legacyRocket(s, ti - 4500, ti + 200));
 
             double err;
             if (fireworkActive) {
@@ -156,7 +164,7 @@ public final class ElytraFeatures {
 
             if (!fireworkActive) {
                 noFwJudged++;
-                if (ElytraChecks.isEnergyAnomaly(prevH, h, dy)) {
+                if (ElytraChecks.isEnergyAnomaly(prevH, h, vy0, dy)) {
                     energyStreak++;
                     if (energyStreak >= 10) {
                         energyBad++;
@@ -172,6 +180,19 @@ public final class ElytraFeatures {
 
         out.rate("elytra.pred_offset", physBad, judged);
         out.rate("elytra.energy_gain", energyBad, noFwJudged);
+    }
+
+    private static boolean legacyRocket(SessionData s, long from, long to) {
+        if (s.priorUseT > from && rocket(s.priorUseItem)) return true;
+        for (int i = MovementFeatures.lowerBound(s.useT.a, s.useT.n, from + 1);
+             i < s.useT.n && s.useT.a[i] <= to; i++) {
+            if (rocket(s.useItem.a[i])) return true;
+        }
+        return false;
+    }
+
+    private static boolean rocket(int raw) {
+        return raw >= 0 && net.minecraft.registry.Registries.ITEM.get(raw) == net.minecraft.item.Items.FIREWORK_ROCKET;
     }
 
     private static boolean between(Prim.Longs times, long from, long to) {

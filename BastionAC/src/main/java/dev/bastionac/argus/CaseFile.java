@@ -81,6 +81,7 @@ public final class CaseFile {
     public double score;
     /** Sum of the evidence that went into the score. */
     public double evidence;
+    public boolean reducedObservation;
     public Map<String, Double> categories = new LinkedHashMap<>();
     /** Human-readable findings, strongest first. */
     public List<String> findings = new ArrayList<>();
@@ -119,7 +120,7 @@ public final class CaseFile {
      * (3.3.2). Zero = the usual window. Live play clears it.
      */
     public long windowFrom, windowTo;
-    /** What that span is, for the staff ("сессия 15.10 21:04–22:10"). */
+    /** What that span is, for the staff ("сессия prior incident"). */
     public String windowNote;
     /** Staff were told that the alerts behind this case did not hold up (once). */
     public boolean clearedNotified;

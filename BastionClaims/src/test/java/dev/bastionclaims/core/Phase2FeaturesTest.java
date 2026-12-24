@@ -20,6 +20,7 @@ class Phase2FeaturesTest {
 
     @AfterEach
     void cleanup() {
+        ClaimManager.saveNow();
         ClaimManager.detach();
     }
 
@@ -32,9 +33,17 @@ class Phase2FeaturesTest {
         assertNotNull(privatNode, "/приват root must be registered");
         assertNotNull(privatNode.getCommand(), "bare /приват must have an executable command (not redirect-only)");
         assertNotNull(privatNode.getRedirect(), "/приват must redirect subcommands to /claim");
+        assertSame(dispatcher.getRoot().getChild("claim").getCommand(), privatNode.getCommand());
 
         List<String> validCommands = List.of(
                 "claim", "приват",
+                "wand",
+                "топор", "приват точка1", "приват точка2", "приват переименовать Мой дом",
+                "приват передать Steve", "приват передать подтвердить", "приват зоны", "приват убратьзону 2",
+                "приват обход", "приват трассировка", "приват изменения", "claim changelog",
+                "приват добавить Steve Мастер", "приват роль создать Мастер", "приват роль список",
+                "приват роль право Мастер стройка вкл", "приват роль выдать Steve Мастер",
+                "приват роль удалить Мастер", "приват флаг сундуки выкл", "приват флаг огонь вкл",
                 "claim help", "приват помощь",
                 "claim wand", "приват топор",
                 "claim create Base", "приват создать База",
@@ -55,9 +64,36 @@ class Phase2FeaturesTest {
 
         for (String cmd : validCommands) {
             ParseResults<ServerCommandSource> parsed = dispatcher.parse(cmd, null);
+            assertFalse(parsed.getReader().canRead(), "unparsed input for /" + cmd);
             assertTrue(parsed.getExceptions().isEmpty(), "parse failed for '/" + cmd + "': " + parsed.getExceptions());
             assertNotNull(parsed.getContext().getCommand(), "no executable command for '/" + cmd + "'");
         }
+
+        var wandNode = dispatcher.getRoot().getChild("wand");
+        assertNotNull(wandNode, "/wand root alias must be registered");
+        assertNotNull(wandNode.getCommand(), "/wand must have an executable command");
+        assertTrue(wandNode.getChildren().isEmpty(), "/wand should not declare unexpected subcommands");
+    }
+
+    @Test
+    void operatorCommandsKeepTheirPermissionOnBothRoots() {
+        var dispatcher = new CommandDispatcher<ServerCommandSource>();
+        ClaimCommands.register(dispatcher, source -> false);
+        for (String root : List.of("приват", "claim")) {
+            for (String command : List.of("изменения", "changelog", "обход", "bypass")) {
+                var parsed = dispatcher.parse(root + " " + command, null);
+                assertTrue(parsed.getReader().canRead());
+            }
+        }
+    }
+
+    @Test
+    void russianFlagsResolveToTheSameProtectionRules() {
+        assertEquals("containers", ClaimCommands.canonicalFlag("Сундуки"));
+        assertEquals("doors", ClaimCommands.canonicalFlag("двери"));
+        assertEquals("mobdmg", ClaimCommands.canonicalFlag("уронмобов"));
+        assertTrue(ClaimCommands.parseOnOff("вкл"));
+        assertFalse(ClaimCommands.parseOnOff("выкл"));
     }
 
     @Test

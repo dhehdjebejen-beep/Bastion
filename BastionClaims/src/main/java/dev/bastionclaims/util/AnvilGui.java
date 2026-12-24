@@ -17,13 +17,12 @@ import java.util.function.Consumer;
 /**
  * Server-side text input via a vanilla anvil: the player types in the rename
  * field and clicks the result to confirm. Works on any vanilla client — no mod
- * required. (Ported from MaxCore.)
+ * required.
  *
  * <p>Nothing in this window is an item anybody should own. Until 1.17.3 naming
  * a claim handed the player a free paper: the name field opens empty, so the
  * input prop had no name, and the close handler told props from real items by
- * the name. The props now carry a tag ({@link #MARKER_KEY}, shared with MaxCore
- * and BastionAC — MaxCore's join sweep clears strays from all three), and the
+ * the name. The props now carry a tag ({@link #MARKER_KEY}), and the
  * window is static: every way of touching the result slot confirms and moves
  * nothing, every other click is refused.
  */

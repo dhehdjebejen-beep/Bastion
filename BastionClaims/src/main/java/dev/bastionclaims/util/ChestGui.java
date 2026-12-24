@@ -14,7 +14,7 @@ import net.minecraft.text.Text;
 /**
  * Server-side chest menu: items are buttons, every click is cancelled and
  * dispatched to a handler, nothing can ever be taken out. Works with any
- * vanilla-protocol client — no client mod required. (Ported from MaxCore.)
+ * vanilla-protocol client — no client mod required.
  */
 public final class ChestGui {
 

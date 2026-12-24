@@ -1,5 +1,7 @@
 package dev.bastionclaims.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.bastionclaims.core.SculkGuard;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.entity.SculkSpreadManager;
@@ -9,7 +11,6 @@ import net.minecraft.world.WorldAccess;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -42,30 +43,30 @@ public final class SculkSpreadMixins {
 
     @Mixin(net.minecraft.block.SculkBlock.class)
     public abstract static class Block {
-        @Redirect(method = "spread", at = @At(value = "INVOKE",
+        @WrapOperation(method = "spread", at = @At(value = "INVOKE",
                 target = "Lnet/minecraft/world/WorldAccess;setBlockState(Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/block/BlockState;I)Z"))
-        private boolean bastionclaims$guard(WorldAccess world, BlockPos pos, BlockState state, int flags) {
+        private boolean bastionclaims$guard(WorldAccess world, BlockPos pos, BlockState state, int flags, Operation<Boolean> original) {
             if (SculkGuard.blocked(world, pos)) return false;
-            return world.setBlockState(pos, state, flags);
+            return original.call(world, pos, state, flags);
         }
     }
 
     @Mixin(net.minecraft.block.SculkVeinBlock.class)
     public abstract static class Vein {
         // place() is static, the other two are instance methods: a handler
-        // must match its target, hence two redirects.
-        @Redirect(method = "place", at = @At(value = "INVOKE",
+        // must match its target, hence two wrappers.
+        @WrapOperation(method = "place", at = @At(value = "INVOKE",
                 target = "Lnet/minecraft/world/WorldAccess;setBlockState(Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/block/BlockState;I)Z"))
-        private static boolean bastionclaims$guardPlace(WorldAccess world, BlockPos pos, BlockState state, int flags) {
+        private static boolean bastionclaims$guardPlace(WorldAccess world, BlockPos pos, BlockState state, int flags, Operation<Boolean> original) {
             if (SculkGuard.blocked(world, pos)) return false;
-            return world.setBlockState(pos, state, flags);
+            return original.call(world, pos, state, flags);
         }
 
-        @Redirect(method = {"spreadAtSamePosition", "convertToBlock"}, at = @At(value = "INVOKE",
+        @WrapOperation(method = {"spreadAtSamePosition", "convertToBlock"}, at = @At(value = "INVOKE",
                 target = "Lnet/minecraft/world/WorldAccess;setBlockState(Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/block/BlockState;I)Z"))
-        private boolean bastionclaims$guard(WorldAccess world, BlockPos pos, BlockState state, int flags) {
+        private boolean bastionclaims$guard(WorldAccess world, BlockPos pos, BlockState state, int flags, Operation<Boolean> original) {
             if (SculkGuard.blocked(world, pos)) return false;
-            return world.setBlockState(pos, state, flags);
+            return original.call(world, pos, state, flags);
         }
     }
 }

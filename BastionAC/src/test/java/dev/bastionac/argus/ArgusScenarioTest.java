@@ -120,6 +120,7 @@ class ArgusScenarioTest {
                     a.cooldown = 1f;
                     a.ping = ping;
                     w.attack(t, a);
+                    w.swing(t, 0);
                     long gap;
                     if (autoClicker) gap = 95 + rnd.nextInt(11);          // 95–105 ms, flat
                     else gap = Math.round(Math.exp(4.8 + rnd.nextGaussian() * 0.35)); // lognormal ~120 ms, heavy tail
@@ -196,8 +197,43 @@ class ArgusScenarioTest {
     @Test
     void reachIsAtLeastSuspicious() throws Exception {
         Duel d = new Duel(42);
+        // A stationary target supplies the history needed to distinguish a long
+        // hit from a gap opening during the round trip. Use the real box distance.
+        var a = new SessionWriter.Attack();
+        a.targetId = 7;
+        a.flags = SessionWriter.Attack.F_PLAYER | SessionWriter.Attack.F_LOOK_HITS;
+        a.eyeY = 65.62;
+        a.cy = 64.9;
+        a.cz = 3.9;
+        a.halfWidth = .3f;
+        a.height = 1.8f;
+        a.distance = 3.6f;
+        a.aimError = 5.46f;
+        a.pitch = 5;
+        a.ping = 60;
+        int next = 8;
+        for (int i = 0; i < 900; i++) {
+            d.t += 50;
+            d.w.move(d.t, true, 0, 64, 0, true, 0, a.pitch, true, false);
+            d.w.target(d.t, a.targetId, 0, -.72f, (float) a.cz, a.halfWidth, a.height);
+            if (i == next) {
+                d.w.attack(d.t, a);
+                d.w.swing(d.t, 0);
+                next += 6 + d.rnd.nextInt(12);
+            }
+            d.w.tickEnd(d.t + 1);
+        }
+        var result = d.score();
+        assertTrue(result.evidenceByKey().containsKey("cmb.reach_over"), why(result));
+        assertTrue(result.evidenceByKey().containsKey("cmb.reach_lc"), why(result));
+        assertTrue(Argus.verdictOf(result, CFG).ordinal() >= CaseFile.Verdict.SUSPECT.ordinal(), why(result));
+    }
+
+    @Test
+    void distanceAloneWithoutATargetTrackStaysBelowSuspicion() throws Exception {
+        Duel d = new Duel(42);
         d.reach = 3.6;
-        assertTrue(verdict(d).ordinal() >= CaseFile.Verdict.SUSPECT.ordinal());
+        assertEquals(CaseFile.Verdict.CLEAN, verdict(d));
     }
 
     @Test

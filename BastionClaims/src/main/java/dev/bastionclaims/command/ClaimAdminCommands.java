@@ -12,6 +12,7 @@ import dev.bastionclaims.gui.ClaimMenu;
 import dev.bastionclaims.model.Claim;
 import dev.bastionclaims.util.Fmt;
 import dev.bastionclaims.util.Lang;
+import dev.bastionclaims.util.Worlds;
 import net.minecraft.command.CommandSource;
 import net.minecraft.server.command.CommandManager;
 import net.minecraft.server.command.ServerCommandSource;
@@ -29,7 +30,7 @@ import static net.minecraft.server.command.CommandManager.literal;
 public final class ClaimAdminCommands {
 
     public static void register(CommandDispatcher<ServerCommandSource> dispatcher) {
-        dispatcher.register(literal("claims")
+        var root = dispatcher.register(literal("claims")
                 .requires(CommandManager.requirePermissionLevel(CommandManager.ADMINS_CHECK))
                 .then(literal("reload").executes(ClaimAdminCommands::reload))
                 .then(literal("lang").executes(ClaimAdminCommands::lang)
@@ -54,10 +55,18 @@ public final class ClaimAdminCommands {
                                         .executes(ClaimAdminCommands::manage))))
                 .then(literal("flag")
                         .then(argument(Lang.arg("игрок"), word()).suggests(knownOwners())
-                                .then(argument(Lang.arg("флаг"), word()).suggests(ClaimCommands.flagNames())
-                                        .then(argument(Lang.arg("значение"), word()).suggests(ClaimCommands.onOff())
-                                                .then(argument(Lang.arg("название"), greedyString()).suggests(claimNames())
-                                                        .executes(ClaimAdminCommands::flag)))))));
+                                .then(argument(Lang.arg("флаг значение название"), greedyString())
+                                        .suggests(ClaimCommands.words(ClaimCommands.flagNames(), ClaimCommands.onOff(), claimNames()))
+                                        .executes(ClaimAdminCommands::flag)))));
+        CommandAliases.add(root, "reload", "перезагрузить");
+        CommandAliases.add(root, "lang", "язык");
+        CommandAliases.add(root, "bypass", "обход");
+        CommandAliases.add(root, "list", "список");
+        CommandAliases.add(root, "delete", "удалить");
+        CommandAliases.add(root, "here", "здесь");
+        CommandAliases.add(root, "manage", "управлять");
+        CommandAliases.add(root, "flag", "флаг");
+        dispatcher.register(literal("приваты").requires(root.getRequirement()).redirect(root));
     }
 
     /** Opens the management screen of whatever claim the operator stands in. */
@@ -85,23 +94,31 @@ public final class ClaimAdminCommands {
     }
 
     private static int flag(CommandContext<ServerCommandSource> ctx) {
-        Claim c = named(ctx);
+        String[] parts = getString(ctx, Lang.arg("флаг значение название")).trim().split("\\s+", 3);
+        if (parts.length != 3 || !ClaimCommands.isOnOff(parts[1])) {
+            ctx.getSource().sendFeedback(() -> Fmt.text("&cФормат команды — /приваты флаг <игрок> <флаг> вкл|выкл <название>"), false);
+            return 0;
+        }
+        Claim c = named(ctx, parts[2]);
         if (c == null) return 0;
-        String flag = getString(ctx, Lang.arg("флаг"));
-        boolean on = ClaimCommands.parseOnOff(getString(ctx, Lang.arg("значение")));
+        String flag = parts[0];
+        boolean on = ClaimCommands.parseOnOff(parts[1]);
         if (!ClaimCommands.applyFlag(c, flag, on)) {
             ctx.getSource().sendFeedback(() -> Fmt.text(cfg().message("flag.unknown")), false);
             return 0;
         }
-        ctx.getSource().sendFeedback(() -> Fmt.text(cfg().message("flag.set", flag, c.name, on ? Lang.t("&aВКЛ") : Lang.t("&cВЫКЛ"))
+        ctx.getSource().sendFeedback(() -> Fmt.text(cfg().message("flag.set", ClaimCommands.flagLabel(flag), c.name, on ? Lang.t("&aВКЛ") : Lang.t("&cВЫКЛ"))
                 + Lang.t(" &8(владелец ") + c.owner + ")"), true);
         return 1;
     }
 
     /** The claim named by the {@code игрок} + {@code название} arguments, or null after saying so. */
     private static Claim named(CommandContext<ServerCommandSource> ctx) {
+        return named(ctx, getString(ctx, Lang.arg("название")).trim());
+    }
+
+    private static Claim named(CommandContext<ServerCommandSource> ctx, String name) {
         String owner = getString(ctx, Lang.arg("игрок"));
-        String name = getString(ctx, Lang.arg("название")).trim();
         Claim c = ClaimManager.byOwnerAndName(owner, name);
         if (c == null) ctx.getSource().sendFeedback(() -> Fmt.text(cfg().message("delete.notFound", name)), false);
         return c;
@@ -158,7 +175,7 @@ public final class ClaimAdminCommands {
         src.sendFeedback(() -> Fmt.text(cfg().message("admin.listHeader", owner, claims.size())), false);
         for (Claim c : claims) {
             src.sendFeedback(() -> Fmt.text(cfg().message("list.entry", c.name, c.volume(), c.minX, c.minY, c.minZ)
-                    + " &8[" + c.dim.replace("minecraft:", "") + "]"), false);
+                    + " &8[" + Worlds.name(c.dim) + "]"), false);
         }
         return 1;
     }

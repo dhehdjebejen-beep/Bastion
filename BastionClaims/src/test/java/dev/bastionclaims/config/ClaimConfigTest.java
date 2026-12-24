@@ -17,6 +17,17 @@ class ClaimConfigTest {
         return ClaimConfig.loadOrCreate(dir.resolve("config.json"), w -> {});
     }
 
+    @Test
+    void onlyStockCommandHintsAreTranslated(@TempDir Path dir) throws IOException {
+        Files.writeString(dir.resolve("config.json"), """
+                {"messages":{"sel.none":"&cСначала выдели область топором: &f/claim wand",
+                 "list.empty":"Свой текст с /claim wand"}}
+                """);
+        ClaimConfig config = defaults(dir);
+        assertTrue(config.message("sel.none").contains("/приват топор"));
+        assertEquals("Свой текст с /claim wand", config.message("list.empty"));
+    }
+
     private static String tiersFile(int version, String tiers) {
         return "{\"configVersion\": " + version + ", \"progression\": {\"tiers\": [" + tiers + "]}}";
     }

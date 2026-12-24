@@ -28,8 +28,8 @@ public final class PlayerData {
     // ------------------------------------------------------------------
     // Exemptions
     // ------------------------------------------------------------------
-    public long joinGraceUntil;
-    public long respawnGraceUntil;
+    public volatile long joinGraceUntil;
+    public volatile long respawnGraceUntil;
     /**
      * Another mod announced it is moving this player on purpose (the duel
      * arena, in and out). BigMove re-anchors instead of flagging until then.
@@ -79,6 +79,8 @@ public final class PlayerData {
     public boolean internalSetbackTeleport;
     /** Where a frozen player is held. */
     public double freezeX, freezeY, freezeZ;
+    /** Last wall-clock ms a full ShadowTelemetry evidence snapshot was captured for a sub-alert flag. */
+    public long lastFlagEvidenceMs;
     /** Last tick a frozen player was put back (rate limit). */
     public long lastFreezeResyncTick = -1_000_000L;
     /** Last explosion knockback (wind charges included) this player was sent. */
@@ -141,15 +143,36 @@ public final class PlayerData {
                 && ghostTopY <= y + 0.01 && ghostTopY >= y - 2.6;
     }
 
-    // 08.11: the connection itself stalled. A stall of the tick ends as long as the stall of the
+    // prior incident: the connection itself stalled. A stall of the tick ends as long as the stall of the
     // moves is the network; a Blink module holds the moves back and lets the tick ends through.
     /** Shortest pause of the tick ends that counts as a stall of the connection. */
     public static final long NET_STALL_MS = 400;
     /** How long after a stall packets may still be arriving in its burst. */
     public static final long NET_STALL_BURST_MS = 3000;
     private volatile long lastTickEndArrivalMs = -1;
-    private volatile long tickStallEndMs = -1;
-    private volatile long tickStallMs;
+    /** Publish one whole episode so the server thread cannot combine two different stalls. */
+    private record TickStall(long endMs, long durationMs, boolean fromGrace) {}
+    private volatile TickStall lastTickStall;
+    private boolean previousTickWasExempt;
+    /** Independent native clock, never a source of flags by itself. */
+    private final TimerBalance observedTimer = new TimerBalance();
+    private boolean timerGraceSeen;
+    private volatile long timerGraceExitMs = -1;
+    private int lastVerifiedRtt = -1;
+    private long lastVerifiedRttAtMs = -1;
+    private record Probe(long at, int rtt) {}
+    private volatile Probe lastProbe;
+
+    public void noteProbe(long at, int rtt) {
+        lastProbe = new Probe(at, rtt);
+        noteNetworkRtt(at, rtt);
+    }
+
+    public boolean timelyProbe(long now) {
+        Probe p = lastProbe;
+        return p != null && PacketCadence.timely(now - p.at, p.rtt);
+    }
+    private volatile long rttSpikeAtMs = -1;
 
     /** Tick ends seen so far (netty thread only writes). */
     private volatile long clientTicks;
@@ -160,25 +183,104 @@ public final class PlayerData {
         return clientTicks;
     }
 
+    /**
+     * Records the selected arrival clock and returns whether it may be judged.
+     * The existing timer still resets during grace. The independent native
+     * clock retains the wait needed to verify a later network catch-up burst.
+     * Authentication freezes and synthetic tick markers cannot supply that proof.
+     */
+    public boolean recordTimerArrival(long nowMs, boolean tickEnd, boolean fullyExempt, double bankMs) {
+        if (tickEnd) noteTickEnd(nowMs, fullyExempt || authFrozen);
+        boolean tickClock = tickEndKind != 2;
+        if (authFrozen || !tickClock) {
+            observedTimer.requestReset();
+            timerGraceSeen = false;
+            timerGraceExitMs = -1;
+        } else {
+            if (tickEnd) observedTimer.onTick(nowMs, bankMs);
+            if (fullyExempt) timerGraceSeen = true;
+        }
+        if (authFrozen || fullyExempt) {
+            timer.requestReset();
+            timerBuffer = 0;
+            return false;
+        }
+        if (tickEnd != tickClock) return false;
+        if (tickClock && timerGraceSeen) {
+            timerGraceSeen = false;
+            timerGraceExitMs = nowMs;
+        }
+        timer.onTick(nowMs, bankMs);
+        return true;
+    }
+
+    /** Only validated server-issued pong/keep-alive responses may call this (Netty thread). */
+    public void noteNetworkRtt(long atMs, int rttMs) {
+        if (rttMs < 0 || rttMs > 60_000) return;
+        if (lastVerifiedRtt >= 0 && lastVerifiedRtt <= 220 && rttMs >= 600
+                && atMs >= lastVerifiedRttAtMs && atMs - lastVerifiedRttAtMs <= 10_000) {
+            rttSpikeAtMs = atMs;
+        }
+        lastVerifiedRtt = rttMs;
+        lastVerifiedRttAtMs = atMs;
+    }
+
+    /**
+     * A lost grace-window wait: fresh RTT jump, a stalled native tick stream,
+     * a catch-up immediately after grace, and no gain in the independent clock.
+     * High ping alone, selective pong delay and genuinely excess ticks fail this proof.
+     */
+    public boolean provenTimerLag(long atMs) {
+        long grace = timerGraceExitMs, spike = rttSpikeAtMs;
+        TickStall stall = lastTickStall;
+        return tickEndKind != 2 && clientTicks >= 40
+                && grace >= 0 && atMs >= grace && atMs - grace <= NET_STALL_BURST_MS
+                && stall != null && stall.durationMs() >= 600
+                && atMs >= stall.endMs() && atMs - stall.endMs() <= NET_STALL_BURST_MS
+                && spike >= 0 && Math.abs(atMs - spike) <= NET_STALL_BURST_MS
+                && observedTimer.balance() >= -100;
+    }
+
+    /** Netty thread only: repay the verified wait instead of changing the timer threshold. */
+    public boolean recoverTimerLag(long atMs) {
+        if (!provenTimerLag(atMs)) return false;
+        timer.restoreFrom(observedTimer);
+        timerBuffer = 0;
+        return true;
+    }
+
+    public double observedTimerBalance() {
+        return observedTimer.balance();
+    }
+
     /** One tick end came off the wire (netty thread). */
     public void noteTickEnd(long nowMs) {
+        noteTickEnd(nowMs, false);
+    }
+
+    private void noteTickEnd(long nowMs, boolean exempt) {
         clientTicks++;
         long last = lastTickEndArrivalMs;
         lastTickEndArrivalMs = nowMs;
         if (last > 0 && nowMs - last >= NET_STALL_MS) {
-            tickStallMs = nowMs - last;
-            tickStallEndMs = nowMs;
+            lastTickStall = new TickStall(nowMs, nowMs - last, previousTickWasExempt || exempt);
         }
+        previousTickWasExempt = exempt;
     }
 
     /** Whether a packet that arrived at {@code atMs} came in the burst after a stall of the whole connection. */
     public boolean netStalledNear(long atMs) {
-        long end = tickStallEndMs;
-        return tickEndKind != 2 && end > 0 && Math.abs(atMs - end) <= NET_STALL_BURST_MS;
+        TickStall stall = lastTickStall;
+        if (tickEndKind == 2 || stall == null) return false;
+        long spike = rttSpikeAtMs;
+        boolean proof = !stall.fromGrace() || (clientTicks >= 40 && spike >= 0
+                && Math.abs(atMs - spike) <= NET_STALL_BURST_MS && observedTimer.balance() >= -100);
+        return Math.abs(atMs - stall.endMs()) <= NET_STALL_BURST_MS && proof;
     }
 
     public long tickStallMs() {
-        return tickStallMs;
+        TickStall stall = lastTickStall;
+        return stall == null ? 0 : stall.durationMs();
     }
 
     /** Last tick a water (or powder snow) bucket was used: the classic clutch that ends a fall. */
@@ -243,6 +345,8 @@ public final class PlayerData {
 
     // ---------------- movement signatures (Wurst & co.) ----------------
     public double jesusBuffer;
+    public int surfaceRun;
+    public long lastSurfaceMoveMs;
     public int ladderFastStreak;
     public int webFastStreak;
     public int berryFastStreak;
@@ -268,6 +372,21 @@ public final class PlayerData {
     /** Protocol number and human-readable client version resolved via ViaVersion (or native 1.21.11). */
     public volatile int clientProtocol = -1;
     public volatile String clientVersionLabel = "1.21.11";
+
+    public void resolveProtocol(int protocol) {
+        if (protocol < 0 && clientProtocol >= 0) return;
+        boolean legacy = ClientVersion.legacy(protocol);
+        if (legacy != ClientVersion.legacy(clientProtocol)) resetTargetClock();
+        clientProtocol = protocol;
+        clientVersionLabel = ClientVersion.versionLabel(protocol);
+        if (legacy && tickEndKind != 2) {
+            tickEndKind = 2;
+            timer.requestReset();
+        } else if (!legacy && tickEndKind == 2) {
+            tickEndKind = sendsTickEnd ? 1 : 0;
+            timer.requestReset();
+        }
+    }
     /** Tick at which the brand/channel consistency check should run (once, a few seconds after join). */
     public long brandCheckTick = -1;
     public boolean brandChecked;
@@ -340,10 +459,11 @@ public final class PlayerData {
     public int corrAfterResync;
     public long corrReportedMs;
     public int corrCollideStreak;
+    public int shortClipStreak;
 
     // Server-initiated teleport handshake: while pending, vanilla ignores the
     // client's movement, so checks pause without giving cheats a window.
-    public boolean teleportPending;
+    public volatile boolean teleportPending;
     public double tpX, tpY, tpZ;
     public long teleportPendingSince;
 
@@ -372,6 +492,9 @@ public final class PlayerData {
         if (onVehicle != wasOnVehicle) {
             wasOnVehicle = onVehicle;
             vehicleGraceUntil = tick + 20;
+            // Mounting/dismounting (including server seat entities on stairs) interrupts any pending fall audit.
+            pendingFallTick = -1;
+            pendingFallDescent = 0;
         }
     }
 
@@ -491,6 +614,11 @@ public final class PlayerData {
         tpY = y;
         tpZ = z;
         teleportPendingSince = tick;
+        // Non-setback server teleports cancel any in-progress fall audit without weakening AC setbacks.
+        if (!internalSetbackTeleport) {
+            pendingFallTick = -1;
+            pendingFallDescent = 0;
+        }
         // A teleport repositions the player far outside any knockback window, so an
         // armed Anti-KB transaction would measure the teleport itself as "no
         // knockback movement" and convict. Drop it; the next knockback re-arms.
@@ -502,17 +630,51 @@ public final class PlayerData {
      * before the change is announced, and the client's last move from the old world can still
      * come in before the client confirms. Vanilla ignores moves until that confirm, so the
      * checks wait too while vanilla waits: clearing the wait here judged that stale packet
-     * against the new world (bigmove 8018 bl, Overworld to the Nether, 02.11).
+     * against the new world (bigmove 8018 bl, Overworld to the Nether, prior incident).
      */
     public void afterWorldChange(boolean vanillaAwaitsConfirm, double x, double y, double z, long tick) {
+        resetWorldObservations();
         if (vanillaAwaitsConfirm) {
             beginTeleport(x, y, z, tick);
         } else {
             teleportPending = false;
         }
         // The tick clock runs on through a change of worlds: ticks sent before it still arrive after
-        // it on a slow connection, and a reset read them as running ahead (08.11). Old clients only.
+        // it on a slow connection, and a reset read them as running ahead . Old clients only.
         if (tickEndKind == 2) timer.requestReset();
+    }
+
+    /** Server tick of the last respawn (raw packet or AFTER_RESPAWN) handled; prevents duplicate side effects. */
+    public long lastRespawnHandledTick = -1L;
+
+    /**
+     * Applies respawn grace and movement reset. Returns {@code true} on the first
+     * handling for {@code tick}, so callers emit {@code LIFE_RESPAWN} telemetry
+     * and reset synthetic timers at most once when both the raw packet hook and
+     * {@code AFTER_RESPAWN} run on the same tick.
+     */
+    public boolean applyRespawnReset(long tick, long graceTicks, boolean awaitsConfirm, double x, double y, double z) {
+        boolean firstThisTick = lastRespawnHandledTick != tick;
+        lastRespawnHandledTick = tick;
+        respawnGraceUntil = Math.max(respawnGraceUntil, tick + graceTicks);
+        if (!awaitsConfirm) teleportPending = false;
+        if (firstThisTick && tickEndKind == 2) timer.requestReset();
+        resetWorldObservations();
+        clearMining();
+        resetMovement(x, y, z);
+        resetMovePackets();
+        return firstThisTick;
+    }
+
+    private void resetWorldObservations() {
+        corrLastMs = 0;
+        shortClipStreak = 0;
+        resetTargetClock();
+        vehicleInit = false;
+        lastVehicleId = -1;
+        clearKbVerify();
+        surfaceRun = 0;
+        lastSurfaceMoveMs = 0;
     }
 
     /** Resets movement tracking to the given point (after teleport confirm). */
@@ -530,6 +692,12 @@ public final class PlayerData {
         groundSpeedBuffer = 0;
         flyBuffer = 0;
         groundBuffer = 0;
+        jesusBuffer = 0;
+        surfaceRun = 0;
+        lastSurfaceMoveMs = 0;
+        lastGroundBacked = lastPacketGround = false;
+        lastEnvSupport = false;
+        falseAirStreak = 0;
         spiderBuffer = 0;
         climbBaseY = y;
         highJumpBase = Double.NaN;
@@ -781,6 +949,8 @@ public final class PlayerData {
      * anything — long enough that nobody ever saw this check fire.
      */
     public final RhythmTracker attackRhythm = new RhythmTracker(16, 1500);
+    /** Tracks whether attackRhythm is currently fed client-tick timestamps (50ms steps). */
+    public boolean rhythmUsingClientTicks;
     /** Block place/break spacing. Slower and burstier, so a wider pause window. */
     public final RhythmTracker actionRhythm = new RhythmTracker(16, 3000);
     public double autoClickBuffer;
@@ -815,8 +985,25 @@ public final class PlayerData {
     private final boolean[] recentTargetOffLook = new boolean[8];
     private final float[] recentTargetYaw = new float[8];
     private int targetIdx;
+    private long legacyTargetClock;
+    private long lastTargetTime;
+    public int movesSinceTarget;
 
-    /** Records the target and returns distinct targets hit in the window. */
+    private void resetTargetClock() {
+        java.util.Arrays.fill(recentTargetTicks, 0);
+        legacyTargetClock = lastTargetTime = 0;
+        movesSinceTarget = 0;
+    }
+
+    /** Wall time closes idle windows. Queued movement still advances time inside a flush. */
+    public long packetTargetClock(long serverTick) {
+        long now = currentArrivalMs > 0 ? currentArrivalMs / 50 : serverTick;
+        legacyTargetClock += Math.max(now - lastTargetTime, movesSinceTarget);
+        lastTargetTime = now;
+        movesSinceTarget = 0;
+        return Math.max(1, legacyTargetClock);
+    }
+
     /**
      * Records an attack for the multitarget window and returns how many of the
      * window's distinct targets were struck with the look ray missing them.
@@ -829,7 +1016,8 @@ public final class PlayerData {
         int[] seen = new int[recentTargetIds.length];
         int n = 0;
         for (int i = 0; i < recentTargetIds.length; i++) {
-            if (tick - recentTargetTicks[i] > windowTicks || recentTargetTicks[i] == 0 || !recentTargetOffLook[i]) continue;
+            long age = tick - recentTargetTicks[i];
+            if (age < 0 || age > windowTicks || recentTargetTicks[i] == 0 || !recentTargetOffLook[i]) continue;
             int id = recentTargetIds[i];
             boolean dup = false;
             for (int j = 0; j < n; j++) if (seen[j] == id) dup = true;
@@ -846,7 +1034,8 @@ public final class PlayerData {
         int distinct = 0;
         int[] seen = new int[recentTargetIds.length];
         for (int i = 0; i < recentTargetIds.length; i++) {
-            if (tick - recentTargetTicks[i] > windowTicks || recentTargetTicks[i] == 0) continue;
+            long age = tick - recentTargetTicks[i];
+            if (age < 0 || age > windowTicks || recentTargetTicks[i] == 0) continue;
             boolean dup = false;
             for (int j = 0; j < distinct; j++) if (seen[j] == recentTargetIds[i]) dup = true;
             if (!dup) seen[distinct++] = recentTargetIds[i];
@@ -858,9 +1047,11 @@ public final class PlayerData {
     public double recentTargetSpread(long tick, int windowTicks) {
         double widest = 0;
         for (int i = 0; i < recentTargetIds.length; i++) {
-            if (tick - recentTargetTicks[i] > windowTicks || recentTargetTicks[i] == 0) continue;
+            long ageI = tick - recentTargetTicks[i];
+            if (ageI < 0 || ageI > windowTicks || recentTargetTicks[i] == 0) continue;
             for (int j = i + 1; j < recentTargetIds.length; j++) {
-                if (tick - recentTargetTicks[j] > windowTicks || recentTargetTicks[j] == 0) continue;
+                long ageJ = tick - recentTargetTicks[j];
+                if (ageJ < 0 || ageJ > windowTicks || recentTargetTicks[j] == 0) continue;
                 double a = Math.abs(((recentTargetYaw[i] - recentTargetYaw[j]) % 360 + 540) % 360 - 180);
                 widest = Math.max(widest, a);
             }
@@ -875,7 +1066,8 @@ public final class PlayerData {
         int distinct = 0;
         int[] seen = new int[recentTargetIds.length];
         for (int i = 0; i < recentTargetIds.length; i++) {
-            if (tick - recentTargetTicks[i] > windowTicks || recentTargetTicks[i] == 0) continue;
+            long age = tick - recentTargetTicks[i];
+            if (age < 0 || age > windowTicks || recentTargetTicks[i] == 0) continue;
             int id = recentTargetIds[i];
             boolean dup = false;
             for (int j = 0; j < distinct; j++) {
@@ -914,15 +1106,19 @@ public final class PlayerData {
      */
     public boolean kbBlocked;
     // Transaction state (see KnockbackVerifier).
-    public boolean kbNeedPing, kbAwaitPong, kbActive, kbGroundPrev;
+    public boolean kbNeedPing, kbActive, kbGroundPrev;
+    public volatile boolean kbAwaitPong;
     public double kbNextSpeed, kbNextDirX, kbNextDirZ, kbNextVy;
-    public int kbPingId, kbMovesSincePing, kbCount, kbUnanswered;
-    public long kbPingMs;
+    public volatile int kbPingId;
+    public int kbMovesSincePing, kbCount, kbUnanswered;
+    public long kbPingMs, kbAckMs;
     public double kbU, kbMinDisp, kbLastX, kbLastY, kbLastZ;
     public boolean kbLift;
     public double kbSimH, kbSimVy, kbStartY;
 
     public void clearKbVerify() {
+        kbNeedPing = false;
+        kbAckMs = 0;
         kbPending = false;
         kbAwaitPong = false;
         kbActive = false;
@@ -1070,13 +1266,13 @@ public final class PlayerData {
 
     /**
      * The client reported standing on a floor during the dig (3.7.0 b21). A dig started in the air
-     * is five times slower only until the landing: 11.11, a jump onto a vein read "4 ticks instead
+     * is five times slower only until the landing: prior incident, a jump onto a vein read "4 ticks instead
      * of ~13" while the client had dug four ticks on its feet.
      */
     public boolean miningSawGround;
     /**
      * Last server tick the player levitated (3.7.0 b21). The climb goes on for a moment after the
-     * effect runs out, with no floor anywhere: ten "HighJump 6-10 blocks" on 11.11 were shulker
+     * effect runs out, with no floor anywhere: ten "HighJump 6-10 blocks" on prior incident were shulker
      * bullets in the End, flagged at the very tick the effect ended.
      */
     public long lastLevitationTick = Long.MIN_VALUE / 2;

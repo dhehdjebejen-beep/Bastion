@@ -111,6 +111,15 @@ public final class ArgusMenu {
         openCase(admin, id, () -> open(admin));
     }
 
+    public static void openCaseFromCommand(ServerPlayerEntity admin, String id) {
+        CaseFile incident = Argus.get(id);
+        if (incident != null) {
+            admin.sendMessage(net.minecraft.text.Text.literal("§b[▶ 3D-повтор]").styled(style -> style
+                    .withClickEvent(new net.minecraft.text.ClickEvent.RunCommand("/bac replay " + incident.id))), false);
+        }
+        openCase(admin, id);
+    }
+
     public static void openCase(ServerPlayerEntity admin, String id, Runnable back) {
         CaseFile c = Argus.get(id);
         if (c == null) {
@@ -122,6 +131,7 @@ public final class ArgusMenu {
 
         List<String> head = new ArrayList<>();
         head.add(Lang.t("&7Вердикт: ") + c.verdict.colour + c.verdict.label());
+        if (c.reducedObservation) head.add("&e" + dev.bastionac.core.ClientVersion.REDUCED);
         if (c.closeNote != null) head.add("&8" + c.closeNote);
         if (c.previousCaseId != null) head.add(Lang.t("&7Прошлое дело: &f#") + c.previousCaseId);
         if (c.windowNote != null) head.add(Lang.t("&7Читается: &f") + c.windowNote);
@@ -235,6 +245,11 @@ public final class ArgusMenu {
             gui.button(40, GuiItems.item(Items.KNOWLEDGE_BOOK, Lang.t("&6📂 Досье игрока"), Lang.t("&8офлайн")),
                     () -> ACDossierMenu.open(admin, uuid, c.name));
         }
+        gui.button(42, GuiItems.item(Items.CLOCK, "&b[▶ 3D-повтор]", "&7Посмотреть события дела #" + c.id,
+                "&8ПКМ по предметам в хотбаре — управление"), () -> {
+            admin.closeHandledScreen();
+            dev.bastionac.replay.ReplayManager.start(admin, c.id, 0);
+        });
         gui.button(49, GuiItems.back(Lang.t("назад")), actualBack);
         gui.fill(GuiItems.filler());
         gui.open(admin);

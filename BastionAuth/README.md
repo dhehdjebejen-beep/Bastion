@@ -69,10 +69,10 @@ prove who is who, and until it has, the connection must not be able to do anythi
   of which one may change — render distance, skin parts, particles, chat): a stranger
   behind the same carrier NAT cannot walk into someone else's account. Accounts
   with 2FA never resume; each operator chooses with `/auth strict`.
-- **Agreement gate.** Server rules are handed out as books with an accept button. A
-  separate timeout gives time to read them.
 
-**Multi-account detection**
+**Multi-account detection (v2)**
+- `GcdFingerprint`, `LinkScorerV2` and `SessionHandovers` separate client-side
+  signals from network signals and harden correlation against dynamic IPs and VPNs.
 - Nine independent signals, scored together:
   - same device fingerprint;
   - same launcher UUID;

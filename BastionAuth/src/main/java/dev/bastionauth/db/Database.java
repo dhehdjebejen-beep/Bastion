@@ -10,6 +10,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -90,8 +92,42 @@ public final class Database implements AutoCloseable {
             migrateColumn("device_fingerprints", "host_used", "TEXT");
             migrateColumn("device_fingerprints", "channels_hash", "TEXT");
             migrateColumn("device_fingerprints", "channels", "TEXT");
+            migrateColumn("device_fingerprints", "common_profile", "INTEGER");
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_profhash ON device_fingerprints(profile_hash)");
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_clientuuid ON device_fingerprints(client_uuid)");
+            migrateColumn("device_fingerprints", "protocol", "INTEGER");
+            migrateColumn("device_fingerprints", "model_parts", "INTEGER");
+            migrateColumn("device_fingerprints", "particles", "INTEGER");
+            migrateColumn("device_fingerprints", "chat_mode", "INTEGER");
+            migrateColumn("device_fingerprints", "channels_raw_count", "INTEGER DEFAULT 0");
+            migrateColumn("device_fingerprints", "gcd_step_mdeg", "INTEGER");
+            migrateColumn("device_fingerprints", "gcd_fit_bp", "INTEGER");
+            migrateColumn("device_fingerprints", "gcd_samples", "INTEGER DEFAULT 0");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_fp_channels_hash ON device_fingerprints(channels_hash)");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_fp_protocol ON device_fingerprints(protocol)");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_fp_gcd_step ON device_fingerprints(gcd_step_mdeg)");
+            st.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS player_client_profile (
+                      uuid TEXT PRIMARY KEY, gcd_median_mdeg INTEGER, gcd_sessions INTEGER NOT NULL DEFAULT 0,
+                      stable_channels_hash TEXT, stable_channels TEXT, last_protocol INTEGER, last_model_parts INTEGER,
+                      last_main_arm TEXT, last_locale TEXT, updated_at INTEGER NOT NULL)""");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_pcp_gcd ON player_client_profile(gcd_median_mdeg)");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_pcp_ch ON player_client_profile(stable_channels_hash)");
+            // A sighting is keyed by device, not by session. Repeated visits must still vote independently.
+            st.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS client_samples (
+                      uuid TEXT NOT NULL, session_id TEXT NOT NULL, at INTEGER NOT NULL,
+                      step INTEGER, channels_hash TEXT, channels TEXT, PRIMARY KEY(uuid,session_id))""");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_sample_time ON client_samples(uuid,at DESC)");
+            st.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS session_handovers (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, left_uuid TEXT NOT NULL,
+                      joined_uuid TEXT NOT NULL, gap_sec INTEGER NOT NULL CHECK(gap_sec BETWEEN 10 AND 180),
+                      same_ip INTEGER NOT NULL, same_subnet INTEGER NOT NULL, after_ban_or_kick INTEGER NOT NULL DEFAULT 0)""");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ho_pair ON session_handovers(left_uuid,joined_uuid)");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ho_at ON session_handovers(at)");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ho_join ON session_handovers(joined_uuid,at)");
+            cleanPlaceholderClientUuids();
             // Permanent per-account link ledger: the best grade ever reached
             // for a pair, never pruned. The audit log keeps 90 days and the
             // anti-cheat's network tab keeps 90 days; this is the long memory.
@@ -113,13 +149,6 @@ public final class Database implements AutoCloseable {
                     )""");
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_links_a ON account_links(uuid_a)");
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_links_b ON account_links(uuid_b)");
-            // Pre-registration acceptance of the user agreement (section 2).
-            st.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS agreement_acceptance (
-                      uuid TEXT PRIMARY KEY,
-                      agreement_version TEXT NOT NULL,
-                      accepted_at INTEGER NOT NULL
-                    )""");
             st.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS device_links (
                       hash_a TEXT NOT NULL,
@@ -148,6 +177,9 @@ public final class Database implements AutoCloseable {
             migrateColumn("account_links", "verdict_by", "TEXT");
             migrateColumn("account_links", "verdict_at", "INTEGER NOT NULL DEFAULT 0");
             migrateColumn("account_links", "verdict_note", "TEXT");
+            migrateColumn("account_links", "client_score", "INTEGER NOT NULL DEFAULT 0");
+            migrateColumn("account_links", "net_score", "INTEGER NOT NULL DEFAULT 0");
+            migrateColumn("account_links", "scorer_version", "INTEGER NOT NULL DEFAULT 1");
             // 1.9: an operator's own choice to always type the password.
             st.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS op_prefs (
@@ -195,6 +227,11 @@ public final class Database implements AutoCloseable {
                       archived_at INTEGER NOT NULL,
                       archived_reason TEXT
                     )""");
+            migrateColumn("account_links_archive", "client_score", "INTEGER NOT NULL DEFAULT 0");
+            migrateColumn("account_links_archive", "net_score", "INTEGER NOT NULL DEFAULT 0");
+            migrateColumn("account_links_archive", "scorer_version", "INTEGER NOT NULL DEFAULT 1");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_users_last_ip ON users(last_ip_hmac)");
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_history_ip ON ip_history(ip_hmac,uuid)");
             st.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS ip_bans (
                       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -545,14 +582,6 @@ public final class Database implements AutoCloseable {
         }
     }
 
-    public synchronized void deleteAgreement(String uuid) {
-        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM agreement_acceptance WHERE uuid = ?")) {
-            ps.setString(1, uuid);
-            ps.executeUpdate();
-        } catch (SQLException ignored) {
-        }
-    }
-
     public synchronized void clearSessions() {
         try (PreparedStatement ps = conn.prepareStatement("DELETE FROM sessions")) {
             ps.executeUpdate();
@@ -617,6 +646,16 @@ public final class Database implements AutoCloseable {
             ps.setString(1, phc);
             ps.setString(2, uuid);
             ps.executeUpdate();
+        }
+    }
+
+    /** Keep the linkage fingerprint consistent with the verifier on a password change. */
+    public synchronized void changePassword(String uuid, String phc, String fingerprint) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("UPDATE users SET phc=?,pw_fp=? WHERE uuid=?")) {
+            ps.setString(1, phc);
+            ps.setString(2, fingerprint);
+            ps.setString(3, uuid);
+            if (ps.executeUpdate() != 1) throw new SQLException("Account no longer exists");
         }
     }
 
@@ -997,6 +1036,9 @@ public final class Database implements AutoCloseable {
         if (uuid == null || uuid.isBlank()) return removed;
         for (String sql : new String[]{
                 "DELETE FROM device_fingerprints WHERE uuid = ?",
+                "DELETE FROM player_client_profile WHERE uuid = ?",
+                "DELETE FROM client_samples WHERE uuid = ?",
+                "DELETE FROM session_handovers WHERE ? IN (left_uuid, joined_uuid)",
                 "DELETE FROM ip_history WHERE uuid = ?",
                 "DELETE FROM sessions WHERE uuid = ?",
                 "UPDATE users SET pw_fp = NULL, reg_ip_hmac = NULL, last_ip_hmac = NULL WHERE uuid = ?"
@@ -1103,37 +1145,354 @@ public final class Database implements AutoCloseable {
     public synchronized void updateFingerprintExtras(String uuid, String deviceHash, String profileHash,
                                                      String clientUuid, String hostUsed,
                                                      String channelsHash, String channels) {
+        updateFingerprintExtras(uuid, deviceHash, profileHash, clientUuid, hostUsed, channelsHash, channels, null);
+    }
+
+    /**
+     * Overload of {@link #updateFingerprintExtras} that also persists whether the
+     * sighting's client options matched the everyday defaults ({@code common_profile}).
+     * Placeholder {@code clientUuid} values (nil UUID or repeated hex digit) are
+     * rejected before storage.
+     */
+    public synchronized void updateFingerprintExtras(String uuid, String deviceHash, String profileHash,
+                                                     String clientUuid, String hostUsed,
+                                                     String channelsHash, String channels,
+                                                     Boolean commonProfile) {
+        String safeClientUuid = (clientUuid == null || isPlaceholderClientUuid(clientUuid)) ? null : clientUuid;
         try (PreparedStatement ps = conn.prepareStatement("""
                 UPDATE device_fingerprints SET
                   profile_hash = COALESCE(?, profile_hash),
                   client_uuid = COALESCE(?, client_uuid),
                   host_used = COALESCE(?, host_used),
                   channels_hash = COALESCE(?, channels_hash),
-                  channels = COALESCE(?, channels)
+                  channels = COALESCE(?, channels),
+                  common_profile = COALESCE(?, common_profile)
                 WHERE uuid = ? AND device_hash = ?""")) {
             ps.setString(1, profileHash);
-            ps.setString(2, clientUuid);
+            ps.setString(2, safeClientUuid);
             ps.setString(3, hostUsed);
             ps.setString(4, channelsHash);
             ps.setString(5, channels);
-            ps.setString(6, uuid);
-            ps.setString(7, deviceHash);
+            if (commonProfile == null) ps.setNull(6, java.sql.Types.INTEGER);
+            else ps.setInt(6, commonProfile ? 1 : 0);
+            ps.setString(7, uuid);
+            ps.setString(8, deviceHash);
             ps.executeUpdate();
         } catch (SQLException ignored) {
         }
     }
 
-    /** A sighting with the v1.4 columns — what the multi-signal linker matches on. */
+    /**
+     * Idempotent startup cleanup: nulls out empty, nil ({@code 00000000-...})
+     * and repeated-hex-digit ({@code 11111111-...}, {@code ffffffff-...})
+     * placeholder {@code client_uuid} values in {@code device_fingerprints}.
+     */
+    public synchronized int cleanPlaceholderClientUuids() throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            return st.executeUpdate("""
+                    UPDATE device_fingerprints
+                    SET client_uuid = NULL
+                    WHERE client_uuid IS NOT NULL
+                      AND REPLACE(
+                            LOWER(REPLACE(TRIM(client_uuid), '-', '')),
+                            SUBSTR(LOWER(REPLACE(TRIM(client_uuid), '-', '')), 1, 1),
+                            ''
+                          ) = ''""");
+        }
+    }
+
+    private static boolean isPlaceholderClientUuid(String clientUuid) {
+        String hex = clientUuid.trim().replace("-", "").toLowerCase(java.util.Locale.ROOT);
+        if (hex.isEmpty()) return true;
+        char first = hex.charAt(0);
+        for (int i = 1; i < hex.length(); i++) {
+            if (hex.charAt(i) != first) return false;
+        }
+        return true;
+    }
+
+    /** Profile hashes shared by at least {@code minDistinctUuids} distinct accounts. */
+    public synchronized java.util.Set<String> commonProfileHashes(int minDistinctUuids) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        if (minDistinctUuids <= 1) return out;
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT profile_hash FROM device_fingerprints
+                WHERE profile_hash IS NOT NULL AND profile_hash <> ''
+                GROUP BY profile_hash
+                HAVING COUNT(DISTINCT uuid) >= ?""")) {
+            ps.setInt(1, minDistinctUuids);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(rs.getString(1));
+            }
+        } catch (SQLException ignored) {
+        }
+        return out;
+    }
+
+    public record ClientInfo(String brand, String language, Integer viewDistance, String mainArm,
+                             Integer protocol, Integer modelParts, Integer particles, Integer chatMode) {}
+
+    public record Profile(Integer median, int sessions, String channelsHash, String channels) {}
+
+    public record Rotation(int step, int fitBp, int samples) {
+        public Rotation {
+            if (step < 96 || step > 6144 || fitBp < 9000 || fitBp > 10000 || samples < 30)
+                throw new IllegalArgumentException("Unusable rotation sample");
+        }
+    }
+
+    /** One immutable snapshot, including nullable fields on migrated sightings. */
     public record SightingRow(String uuid, String deviceHash, String profileHash, String clientUuid,
                               String hostUsed, String channelsHash, String channels, String subnet,
-                              long firstSeen, long lastSeen) {}
+                              long firstSeen, long lastSeen, Boolean commonProfile, ClientInfo info,
+                              int rawCount, Integer step, Integer fitBp, int samples) {
+        public SightingRow(String uuid, String deviceHash, String profileHash, String clientUuid,
+                           String hostUsed, String channelsHash, String channels, String subnet,
+                           long firstSeen, long lastSeen) {
+            this(uuid, deviceHash, profileHash, clientUuid, hostUsed, channelsHash, channels, subnet,
+                    firstSeen, lastSeen, null, null, 0, null, null, 0);
+        }
+    }
 
     private static final String SIGHTING_COLUMNS =
-            "uuid, device_hash, profile_hash, client_uuid, host_used, channels_hash, channels, subnet, first_seen, last_seen";
+            "uuid, device_hash, profile_hash, client_uuid, host_used, channels_hash, channels, subnet, first_seen, last_seen, common_profile, "
+            + "brand, language, view_distance, main_arm, protocol, model_parts, particles, chat_mode, "
+            + "channels_raw_count, gcd_step_mdeg, gcd_fit_bp, gcd_samples";
+
+    private static Integer nullableInt(ResultSet rs, int column) throws SQLException {
+        int value = rs.getInt(column);
+        return rs.wasNull() ? null : value;
+    }
 
     private static SightingRow readSighting(ResultSet rs) throws SQLException {
+        int rawCommon = rs.getInt(11);
+        Boolean commonProfile = rs.wasNull() ? null : rawCommon != 0;
         return new SightingRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-                rs.getString(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getLong(9), rs.getLong(10));
+                rs.getString(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getLong(9), rs.getLong(10),
+                commonProfile, new ClientInfo(rs.getString(12), rs.getString(13), nullableInt(rs, 14), rs.getString(15),
+                        nullableInt(rs, 16), nullableInt(rs, 17), nullableInt(rs, 18), nullableInt(rs, 19)),
+                rs.getInt(20), nullableInt(rs, 21), nullableInt(rs, 22), rs.getInt(23));
+    }
+
+    /** Keep device, session votes and the materialized profile in the same commit. */
+    public synchronized void saveSighting(SightingRow s, String sessionId, boolean settled, Rotation rotation)
+            throws SQLException {
+        conn.setAutoCommit(false);
+        try {
+            ClientInfo i = s.info();
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO device_fingerprints(uuid,device_hash,profile_hash,client_uuid,host_used,channels_hash,
+                      channels,subnet,first_seen,last_seen,common_profile,brand,language,view_distance,main_arm,
+                      protocol,model_parts,particles,chat_mode,channels_raw_count,gcd_step_mdeg,gcd_fit_bp,gcd_samples)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(uuid,device_hash) DO UPDATE SET last_seen=excluded.last_seen,
+                      brand=excluded.brand,language=excluded.language,view_distance=excluded.view_distance,
+                      main_arm=excluded.main_arm,subnet=excluded.subnet,profile_hash=excluded.profile_hash,
+                      client_uuid=excluded.client_uuid,host_used=excluded.host_used,
+                      channels_hash=excluded.channels_hash,channels=excluded.channels,channels_raw_count=excluded.channels_raw_count,
+                      common_profile=excluded.common_profile,protocol=excluded.protocol,model_parts=excluded.model_parts,
+                      particles=excluded.particles,chat_mode=excluded.chat_mode,
+                      gcd_step_mdeg=COALESCE(excluded.gcd_step_mdeg,gcd_step_mdeg),
+                      gcd_fit_bp=COALESCE(excluded.gcd_fit_bp,gcd_fit_bp),
+                      gcd_samples=CASE WHEN excluded.gcd_step_mdeg IS NULL THEN gcd_samples ELSE excluded.gcd_samples END""")) {
+                Object[] args = {s.uuid(), s.deviceHash(), s.profileHash(),
+                        s.clientUuid() == null || isPlaceholderClientUuid(s.clientUuid()) ? null : s.clientUuid(),
+                        s.hostUsed(), s.channelsHash(), s.channels(), s.subnet(), s.firstSeen(), s.lastSeen(),
+                        Boolean.TRUE.equals(s.commonProfile()) ? 1 : 0, i.brand(), i.language(), i.viewDistance(),
+                        i.mainArm(), i.protocol(), i.modelParts(), i.particles(), i.chatMode(), s.rawCount(),
+                        rotation == null ? null : rotation.step(), rotation == null ? null : rotation.fitBp(),
+                        rotation == null ? 0 : rotation.samples()};
+                for (int k = 0; k < args.length; k++) ps.setObject(k + 1, args[k]);
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO player_client_profile(uuid,last_protocol,last_model_parts,last_main_arm,last_locale,updated_at)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(uuid) DO UPDATE SET last_protocol=excluded.last_protocol,
+                    last_model_parts=excluded.last_model_parts,last_main_arm=excluded.last_main_arm,
+                    last_locale=excluded.last_locale,updated_at=excluded.updated_at""")) {
+                ps.setString(1, s.uuid());
+                ps.setObject(2, i.protocol());
+                ps.setObject(3, i.modelParts());
+                ps.setString(4, i.mainArm());
+                ps.setString(5, i.language());
+                ps.setLong(6, s.lastSeen());
+                ps.executeUpdate();
+            }
+            if (rotation != null || settled && s.channelsHash() != null) {
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        INSERT INTO client_samples(uuid,session_id,at,step,channels_hash,channels) VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(uuid,session_id) DO UPDATE SET step=COALESCE(excluded.step,step),at=excluded.at,
+                        channels_hash=CASE WHEN ? THEN excluded.channels_hash ELSE channels_hash END,
+                        channels=CASE WHEN ? THEN excluded.channels ELSE channels END""")) {
+                    ps.setString(1, s.uuid());
+                    ps.setString(2, sessionId);
+                    ps.setLong(3, s.lastSeen());
+                    ps.setObject(4, rotation == null ? null : rotation.step());
+                    ps.setString(5, settled ? s.channelsHash() : null);
+                    ps.setString(6, settled ? s.channels() : null);
+                    ps.setBoolean(7, settled);
+                    ps.setBoolean(8, settled);
+                    ps.executeUpdate();
+                }
+                aggregate(s.uuid());
+            } else if (settled) {
+                // A late overflow invalidates this session's earlier channel vote, even without a GCD sample.
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        UPDATE client_samples SET channels_hash=NULL,channels=NULL
+                        WHERE uuid=? AND session_id=? AND channels_hash IS NOT NULL""")) {
+                    ps.setString(1, s.uuid());
+                    ps.setString(2, sessionId);
+                    if (ps.executeUpdate() > 0) aggregate(s.uuid());
+                }
+            }
+            conn.commit();
+        } catch (SQLException | RuntimeException ex) {
+            conn.rollback();
+            throw ex;
+        } finally {
+            conn.setAutoCommit(true);
+        }
+    }
+
+    private void aggregate(String uuid) throws SQLException {
+        List<Integer> steps = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT step FROM client_samples WHERE uuid=? AND step IS NOT NULL ORDER BY step")) {
+            ps.setString(1, uuid);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) steps.add(rs.getInt(1));
+            }
+        }
+        int n = steps.size();
+        Integer median = n == 0 ? null : (steps.get((n - 1) / 2) + steps.get(n / 2) + 1) / 2;
+        try (PreparedStatement ps = conn.prepareStatement("""
+                UPDATE player_client_profile SET gcd_median_mdeg=?,gcd_sessions=?,
+                (stable_channels_hash,stable_channels)=(SELECT channels_hash,channels FROM client_samples
+                WHERE uuid=? AND channels_hash IS NOT NULL GROUP BY channels_hash,channels
+                ORDER BY COUNT(*) DESC, MAX(at) DESC, channels_hash LIMIT 1) WHERE uuid=?""")) {
+            ps.setObject(1, median);
+            ps.setInt(2, n);
+            ps.setString(3, uuid);
+            ps.setString(4, uuid);
+            ps.executeUpdate();
+        }
+    }
+
+    public record LinkData(List<LinkRow> users, List<SightingRow> sightings, Map<String, Profile> profiles,
+                           Map<String, List<String>> addresses) {}
+
+    /** Full IDF snapshot or one player's incremental replacement. Never return partial counts on an SQL error. */
+    public synchronized LinkData linkData(String uuid) throws SQLException {
+        List<LinkRow> users = new ArrayList<>();
+        List<SightingRow> sightings = new ArrayList<>();
+        Map<String, Profile> profiles = new HashMap<>();
+        String where = uuid == null ? "" : " WHERE uuid=?";
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT uuid,username,created_at,reg_ip_hmac,last_ip_hmac,pw_fp FROM users" + where)) {
+            if (uuid != null) ps.setString(1, uuid);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) users.add(new LinkRow(rs.getString(1), rs.getString(2), rs.getLong(3),
+                        rs.getString(4), rs.getString(5), rs.getString(6)));
+            }
+        }
+        try (PreparedStatement ps = conn.prepareStatement("SELECT " + SIGHTING_COLUMNS + " FROM device_fingerprints" + where
+                + " ORDER BY last_seen DESC,device_hash")) {
+            if (uuid != null) ps.setString(1, uuid);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) sightings.add(readSighting(rs));
+            }
+        }
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT uuid,gcd_median_mdeg,gcd_sessions,stable_channels_hash,stable_channels FROM player_client_profile" + where)) {
+            if (uuid != null) ps.setString(1, uuid);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) profiles.put(rs.getString(1), new Profile(nullableInt(rs, 2), rs.getInt(3),
+                        rs.getString(4), rs.getString(5)));
+            }
+        }
+        Map<String, List<String>> addresses = new HashMap<>();
+        try (PreparedStatement ps = conn.prepareStatement("SELECT uuid,ip_hmac FROM ip_history" + where)) {
+            if (uuid != null) ps.setString(1, uuid);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) addresses.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(rs.getString(2));
+            }
+        }
+        return new LinkData(users, sightings, profiles, addresses);
+    }
+
+    public synchronized int addressFrequency(String ip, String joining) {
+        return addressFrequency(ip, joining, joining);
+    }
+
+    /** Include both live endpoints even when the ban notification arrived before the first IP write. */
+    public synchronized int addressFrequency(String ip, String joining, String owner) {
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT COUNT(*) FROM (SELECT uuid FROM users WHERE reg_ip_hmac=? OR last_ip_hmac=?
+                UNION SELECT uuid FROM ip_history WHERE ip_hmac=? UNION SELECT ? UNION SELECT ?)""")) {
+            for (int k = 1; k <= 3; k++) ps.setString(k, ip);
+            ps.setString(4, joining);
+            ps.setString(5, owner);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) return rs.getInt(1);
+            }
+        } catch (SQLException ignored) {
+        }
+        return Integer.MAX_VALUE;
+    }
+
+    public static final long HANDOVER_TTL = 30L * 86_400_000L;
+    public record Handover(long at, String left, String joined, int gap, boolean sameIp, boolean sameSubnet,
+                           boolean afterBan) {}
+
+    public synchronized void saveHandovers(List<Handover> events) throws SQLException {
+        if (events.isEmpty()) return;
+        conn.setAutoCommit(false);
+        try (PreparedStatement ps = conn.prepareStatement("""
+                INSERT INTO session_handovers(at,left_uuid,joined_uuid,gap_sec,same_ip,same_subnet,after_ban_or_kick)
+                VALUES(?,?,?,?,?,?,?)""")) {
+            for (Handover h : events) {
+                ps.setLong(1, h.at());
+                ps.setString(2, h.left());
+                ps.setString(3, h.joined());
+                ps.setInt(4, h.gap());
+                ps.setBoolean(5, h.sameIp());
+                ps.setBoolean(6, h.sameSubnet());
+                ps.setBoolean(7, h.afterBan());
+                ps.addBatch();
+            }
+            ps.executeBatch();
+            conn.commit();
+        } catch (SQLException | RuntimeException e) {
+            conn.rollback();
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
+        }
+    }
+
+    public synchronized List<Handover> handovers(String uuid, long now) throws SQLException {
+        List<Handover> out = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement("SELECT at,left_uuid,joined_uuid,gap_sec,same_ip,same_subnet,after_ban_or_kick "
+                + "FROM session_handovers WHERE at>? AND at<=?" + (uuid == null ? "" : " AND (left_uuid=? OR joined_uuid=?)"))) {
+            ps.setLong(1, now - HANDOVER_TTL);
+            ps.setLong(2, now);
+            if (uuid != null) {
+                ps.setString(3, uuid);
+                ps.setString(4, uuid);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(new Handover(rs.getLong(1), rs.getString(2), rs.getString(3),
+                        rs.getInt(4), rs.getBoolean(5), rs.getBoolean(6), rs.getBoolean(7)));
+            }
+        }
+        return out;
+    }
+
+    public synchronized void pruneHandovers(long now) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM session_handovers WHERE at<=?")) {
+            ps.setLong(1, now - HANDOVER_TTL);
+            ps.executeUpdate();
+        }
     }
 
     /** Sightings of other accounts matching one indexed column (device/profile/client_uuid/channels hash). */
@@ -1183,7 +1542,8 @@ public final class Database implements AutoCloseable {
     public record LinkLedgerRow(String uuidA, String uuidB, String nameA, String nameB,
                                 int bestScore, String bestGrade, String bestSignals,
                                 int lastScore, String lastSignals, long firstSeen, long lastSeen, int times,
-                                String verdict, String verdictBy, long verdictAt, String verdictNote) {
+                                String verdict, String verdictBy, long verdictAt, String verdictNote,
+                                int clientScore, int netScore, int scorerVersion) {
 
         /** The other side of the pair, given one side's uuid. */
         public String otherUuid(String mine) {
@@ -1200,18 +1560,43 @@ public final class Database implements AutoCloseable {
     /** The column list every link query selects, in the order {@link #readLink} expects. */
     private static final String LINK_COLUMNS =
             "uuid_a, uuid_b, name_a, name_b, best_score, best_grade, best_signals, last_score, last_signals, "
-                    + "first_seen, last_seen, times, verdict, verdict_by, verdict_at, verdict_note";
+                    + "first_seen, last_seen, times, verdict, verdict_by, verdict_at, verdict_note, "
+                    + "client_score, net_score, scorer_version";
 
     private static LinkLedgerRow readLink(ResultSet rs) throws SQLException {
         return new LinkLedgerRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
                 rs.getInt(5), rs.getString(6), rs.getString(7), rs.getInt(8), rs.getString(9),
                 rs.getLong(10), rs.getLong(11), rs.getInt(12),
-                rs.getString(13), rs.getString(14), rs.getLong(15), rs.getString(16));
+                rs.getString(13), rs.getString(14), rs.getLong(15), rs.getString(16),
+                rs.getInt(17), rs.getInt(18), rs.getInt(19));
     }
 
     /** Order-independent key so A↔B and B↔A are one row. */
     public static String pairKey(String uuidA, String uuidB) {
         return uuidA.compareTo(uuidB) <= 0 ? uuidA + "|" + uuidB : uuidB + "|" + uuidA;
+    }
+
+    /** The verdict and all review metadata are deliberately absent from both write paths. */
+    public synchronized void storeLinkV2(String a, String nameA, String b, String nameB, int client, int net,
+                                         String grade, String signals, long now, boolean rescan) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("""
+                INSERT INTO account_links(pair_key,uuid_a,uuid_b,name_a,name_b,best_score,best_grade,best_signals,
+                  last_score,last_signals,first_seen,last_seen,times,client_score,net_score,scorer_version)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,2)
+                ON CONFLICT(pair_key) DO UPDATE SET
+                  (best_score,best_grade,best_signals)=(SELECT
+                    CASE WHEN replace_best THEN excluded.best_score ELSE account_links.best_score END,
+                    CASE WHEN replace_best THEN excluded.best_grade ELSE account_links.best_grade END,
+                    CASE WHEN replace_best THEN excluded.best_signals ELSE account_links.best_signals END
+                    FROM (SELECT ? OR account_links.scorer_version<2 OR excluded.best_score>=account_links.best_score AS replace_best)),
+                  last_score=excluded.last_score,last_signals=excluded.last_signals,
+                  last_seen=CASE WHEN ? THEN account_links.last_seen ELSE excluded.last_seen END,
+                  times=account_links.times+?,client_score=excluded.client_score,net_score=excluded.net_score,scorer_version=2""")) {
+            Object[] args = {pairKey(a, b), a, b, nameA, nameB, client + net, grade, signals, client + net, signals,
+                    now, now, client, net, rescan ? 1 : 0, rescan ? 1 : 0, rescan ? 0 : 1};
+            for (int k = 0; k < args.length; k++) ps.setObject(k + 1, args[k]);
+            ps.executeUpdate();
+        }
     }
 
     /**
@@ -1291,14 +1676,21 @@ public final class Database implements AutoCloseable {
 
     /** One pair, or null when the ledger has never recorded it. */
     public synchronized LinkLedgerRow linkBetween(String uuidA, String uuidB) {
+        try {
+            return requireLinkRead(uuidA, uuidB);
+        } catch (SQLException e) {
+            return null;
+        }
+    }
+
+    /** Quarantine must distinguish a missing pair from an unreadable staff verdict. */
+    public synchronized LinkLedgerRow requireLinkRead(String uuidA, String uuidB) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT " + LINK_COLUMNS + " FROM account_links WHERE pair_key = ?")) {
             ps.setString(1, pairKey(uuidA, uuidB));
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? readLink(rs) : null;
             }
-        } catch (SQLException e) {
-            return null;
         }
     }
 
@@ -1395,47 +1787,6 @@ public final class Database implements AutoCloseable {
         }
     }
 
-    // ------------------------------------------------------------------ agreement
-
-    /** The agreement version this account last accepted, or null. */
-    public synchronized String acceptedAgreement(String uuid) {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT agreement_version FROM agreement_acceptance WHERE uuid = ?")) {
-            ps.setString(1, uuid);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) return rs.getString(1);
-            }
-        } catch (SQLException ignored) {
-        }
-        return null;
-    }
-
-    /** Records (or replaces) this account's acceptance. */
-    public synchronized void acceptAgreement(String uuid, String version, long at) {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT OR REPLACE INTO agreement_acceptance(uuid, agreement_version, accepted_at) VALUES(?,?,?)")) {
-            ps.setString(1, uuid);
-            ps.setString(2, version);
-            ps.setLong(3, at);
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            dev.bastionauth.BastionAuth.LOGGER.error("Could not store the agreement acceptance", e);
-        }
-    }
-
-    /** How many accounts have accepted the given version. */
-    public synchronized int countAgreementAccepts(String version) {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT COUNT(*) FROM agreement_acceptance WHERE agreement_version = ?")) {
-            ps.setString(1, version);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) return rs.getInt(1);
-            }
-        } catch (SQLException ignored) {
-        }
-        return 0;
-    }
-
     /** All sightings of the given device hash (excluding the named uuid). */
     public synchronized java.util.List<DeviceRow> sightingsOfDevice(String deviceHash, String excludeUuid) {
         java.util.List<DeviceRow> out = new java.util.ArrayList<>();
@@ -1486,6 +1837,21 @@ public final class Database implements AutoCloseable {
 
     /** Prunes fingerprint sightings older than the given horizon (TTL policy, section 8.4). */
     public synchronized void pruneFingerprints(long olderThanMillis) {
+        try (PreparedStatement samples = conn.prepareStatement("SELECT DISTINCT uuid FROM client_samples WHERE at<?");
+             PreparedStatement delete = conn.prepareStatement("DELETE FROM client_samples WHERE at<?");
+             PreparedStatement profiles = conn.prepareStatement("DELETE FROM player_client_profile WHERE updated_at<?")) {
+            samples.setLong(1, olderThanMillis);
+            List<String> affected = new ArrayList<>();
+            try (ResultSet rs = samples.executeQuery()) {
+                while (rs.next()) affected.add(rs.getString(1));
+            }
+            delete.setLong(1, olderThanMillis);
+            delete.executeUpdate();
+            profiles.setLong(1, olderThanMillis);
+            profiles.executeUpdate();
+            for (String id : affected) aggregate(id);
+        } catch (SQLException ignored) {
+        }
         try (PreparedStatement ps = conn.prepareStatement(
                 "DELETE FROM device_fingerprints WHERE last_seen < ?")) {
             ps.setLong(1, olderThanMillis);

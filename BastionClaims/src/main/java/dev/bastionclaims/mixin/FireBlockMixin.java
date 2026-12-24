@@ -1,5 +1,7 @@
 package dev.bastionclaims.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.bastionclaims.core.ProtectionService;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.FireBlock;
@@ -10,7 +12,6 @@ import net.minecraft.util.math.random.Random;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -59,15 +60,16 @@ public abstract class FireBlockMixin {
     }
 
     /** The same outside fire also seeds new fire a few blocks around it — not into the claim. */
-    @Redirect(method = "scheduledTick", at = @At(value = "INVOKE",
+    @WrapOperation(method = "scheduledTick", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/world/ServerWorld;setBlockState(Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/block/BlockState;I)Z"))
-    private boolean bastionclaims$noSeedAcross(ServerWorld world, BlockPos pos, BlockState state, int flags) {
+    private boolean bastionclaims$noSeedAcross(ServerWorld world, BlockPos pos, BlockState state, int flags,
+                                               Operation<Boolean> original) {
         // Only new fire placed elsewhere is refused; the fire ageing in place
         // (same position) is the claim-free fire itself.
         if (state.getBlock() instanceof FireBlock) {
             String dim = world.getRegistryKey().getValue().toString();
             if (ProtectionService.fireSpreadBlocked(dim, pos.getX(), pos.getY(), pos.getZ())) return false;
         }
-        return world.setBlockState(pos, state, flags);
+        return original.call(world, pos, state, flags);
     }
 }
